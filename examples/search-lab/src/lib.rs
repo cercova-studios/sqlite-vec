@@ -3,6 +3,8 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::{Connection, LoadExtensionGuard, OpenFlags, OptionalExtension, ToSql, named_params};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+mod source_span;
+use source_span::SourceFiles;
 use std::{
     collections::{BTreeMap, HashSet},
     io::{self, BufRead, Write},
@@ -152,6 +154,7 @@ struct Corpus {
     dimensions: usize,
     #[serde(default)]
     graph: Option<GraphBinding>,
+    source_spans: Option<SourceFiles>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,10 +226,14 @@ impl Adapter {
         let properties: Value = serde_json::from_str(include_str!("tool-arguments.json"))
             .expect("embedded tool schemas");
         OPERATIONS.iter().map(|op| {
-            let schema=json!({"type":"object","properties":{
+            let mut schema=json!({"type":"object","properties":{
                 "corpus":{"type":"string","enum":self.corpora.iter().map(|(n,_)|n).collect::<Vec<_>>()},
-                "args":{"type":"object","properties":properties[op],"required":if ["traverse","fetch"].contains(op) {vec!["ids"]} else if *op=="reach" {vec!["version","node_type","edge_type","direction","anchors","max_depth","limit"]} else if *op=="witness" {vec!["version","node_type","edge_type","direction","source","target","work","bytes"]} else {vec![]},"additionalProperties":false}},
+                "args":{"type":"object","properties":properties[op],"required":if *op=="traverse" {vec!["ids"]} else if *op=="reach" {vec!["version","node_type","edge_type","direction","anchors","max_depth","limit"]} else if *op=="witness" {vec!["version","node_type","edge_type","direction","source","target","work","bytes"]} else {vec![]},"additionalProperties":false}},
                 "required":["corpus"],"additionalProperties":false});
+            if *op == "fetch" {
+                schema["required"] = json!(["corpus", "args"]);
+                schema["properties"]["args"]["oneOf"] = json!([{"required":["ids"]},{"required":["spans"]}]);
+            }
             let mut annotations=ToolAnnotations::default();
             annotations.read_only_hint=Some(true);annotations.open_world_hint=Some(false);
             Tool::new(*op,format!("Read-only {op} in the configured retrieval toolset; use describe for limits."),schema.as_object().unwrap().clone())
@@ -257,6 +264,15 @@ impl Adapter {
                 .map_err(|e| reject("configuration", e.to_string()))?;
             for table in c.tables() {
                 identifier(table)?;
+            }
+            if let Some(source) = &c.source_spans {
+                identifier(&source.files)?;
+                if source.repository.trim().is_empty() || source.repository.len() > 512 {
+                    return Err(reject(
+                        "configuration",
+                        "source repository must contain 1 to 512 bytes",
+                    ));
+                }
             }
             if let Some(graph) = &c.graph {
                 identifier(&graph.node_type)?;
@@ -465,12 +481,34 @@ impl Adapter {
         let mut result = match op {
             "describe" => self.describe(c, args)?,
             "search" => self.search(c, args)?,
-            "fetch" => self.fetch(c, args)?,
+            "fetch" => match &c.source_spans {
+                Some(files) => self.fetch_spans(name, c, files, args)?,
+                None => self.fetch(c, args)?,
+            },
             "traverse" => self.traverse(c, args)?,
             "reach" => self.reach(c, args)?,
             "witness" => self.witness(c, args)?,
             _ => unreachable!(),
         };
+        if let Some(files) = &c.source_spans {
+            match op {
+                "describe" => {
+                    result["source_spans"] =
+                        json!({"repository": files.repository, "fetch_argument": "spans"})
+                }
+                "search" | "traverse" | "reach" => {
+                    for row in result["rows"]
+                        .as_array_mut()
+                        .expect("operation returns rows")
+                    {
+                        let id = row["id"].as_i64().expect("document ID");
+                        row["span"] =
+                            self.read_span(name, c, files, id, |span, _| Ok(json!(span)))?;
+                    }
+                }
+                _ => {}
+            }
+        }
         transaction.rollback()?;
         result["ok"] = json!(true);
         result["corpus"] = json!(name);
