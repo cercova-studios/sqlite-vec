@@ -40,6 +40,38 @@ pub enum StorageMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelBackend {
+    Http {
+        url: String,
+        model: String,
+        #[serde(default)]
+        dimensions: Option<usize>,
+        #[serde(default)]
+        api_key_env: Option<String>,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+    Subprocess {
+        command: Vec<String>,
+        #[serde(default)]
+        dimensions: Option<usize>,
+        #[serde(default = "default_true")]
+        persistent: bool,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+fn default_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IndexSettings {
     #[serde(default = "default_shards")]
@@ -50,6 +82,10 @@ pub struct IndexSettings {
     pub versioned: bool,
     #[serde(default)]
     pub storage: StorageMode,
+    #[serde(default)]
+    pub embedders: BTreeMap<String, ModelBackend>,
+    #[serde(default)]
+    pub rerankers: BTreeMap<String, ModelBackend>,
 }
 
 fn default_shards() -> u32 {
@@ -63,6 +99,8 @@ impl Default for IndexSettings {
             routing: RoutingPolicy::Hash,
             versioned: false,
             storage: StorageMode::Sqlite,
+            embedders: BTreeMap::new(),
+            rerankers: BTreeMap::new(),
         }
     }
 }
@@ -112,6 +150,31 @@ pub enum VectorIndexKind {
     Rescore,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct VectorIndexOptions {
+    #[serde(default)]
+    pub m: Option<usize>,
+    #[serde(default)]
+    pub ef_construction: Option<usize>,
+    #[serde(default)]
+    pub ef_search: Option<usize>,
+    #[serde(default)]
+    pub cache_mb: Option<usize>,
+    #[serde(default)]
+    pub quantizer: Option<String>,
+    #[serde(default)]
+    pub oversample: Option<usize>,
+    #[serde(default)]
+    pub neighbor_quantizer: Option<String>,
+    #[serde(default)]
+    pub n_neighbors: Option<usize>,
+    #[serde(default)]
+    pub nlist: Option<usize>,
+    #[serde(default)]
+    pub nprobe: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FieldMapping {
@@ -124,9 +187,14 @@ pub struct FieldMapping {
     #[serde(default)]
     pub index_kind: Option<VectorIndexKind>,
     #[serde(default)]
+    pub index_options: Option<VectorIndexOptions>,
+    #[serde(default)]
     pub model_id: Option<String>,
     #[serde(default)]
     pub model_rev: Option<String>,
+    /// Optional text field name used to auto-embed documents when raw vector is omitted.
+    #[serde(default)]
+    pub source_field: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -149,11 +217,11 @@ impl CreateIndexRequest {
     pub fn parse_json(raw: &str) -> Result<Self, DslError> {
         let req: Self = serde_json::from_str(raw).map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("unknown field") {
+            if msg.contains("unknown field") || msg.contains("unknown variant") {
                 DslError::unsupported(
                     "index_mapping",
                     msg,
-                    "v1 supports settings(number_of_shards, routing, versioned, storage) and mappings.properties",
+                    "v1 supports settings(number_of_shards, routing, versioned, storage, embedders, rerankers) and mappings.properties",
                 )
             } else {
                 DslError::Parse {
@@ -172,6 +240,27 @@ impl CreateIndexRequest {
                 "number_of_shards must be between 1 and 64",
                 "set settings.number_of_shards to 1..=64",
             ));
+        }
+        for (name, backend) in self
+            .settings
+            .embedders
+            .iter()
+            .chain(self.settings.rerankers.iter())
+        {
+            if name.is_empty() || name.len() > 128 {
+                return Err(DslError::invalid(
+                    format!("invalid model name '{name}'"),
+                    "use a non-empty model identifier <= 128 chars",
+                ));
+            }
+            if let ModelBackend::Subprocess { command, .. } = backend {
+                if command.is_empty() || command.len() > 16 {
+                    return Err(DslError::invalid(
+                        format!("subprocess model '{name}' command must have 1..=16 args"),
+                        "pass [\"/abs/path/to/bin\", ...]",
+                    ));
+                }
+            }
         }
         for (name, field) in &self.mappings.properties {
             if !is_valid_field_name(name) {
@@ -194,15 +283,60 @@ impl CreateIndexRequest {
                             "choose a dimension between 1 and 4096",
                         ));
                     }
+                    let kind = field.index_kind.unwrap_or(VectorIndexKind::Flat);
+                    let opts = field.index_options.as_ref();
+                    if kind == VectorIndexKind::Diskann {
+                        let q = opts
+                            .and_then(|o| o.neighbor_quantizer.as_deref())
+                            .unwrap_or("int8");
+                        if q != "binary" && q != "int8" {
+                            return Err(DslError::invalid(
+                                format!("diskann neighbor_quantizer '{q}' invalid"),
+                                "use neighbor_quantizer \"binary\" or \"int8\"",
+                            ));
+                        }
+                        if q == "binary" && dim % 8 != 0 {
+                            return Err(DslError::invalid(
+                                format!("diskann binary quantizer requires dimension divisible by 8, got {dim}"),
+                                "use neighbor_quantizer \"int8\" or a multiple-of-8 dimension",
+                            ));
+                        }
+                    }
+                    if kind == VectorIndexKind::Rescore {
+                        let q = opts
+                            .and_then(|o| o.quantizer.as_deref())
+                            .unwrap_or("int8");
+                        if q != "bit" && q != "int8" {
+                            return Err(DslError::invalid(
+                                format!("rescore quantizer '{q}' invalid"),
+                                "use quantizer \"bit\" or \"int8\"",
+                            ));
+                        }
+                        if q == "bit" && dim % 8 != 0 {
+                            return Err(DslError::invalid(
+                                format!("rescore bit quantizer requires dimension divisible by 8, got {dim}"),
+                                "use quantizer \"int8\" or a multiple-of-8 dimension",
+                            ));
+                        }
+                    }
+                }
+                FieldKind::SparseVector => {
+                    if field.dimension.is_some() || field.index_kind.is_some() {
+                        return Err(DslError::invalid(
+                            format!("sparse_vector '{name}' does not take dimension or index_kind"),
+                            "remove dimension/index_kind from sparse_vector mapping",
+                        ));
+                    }
                 }
                 _ => {
                     if field.dimension.is_some()
                         || field.space_type.is_some()
                         || field.index_kind.is_some()
+                        || field.index_options.is_some()
                     {
                         return Err(DslError::invalid(
                             format!("field '{name}' only allows vector options on knn_vector"),
-                            "remove dimension/space_type/index_kind or change type to knn_vector",
+                            "remove vector options or change type to knn_vector",
                         ));
                     }
                 }

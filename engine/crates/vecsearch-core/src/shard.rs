@@ -1,18 +1,25 @@
+use crate::models::ModelRegistry;
 use crate::transport::ShardTransport;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::session::{ConflictAction, Session, invert_strm};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    types::Value as SqlValue,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 use vecsearch_dsl::{
     AggBucket, AggResult, AggSpec, BulkAction, BulkItemResult, BulkOp, BulkResponse,
     CreateIndexRequest, DslError, FieldKind, FieldMapping, Fuzziness, Hit, HitsMeta, IndexInfo,
-    IndexSettings, KnnQuery, Mappings, Query, RangeBound, SearchRequest, SearchResponse,
-    ShardStats, SortOrder, SourceFilter, StrategyMeta, TotalHits, VectorIndexKind, VectorMetric,
+    IndexSettings, KnnQuery, Mappings, NeuralQuery, Query, RangeBound, SearchRequest,
+    SearchResponse, ShardStats, SortOrder, SourceFilter, SparseVectorQuery, StrategyMeta,
+    TotalHits, VectorIndexKind, VectorIndexOptions, VectorMetric,
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -22,26 +29,47 @@ pub struct UndoPlan {
     pub revision: Option<i64>,
 }
 
+#[derive(Clone)]
+struct DenseFieldMeta {
+    name: String,
+    dim: usize,
+    metric: VectorMetric,
+    index_kind: VectorIndexKind,
+    index_options: VectorIndexOptions,
+    model_id: Option<String>,
+    model_rev: Option<String>,
+    source_field: Option<String>,
+}
+
 struct ShardSchema {
     settings: IndexSettings,
     mappings: Mappings,
     text_fields: Vec<String>,
-    vector_fields: Vec<(String, usize, VectorMetric, VectorIndexKind)>,
+    dense_fields: Vec<DenseFieldMeta>,
+    sparse_fields: Vec<String>,
 }
 
 impl ShardSchema {
     fn from_parts(settings: IndexSettings, mappings: Mappings) -> Self {
         let mut text_fields = Vec::new();
-        let mut vector_fields = Vec::new();
+        let mut dense_fields = Vec::new();
+        let mut sparse_fields = Vec::new();
         for (name, field) in &mappings.properties {
             match field.kind {
                 FieldKind::Text => text_fields.push(name.clone()),
                 FieldKind::KnnVector => {
-                    let dim = field.dimension.unwrap_or(0);
-                    let metric = field.space_type.unwrap_or(VectorMetric::L2);
-                    let idx_kind = field.index_kind.unwrap_or(VectorIndexKind::Flat);
-                    vector_fields.push((name.clone(), dim, metric, idx_kind));
+                    dense_fields.push(DenseFieldMeta {
+                        name: name.clone(),
+                        dim: field.dimension.unwrap_or(0),
+                        metric: field.space_type.unwrap_or(VectorMetric::L2),
+                        index_kind: field.index_kind.unwrap_or(VectorIndexKind::Flat),
+                        index_options: field.index_options.clone().unwrap_or_default(),
+                        model_id: field.model_id.clone(),
+                        model_rev: field.model_rev.clone(),
+                        source_field: field.source_field.clone(),
+                    });
                 }
+                FieldKind::SparseVector => sparse_fields.push(name.clone()),
                 _ => {}
             }
         }
@@ -49,7 +77,57 @@ impl ShardSchema {
             settings,
             mappings,
             text_fields,
-            vector_fields,
+            dense_fields,
+            sparse_fields,
+        }
+    }
+
+    fn default_dense_dim(&self) -> Option<usize> {
+        self.dense_fields.first().map(|d| d.dim)
+    }
+
+    fn dense_field(&self, name: &str) -> Option<&DenseFieldMeta> {
+        self.dense_fields.iter().find(|f| f.name == name)
+    }
+}
+
+fn build_vec0_column_ddl(f: &DenseFieldMeta) -> String {
+    let base = format!(
+        "{} float[{}] distance_metric={}",
+        f.name,
+        f.dim,
+        f.metric.vec0_metric_name()
+    );
+    let o = &f.index_options;
+    match f.index_kind {
+        VectorIndexKind::Flat => base,
+        VectorIndexKind::Hnsw => {
+            let mut parts = vec![
+                format!("m={}", o.m.unwrap_or(16)),
+                format!("ef_construction={}", o.ef_construction.unwrap_or(64)),
+            ];
+            if let Some(ef_s) = o.ef_search {
+                parts.push(format!("ef_search={ef_s}"));
+            }
+            if let Some(mb) = o.cache_mb {
+                parts.push(format!("cache_mb={mb}"));
+            }
+            format!("{base} indexed by hnsw({})", parts.join(", "))
+        }
+        VectorIndexKind::Rescore => {
+            let q = o.quantizer.as_deref().unwrap_or("int8");
+            let oversample = o.oversample.unwrap_or(8);
+            format!("{base} indexed by rescore(quantizer={q}, oversample={oversample})")
+        }
+        VectorIndexKind::Diskann => {
+            let q = o.neighbor_quantizer.as_deref().unwrap_or("int8");
+            let n = o.n_neighbors.unwrap_or(8);
+            format!("{base} indexed by diskann(neighbor_quantizer={q}, n_neighbors={n})")
+        }
+        VectorIndexKind::Ivf => {
+            let nlist = o.nlist.unwrap_or(16);
+            let nprobe = o.nprobe.unwrap_or(4);
+            format!("{base} indexed by ivf(nlist={nlist}, nprobe={nprobe})")
         }
     }
 }
@@ -59,6 +137,7 @@ pub struct LocalShard {
     #[allow(dead_code)]
     path: PathBuf,
     schema: ShardSchema,
+    models: Arc<ModelRegistry>,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     vocab_cache: Mutex<(i64, Vec<String>)>,
@@ -123,8 +202,59 @@ fn open_read_only(path: &Path) -> Result<Connection, DslError> {
     Ok(conn)
 }
 
+fn pack_sparse_blob(tokens: &BTreeMap<u32, f32>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(tokens.len() * 8);
+    for (&idx, &val) in tokens {
+        if val != 0.0 {
+            bytes.extend_from_slice(&idx.to_le_bytes());
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+fn parse_sparse_json_value(field: &str, val: &Value) -> Result<Vec<u8>, DslError> {
+    let map = val.as_object().ok_or_else(|| {
+        DslError::invalid(
+            format!("sparse_vector '{field}' expects JSON object {{\"term_id\": weight}}"),
+            "provide non-negative integer string keys mapped to finite float weights",
+        )
+    })?;
+    let mut sorted = BTreeMap::new();
+    for (k, v) in map {
+        let idx: u32 = k.parse().map_err(|_| {
+            DslError::invalid(
+                format!("sparse_vector '{field}' key '{k}' is not a valid u32 term id"),
+                "use unsigned 32-bit integer string keys like \"42\": 1.5",
+            )
+        })?;
+        let w = v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+            DslError::invalid(
+                format!("sparse_vector '{field}' weight for '{k}' must be finite float"),
+                "use finite numeric weights",
+            )
+        })?;
+        if w != 0.0 {
+            sorted.insert(idx, w as f32);
+        }
+    }
+    Ok(pack_sparse_blob(&sorted))
+}
+
 impl LocalShard {
-    pub fn create(index: &str, path: &Path, req: &CreateIndexRequest) -> Result<Self, DslError> {
+    pub fn create(
+        index: &str,
+        path: &Path,
+        req: &CreateIndexRequest,
+        models: Arc<ModelRegistry>,
+    ) -> Result<Self, DslError> {
+        let schema = ShardSchema::from_parts(req.settings.clone(), req.mappings.clone());
+        models.register_from_settings(
+            &req.settings.embedders,
+            &req.settings.rerankers,
+            schema.default_dense_dim(),
+        )?;
+
         let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -140,8 +270,7 @@ impl LocalShard {
         )
         .map_err(map_sqlite_err)?;
 
-        let schema = ShardSchema::from_parts(req.settings.clone(), req.mappings.clone());
-        {
+        let init_result = (|| -> Result<(), DslError> {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sqlite_err)?;
@@ -164,7 +293,16 @@ impl LocalShard {
                 .map_err(map_sqlite_err)?;
             }
 
-            let settings_json = serde_json::to_string(&schema.settings).expect("serialize settings");
+            if !schema.sparse_fields.is_empty() {
+                tx.execute_batch(
+                    "CREATE TABLE _sparse_postings(field TEXT NOT NULL, term INTEGER NOT NULL, rowid INTEGER NOT NULL, weight REAL NOT NULL, PRIMARY KEY(field, term, rowid)) WITHOUT ROWID;
+                     CREATE INDEX _sparse_by_rowid ON _sparse_postings(rowid, field);",
+                )
+                .map_err(map_sqlite_err)?;
+            }
+
+            let settings_json =
+                serde_json::to_string(&schema.settings).expect("serialize settings");
             tx.execute(
                 "INSERT INTO _meta(key,value) VALUES('schema_version',?1),('index',?2),('settings',?3),('sequence','0')",
                 params![SCHEMA_VERSION.to_string(), index, settings_json],
@@ -212,23 +350,43 @@ impl LocalShard {
                 .map_err(map_sqlite_err)?;
             }
 
-            if !schema.vector_fields.is_empty() {
+            if !schema.dense_fields.is_empty() {
                 let cols = schema
-                    .vector_fields
+                    .dense_fields
                     .iter()
-                    .map(|(f, dim, metric, _)| {
-                        format!(
-                            "{f} float[{dim}] distance_metric={}",
-                            metric.vec0_metric_name()
-                        )
-                    })
+                    .map(build_vec0_column_ddl)
                     .collect::<Vec<_>>()
                     .join(", ");
-                tx.execute_batch(&format!("CREATE VIRTUAL TABLE _vec USING vec0({cols});"))
-                    .map_err(map_sqlite_err)?;
+                let ddl = format!("CREATE VIRTUAL TABLE _vec USING vec0({cols});");
+                if let Err(e) = tx.execute_batch(&ddl) {
+                    let msg = e.to_string();
+                    if schema
+                        .dense_fields
+                        .iter()
+                        .any(|f| f.index_kind == VectorIndexKind::Ivf)
+                        && (msg.contains("ivf") || msg.contains("IVF") || msg.contains("Could not parse"))
+                    {
+                        return Err(DslError::unsupported(
+                            "index_kind=ivf",
+                            format!("linked sqlite-vec build does not have experimental IVF enabled ({msg})"),
+                            "use index_kind \"hnsw\", \"rescore\", \"diskann\", or \"flat\", or build bindings/rust with SQLITE_VEC_ENABLE_IVF",
+                        ));
+                    }
+                    return Err(map_sqlite_err(e));
+                }
             }
 
             tx.commit().map_err(map_sqlite_err)?;
+            Ok(())
+        })();
+
+        if let Err(e) = init_result {
+            drop(conn);
+            for suffix in ["", "-wal", "-shm"] {
+                let p = PathBuf::from(format!("{}{suffix}", path.display()));
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
         }
 
         let reader = open_read_only(path)?;
@@ -236,13 +394,18 @@ impl LocalShard {
             index: index.to_string(),
             path: path.to_path_buf(),
             schema,
+            models,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
             vocab_cache: Mutex::new((-1, Vec::new())),
         })
     }
 
-    pub fn open(index: &str, path: &Path) -> Result<Self, DslError> {
+    pub fn open(
+        index: &str,
+        path: &Path,
+        models: Arc<ModelRegistry>,
+    ) -> Result<Self, DslError> {
         let conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -282,18 +445,26 @@ impl LocalShard {
         drop(stmt);
 
         let schema = ShardSchema::from_parts(settings, Mappings { properties });
+        models.register_from_settings(
+            &schema.settings.embedders,
+            &schema.settings.rerankers,
+            schema.default_dense_dim(),
+        )?;
+
         let reader = open_read_only(path)?;
         Ok(Self {
             index: index.to_string(),
             path: path.to_path_buf(),
             schema,
+            models,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
             vocab_cache: Mutex::new((-1, Vec::new())),
         })
     }
 
-    fn validate_doc(&self, source: &Value) -> Result<Vec<(String, Vec<u8>)>, DslError> {
+    /// Validates a document and computes any auto-embeddings OUTSIDE the SQLite write lock.
+    fn prepare_doc(&self, source: &Value) -> Result<Vec<(String, Option<String>, Vec<u8>)>, DslError> {
         let obj = source.as_object().ok_or_else(|| {
             DslError::invalid(
                 "document source must be a JSON object",
@@ -302,80 +473,120 @@ impl LocalShard {
         })?;
         let mut vectors = Vec::new();
         for (field, mapping) in &self.schema.mappings.properties {
-            let Some(val) = obj.get(field) else {
-                continue;
-            };
-            if val.is_null() {
-                continue;
-            }
             match mapping.kind {
-                FieldKind::Text | FieldKind::Keyword | FieldKind::Date => {
-                    if !val.is_string() {
-                        return Err(DslError::invalid(
-                            format!("field '{field}' expects string"),
-                            format!("provide a JSON string for '{field}'"),
-                        ));
-                    }
-                }
-                FieldKind::Long | FieldKind::Integer => {
-                    if !val.is_i64() {
-                        return Err(DslError::invalid(
-                            format!("field '{field}' expects integer"),
-                            format!("provide an integer for '{field}'"),
-                        ));
-                    }
-                }
-                FieldKind::Double | FieldKind::Float => {
-                    if !val.is_f64() && !val.is_i64() {
-                        return Err(DslError::invalid(
-                            format!("field '{field}' expects number"),
-                            format!("provide a numeric value for '{field}'"),
-                        ));
-                    }
-                }
-                FieldKind::Boolean => {
-                    if !val.is_boolean() {
-                        return Err(DslError::invalid(
-                            format!("field '{field}' expects boolean"),
-                            format!("provide true or false for '{field}'"),
-                        ));
-                    }
-                }
                 FieldKind::KnnVector => {
                     let dim = mapping.dimension.unwrap_or(0);
-                    let arr = val.as_array().ok_or_else(|| {
-                        DslError::invalid(
-                            format!("knn_vector '{field}' expects float array"),
-                            format!("provide an array of {dim} finite floats"),
-                        )
-                    })?;
-                    if arr.len() != dim {
-                        return Err(DslError::SpaceMismatch {
-                            reason: format!(
-                                "field '{field}' expects {dim} dimensions, got {}",
-                                arr.len()
-                            ),
-                            hint: format!("supply a {dim}-dim vector matching the mapping"),
-                        });
-                    }
-                    let mut bytes = Vec::with_capacity(dim * 4);
-                    for item in arr {
-                        let f = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    if let Some(val) = obj.get(field).filter(|v| !v.is_null()) {
+                        let arr = val.as_array().ok_or_else(|| {
                             DslError::invalid(
-                                format!("knn_vector '{field}' contains non-finite value"),
-                                "ensure all vector elements are finite floats",
+                                format!("knn_vector '{field}' expects float array"),
+                                format!("provide an array of {dim} finite floats"),
                             )
                         })?;
-                        bytes.extend_from_slice(&(f as f32).to_le_bytes());
+                        if arr.len() != dim {
+                            return Err(DslError::SpaceMismatch {
+                                reason: format!(
+                                    "field '{field}' expects {dim} dimensions, got {}",
+                                    arr.len()
+                                ),
+                                hint: format!("supply a {dim}-dim vector matching the mapping"),
+                            });
+                        }
+                        let mut bytes = Vec::with_capacity(dim * 4);
+                        for item in arr {
+                            let f = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                                DslError::invalid(
+                                    format!("knn_vector '{field}' contains non-finite value"),
+                                    "ensure all vector elements are finite floats",
+                                )
+                            })?;
+                            bytes.extend_from_slice(&(f as f32).to_le_bytes());
+                        }
+                        vectors.push((field.clone(), mapping.model_id.clone(), bytes));
+                    } else if let (Some(src_field), Some(model_id)) =
+                        (&mapping.source_field, &mapping.model_id)
+                    {
+                        if let Some(text) = obj.get(src_field).and_then(Value::as_str) {
+                            let embedder = self.models.get_embedder(model_id).ok_or_else(|| {
+                                DslError::SpaceMismatch {
+                                    reason: format!(
+                                        "auto-embed for '{field}' requires registered embedder '{model_id}'"
+                                    ),
+                                    hint: format!(
+                                        "register embedder '{model_id}' in settings.embedders or supply '{field}' explicitly"
+                                    ),
+                                }
+                            })?;
+                            if embedder.dimensions() != dim {
+                                return Err(DslError::SpaceMismatch {
+                                    reason: format!(
+                                        "embedder '{model_id}' produces {} dims, field '{field}' expects {dim}",
+                                        embedder.dimensions()
+                                    ),
+                                    hint: "match embedder dimensions to mapping.dimension".into(),
+                                });
+                            }
+                            let embedded = embedder.embed(&[text], None)?;
+                            let vec_f32 = &embedded[0];
+                            if vec_f32.len() != dim {
+                                return Err(DslError::SpaceMismatch {
+                                    reason: format!(
+                                        "embedder '{model_id}' returned {} dims, expected {dim}",
+                                        vec_f32.len()
+                                    ),
+                                    hint: "fix embedder output dimensions".into(),
+                                });
+                            }
+                            let bytes: Vec<u8> =
+                                vec_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+                            vectors.push((field.clone(), Some(model_id.clone()), bytes));
+                        }
                     }
-                    vectors.push((field.clone(), bytes));
                 }
                 FieldKind::SparseVector => {
-                    if !val.is_object() {
-                        return Err(DslError::invalid(
-                            format!("sparse_vector '{field}' expects token->weight object"),
-                            "supply {\"token\": weight, ...}",
-                        ));
+                    if let Some(val) = obj.get(field).filter(|v| !v.is_null()) {
+                        let blob = parse_sparse_json_value(field, val)?;
+                        vectors.push((field.clone(), mapping.model_id.clone(), blob));
+                    }
+                }
+                _ => {
+                    let Some(val) = obj.get(field).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    match mapping.kind {
+                        FieldKind::Text | FieldKind::Keyword | FieldKind::Date => {
+                            if !val.is_string() {
+                                return Err(DslError::invalid(
+                                    format!("field '{field}' expects string"),
+                                    format!("provide a JSON string for '{field}'"),
+                                ));
+                            }
+                        }
+                        FieldKind::Long | FieldKind::Integer => {
+                            if !val.is_i64() {
+                                return Err(DslError::invalid(
+                                    format!("field '{field}' expects integer"),
+                                    format!("provide an integer for '{field}'"),
+                                ));
+                            }
+                        }
+                        FieldKind::Double | FieldKind::Float => {
+                            if !val.is_f64() && !val.is_i64() {
+                                return Err(DslError::invalid(
+                                    format!("field '{field}' expects number"),
+                                    format!("provide a numeric value for '{field}'"),
+                                ));
+                            }
+                        }
+                        FieldKind::Boolean => {
+                            if !val.is_boolean() {
+                                return Err(DslError::invalid(
+                                    format!("field '{field}' expects boolean"),
+                                    format!("provide true or false for '{field}'"),
+                                ));
+                            }
+                        }
+                        FieldKind::KnnVector | FieldKind::SparseVector => unreachable!(),
                     }
                 }
             }
@@ -434,31 +645,33 @@ impl LocalShard {
             }
         }
 
-        if !self.schema.vector_fields.is_empty() {
+        if !self.schema.dense_fields.is_empty() {
             tx.execute("DELETE FROM _vec WHERE rowid=?1", [rowid])
                 .map_err(map_sqlite_err)?;
             if live_source.is_some() {
                 let mut vec_blobs: Vec<(String, Vec<u8>)> = Vec::new();
-                for (field, dim, _, _) in &self.schema.vector_fields {
+                for meta in &self.schema.dense_fields {
                     let stored: Option<Vec<u8>> = tx
                         .query_row(
                             "SELECT vector FROM _source_vectors WHERE rowid=?1 AND field=?2",
-                            params![rowid, field],
+                            params![rowid, meta.name],
                             |r| r.get(0),
                         )
                         .optional()
                         .map_err(map_sqlite_err)?;
                     if let Some(b) = stored {
-                        if b.len() != dim * 4 {
+                        if b.len() != meta.dim * 4 {
                             return Err(DslError::Storage {
-                                reason: format!("stored vector '{field}' has wrong byte length"),
+                                reason: format!(
+                                    "stored vector '{}' has wrong byte length",
+                                    meta.name
+                                ),
                             });
                         }
-                        vec_blobs.push((field.clone(), b));
+                        vec_blobs.push((meta.name.clone(), b));
                     }
                 }
-                // Insert into _vec only when all mapped vector columns have payloads.
-                if vec_blobs.len() == self.schema.vector_fields.len() {
+                if vec_blobs.len() == self.schema.dense_fields.len() {
                     let col_list = vec_blobs
                         .iter()
                         .map(|(f, _)| format!("\"{f}\""))
@@ -477,6 +690,31 @@ impl LocalShard {
                     }
                     tx.execute(&sql, rusqlite::params_from_iter(bind))
                         .map_err(map_sqlite_err)?;
+                }
+            }
+        }
+
+        if !self.schema.sparse_fields.is_empty() {
+            tx.execute("DELETE FROM _sparse_postings WHERE rowid=?1", [rowid])
+                .map_err(map_sqlite_err)?;
+            if live_source.is_some() {
+                for field in &self.schema.sparse_fields {
+                    let stored: Option<Vec<u8>> = tx
+                        .query_row(
+                            "SELECT vector FROM _source_vectors WHERE rowid=?1 AND field=?2",
+                            params![rowid, field],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sqlite_err)?;
+                    if let Some(blob) = stored {
+                        // Use native sqlite-vec-sparse.c `vec_sparse_each()` to expand postings.
+                        tx.execute(
+                            "INSERT INTO _sparse_postings(field, term, rowid, weight) SELECT ?1, idx, ?2, value FROM vec_sparse_each(?3)",
+                            params![field, rowid, blob],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    }
                 }
             }
         }
@@ -537,7 +775,6 @@ impl LocalShard {
             .map_err(map_sqlite_err)?;
         drop(stmt);
 
-        // Reject if any newer request touched any of these rowids.
         for &rid in &rowids {
             let later: Option<String> = tx
                 .query_row(
@@ -582,9 +819,11 @@ impl LocalShard {
         invert_strm(&mut capture.as_slice(), &mut inverted).map_err(map_sqlite_err)?;
 
         let seq: i64 = tx
-            .query_row("SELECT CAST(value AS INTEGER) FROM _meta WHERE key='sequence'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM _meta WHERE key='sequence'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(map_sqlite_err)?;
         let new_rev = seq + 1;
 
@@ -638,6 +877,125 @@ impl LocalShard {
         Ok(UndoPlan {
             affected_ids,
             revision: Some(new_rev),
+        })
+    }
+
+    /// Recursively resolves `Query::Neural` into `Query::Knn` OUTSIDE any SQLite read transaction.
+    fn resolve_neural_queries(
+        &self,
+        q: &Query,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Query, DslError> {
+        match q {
+            Query::Neural(n) => Ok(Query::Knn(self.resolve_neural(n, cancelled)?)),
+            Query::Bool(b) => Ok(Query::Bool(vecsearch_dsl::BoolQuery {
+                must: b
+                    .must
+                    .iter()
+                    .map(|x| self.resolve_neural_queries(x, cancelled))
+                    .collect::<Result<_, _>>()?,
+                filter: b
+                    .filter
+                    .iter()
+                    .map(|x| self.resolve_neural_queries(x, cancelled))
+                    .collect::<Result<_, _>>()?,
+                should: b
+                    .should
+                    .iter()
+                    .map(|x| self.resolve_neural_queries(x, cancelled))
+                    .collect::<Result<_, _>>()?,
+                must_not: b
+                    .must_not
+                    .iter()
+                    .map(|x| self.resolve_neural_queries(x, cancelled))
+                    .collect::<Result<_, _>>()?,
+            })),
+            Query::Hybrid(h) => Ok(Query::Hybrid(vecsearch_dsl::HybridQuery {
+                queries: h
+                    .queries
+                    .iter()
+                    .map(|x| self.resolve_neural_queries(x, cancelled))
+                    .collect::<Result<_, _>>()?,
+                rrf_k: h.rrf_k,
+                weights: h.weights.clone(),
+            })),
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn resolve_neural(
+        &self,
+        n: &NeuralQuery,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<KnnQuery, DslError> {
+        let meta = self.schema.dense_field(&n.field).ok_or_else(|| {
+            DslError::invalid(
+                format!("field '{}' is not mapped as knn_vector", n.field),
+                "declare the field as type \"knn_vector\" in PUT /{index}",
+            )
+        })?;
+        let model_id = n
+            .model_id
+            .as_deref()
+            .or(meta.model_id.as_deref())
+            .ok_or_else(|| {
+                DslError::SpaceMismatch {
+                    reason: format!("neural query on '{}' has no configured model_id", n.field),
+                    hint: "set model_id on the knn_vector mapping or neural query".into(),
+                }
+            })?;
+        if let Some(ref mapped_id) = meta.model_id {
+            if mapped_id != model_id {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "neural model_id '{model_id}' does not match field '{}' space '{mapped_id}'",
+                        n.field
+                    ),
+                    hint: "never mix incompatible embedding models; query with the mapped model_id"
+                        .into(),
+                });
+            }
+        }
+        if let (Some(req_rev), Some(mapped_rev)) = (&n.model_rev, &meta.model_rev) {
+            if req_rev != mapped_rev {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "neural model_rev '{req_rev}' does not match field '{}' revision '{mapped_rev}'",
+                        n.field
+                    ),
+                    hint: "re-index or query with the matching model_rev".into(),
+                });
+            }
+        }
+        let embedder = self.models.get_embedder(model_id).ok_or_else(|| {
+            DslError::SpaceMismatch {
+                reason: format!("embedder '{model_id}' is not registered"),
+                hint: format!("configure settings.embedders.{model_id} or register it in Engine"),
+            }
+        })?;
+        if embedder.dimensions() != meta.dim {
+            return Err(DslError::SpaceMismatch {
+                reason: format!(
+                    "embedder '{model_id}' dims {} != mapped '{}' dims {}",
+                    embedder.dimensions(),
+                    n.field,
+                    meta.dim
+                ),
+                hint: "align embedder dimensions with the knn_vector mapping".into(),
+            });
+        }
+        let vecs = embedder.embed(&[&n.query_text], cancelled)?;
+        let filter = match &n.filter {
+            Some(f) => Some(Box::new(self.resolve_neural_queries(f, cancelled)?)),
+            None => None,
+        };
+        Ok(KnnQuery {
+            field: n.field.clone(),
+            vector: vecs.into_iter().next().unwrap_or_default(),
+            k: n.k,
+            filter,
+            model_id: Some(model_id.to_string()),
+            model_rev: n.model_rev.clone().or_else(|| meta.model_rev.clone()),
         })
     }
 
@@ -876,6 +1234,8 @@ impl LocalShard {
                 Ok((out, "filter_exists".to_string(), false, eval))
             }
             Query::Knn(knn) => self.eval_knn(conn, knn, candidate_filter),
+            Query::Neural(_) => unreachable!("resolved before opening read transaction"),
+            Query::SparseVector(sv) => self.eval_sparse(conn, sv, candidate_filter),
             Query::Bool(b) => {
                 let mut allowed: Option<HashSet<i64>> = candidate_filter.cloned();
                 let mut total_eval = 0u64;
@@ -956,7 +1316,6 @@ impl LocalShard {
                     }
                 }
 
-                // Add should boosts when must/filter were already present.
                 if !b.must.is_empty() && !b.should.is_empty() {
                     let filter_keys: HashSet<i64> = scores.keys().copied().collect();
                     for sh in &b.should {
@@ -990,7 +1349,8 @@ impl LocalShard {
                     approx |= a;
                     total_eval += ev;
                     for (rank, (rid, _)) in rows.into_iter().enumerate() {
-                        *fused.entry(rid).or_insert(0.0) += weight / (h.rrf_k + (rank as f64 + 1.0));
+                        *fused.entry(rid).or_insert(0.0) +=
+                            weight / (h.rrf_k + (rank as f64 + 1.0));
                     }
                 }
                 let mut out: Vec<(i64, f64)> = fused.into_iter().collect();
@@ -1000,54 +1360,23 @@ impl LocalShard {
         }
     }
 
-    fn eval_knn(
+    fn eval_sparse(
         &self,
         conn: &Connection,
-        knn: &KnnQuery,
+        sv: &SparseVectorQuery,
         outer_filter: Option<&HashSet<i64>>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
-        let Some((_, dim, _, idx_kind)) = self
-            .schema
-            .vector_fields
-            .iter()
-            .find(|(f, _, _, _)| f == &knn.field)
-        else {
+        if !self.schema.sparse_fields.contains(&sv.field) {
             return Err(DslError::invalid(
-                format!("field '{}' is not mapped as knn_vector", knn.field),
-                "declare the field as type \"knn_vector\" with dimension in PUT /{index}",
+                format!("field '{}' is not mapped as sparse_vector", sv.field),
+                "declare the field as type \"sparse_vector\" in PUT /{index}",
             ));
-        };
-        if knn.vector.len() != *dim {
-            return Err(DslError::SpaceMismatch {
-                reason: format!(
-                    "knn query vector for '{}' has {} dims, expected {dim}",
-                    knn.field,
-                    knn.vector.len()
-                ),
-                hint: format!("supply a {dim}-dim query vector"),
-            });
-        }
-        if let Some(ref expected_model) = knn.model_id {
-            let mapped_model = self
-                .schema
-                .mappings
-                .properties
-                .get(&knn.field)
-                .and_then(|m| m.model_id.as_deref());
-            if mapped_model != Some(expected_model.as_str()) {
-                return Err(DslError::SpaceMismatch {
-                    reason: format!(
-                        "query model_id '{expected_model}' does not match field '{}' model {:?}",
-                        knn.field, mapped_model
-                    ),
-                    hint: "use the embedding model registered for this vector space".into(),
-                });
-            }
         }
 
         let mut combined_filter = outer_filter.cloned();
-        if let Some(inner_f) = &knn.filter {
-            let (rows, _, _, _) = self.eval_query(conn, inner_f, combined_filter.as_ref(), 100_000)?;
+        if let Some(inner_f) = &sv.filter {
+            let (rows, _, _, _) =
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 100_000)?;
             let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
             combined_filter = Some(match combined_filter {
                 Some(prev) => prev.intersection(&set).copied().collect(),
@@ -1055,10 +1384,136 @@ impl LocalShard {
             });
         }
 
+        if combined_filter.as_ref().is_some_and(HashSet::is_empty) {
+            return Ok((Vec::new(), "sparse_inverted_dot".to_string(), false, 0));
+        }
+
+        let qblob = pack_sparse_blob(&sv.tokens);
+        if qblob.is_empty() {
+            return Ok((Vec::new(), "sparse_inverted_dot".to_string(), false, 0));
+        }
+
+        let rows: Vec<(i64, f64)> = if let Some(allowed) = combined_filter {
+            let placeholders = (0..allowed.len())
+                .map(|i| format!("?{}", i + 4))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT p.rowid, SUM(p.weight * q.value) AS score
+                 FROM vec_sparse_each(?1) q
+                 JOIN _sparse_postings p ON p.field = ?2 AND p.term = q.idx
+                 WHERE p.rowid IN ({placeholders})
+                 GROUP BY p.rowid
+                 ORDER BY score DESC, p.rowid ASC
+                 LIMIT ?3"
+            );
+            let mut bind: Vec<SqlValue> = Vec::with_capacity(allowed.len() + 3);
+            bind.push(SqlValue::Blob(qblob));
+            bind.push(SqlValue::Text(sv.field.clone()));
+            bind.push(SqlValue::Integer(sv.k as i64));
+            let mut sorted: Vec<i64> = allowed.into_iter().collect();
+            sorted.sort_unstable();
+            for id in sorted {
+                bind.push(SqlValue::Integer(id));
+            }
+            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(rusqlite::params_from_iter(bind), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.rowid, SUM(p.weight * q.value) AS score
+                     FROM vec_sparse_each(?1) q
+                     JOIN _sparse_postings p ON p.field = ?2 AND p.term = q.idx
+                     GROUP BY p.rowid
+                     ORDER BY score DESC, p.rowid ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sqlite_err)?;
+            let mapped = stmt
+                .query_map(params![qblob, sv.field, sv.k as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?
+        };
+
+        let eval = rows.len() as u64;
+        Ok((rows, "sparse_inverted_dot".to_string(), false, eval))
+    }
+
+    fn eval_knn(
+        &self,
+        conn: &Connection,
+        knn: &KnnQuery,
+        outer_filter: Option<&HashSet<i64>>,
+    ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
+        let Some(meta) = self.schema.dense_field(&knn.field) else {
+            return Err(DslError::invalid(
+                format!("field '{}' is not mapped as knn_vector", knn.field),
+                "declare the field as type \"knn_vector\" with dimension in PUT /{index}",
+            ));
+        };
+        if knn.vector.len() != meta.dim {
+            return Err(DslError::SpaceMismatch {
+                reason: format!(
+                    "knn query vector for '{}' has {} dims, expected {}",
+                    knn.field,
+                    knn.vector.len(),
+                    meta.dim
+                ),
+                hint: format!("supply a {}-dim query vector", meta.dim),
+            });
+        }
+        if let Some(ref expected_model) = knn.model_id {
+            if meta.model_id.as_deref() != Some(expected_model.as_str()) {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "query model_id '{expected_model}' does not match field '{}' model {:?}",
+                        knn.field, meta.model_id
+                    ),
+                    hint: "use the embedding model registered for this vector space".into(),
+                });
+            }
+        }
+        if let Some(ref expected_rev) = knn.model_rev {
+            if meta.model_rev.as_deref() != Some(expected_rev.as_str()) {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "query model_rev '{expected_rev}' does not match field '{}' revision {:?}",
+                        knn.field, meta.model_rev
+                    ),
+                    hint: "use the model revision registered for this vector space".into(),
+                });
+            }
+        }
+
+        let mut combined_filter = outer_filter.cloned();
+        if let Some(inner_f) = &knn.filter {
+            let (rows, _, _, _) =
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 100_000)?;
+            let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
+            combined_filter = Some(match combined_filter {
+                Some(prev) => prev.intersection(&set).copied().collect(),
+                None => set,
+            });
+        }
+
+        let mode = format!("vec0_knn_{:?}", meta.index_kind).to_lowercase();
+        let approx = !matches!(meta.index_kind, VectorIndexKind::Flat);
+
         let qbytes: Vec<u8> = knn.vector.iter().flat_map(|v| v.to_le_bytes()).collect();
         let rows: Vec<(i64, f64)> = if let Some(allowed) = combined_filter {
             if allowed.is_empty() {
-                return Ok((Vec::new(), "vec0_knn_flat".to_string(), false, 0));
+                return Ok((Vec::new(), mode, approx, 0));
             }
             let placeholders = (0..allowed.len())
                 .map(|i| format!("?{}", i + 3))
@@ -1101,14 +1556,12 @@ impl LocalShard {
                 .map_err(map_sqlite_err)?
         };
 
-        // Convert non-negative distance to higher-is-better ES/OS _score: 1 / (1 + d).
         let scored: Vec<(i64, f64)> = rows
             .into_iter()
             .map(|(rid, d)| (rid, 1.0 / (1.0 + d.max(0.0))))
             .collect();
         let eval = scored.len() as u64;
-        let approx = !matches!(idx_kind, VectorIndexKind::Flat);
-        Ok((scored, format!("vec0_knn_{:?}", idx_kind).to_lowercase(), approx, eval))
+        Ok((scored, mode, approx, eval))
     }
 
     fn eval_filter_field<F>(
@@ -1334,7 +1787,7 @@ impl ShardTransport for LocalShard {
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
         let start = Instant::now();
-        // Validate payloads and pack vectors outside the write lock.
+        // Prepare vectors and auto-embeddings outside the SQLite write lock.
         let mut prepared = Vec::with_capacity(ops.len());
         for op in ops {
             let vectors = match op.action {
@@ -1342,7 +1795,7 @@ impl ShardTransport for LocalShard {
                     let src = op.source.as_ref().ok_or_else(|| {
                         DslError::invalid("missing document source", "provide a JSON object")
                     })?;
-                    self.validate_doc(src)?
+                    self.prepare_doc(src)?
                 }
                 BulkAction::Delete => Vec::new(),
             };
@@ -1354,7 +1807,6 @@ impl ShardTransport for LocalShard {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
 
-        // Idempotency replay when versioned=true and request_id already committed.
         if self.schema.settings.versioned {
             if let Some(req_id) = request_id {
                 if let Some(receipt) = tx
@@ -1450,13 +1902,7 @@ impl ShardTransport for LocalShard {
                         };
                         tx.execute("DELETE FROM _source_vectors WHERE rowid=?1", [rowid])
                             .map_err(map_sqlite_err)?;
-                        for (field, bytes) in vectors {
-                            let model_id = self
-                                .schema
-                                .mappings
-                                .properties
-                                .get(&field)
-                                .and_then(|m| m.model_id.as_deref());
+                        for (field, model_id, bytes) in vectors {
                             tx.execute(
                                 "INSERT INTO _source_vectors(rowid,field,model_id,vector) VALUES(?1,?2,?3,?4)",
                                 params![rowid, field, model_id, bytes],
@@ -1508,13 +1954,7 @@ impl ShardTransport for LocalShard {
                         };
                         tx.execute("DELETE FROM _source_vectors WHERE rowid=?1", [rowid])
                             .map_err(map_sqlite_err)?;
-                        for (field, bytes) in vectors {
-                            let model_id = self
-                                .schema
-                                .mappings
-                                .properties
-                                .get(&field)
-                                .and_then(|m| m.model_id.as_deref());
+                        for (field, model_id, bytes) in vectors {
                             tx.execute(
                                 "INSERT INTO _source_vectors(rowid,field,model_id,vector) VALUES(?1,?2,?3,?4)",
                                 params![rowid, field, model_id, bytes],
@@ -1628,7 +2068,12 @@ impl ShardTransport for LocalShard {
             let receipt_json = serde_json::to_string(&response).expect("serialize BulkResponse");
             tx.execute(
                 "INSERT INTO _requests(id,revision,receipt,capture,undo_of) VALUES(?1,?2,?3,?4,NULL)",
-                params![req_id, next_rev, receipt_json, capture_bytes.unwrap_or_default()],
+                params![
+                    req_id,
+                    next_rev,
+                    receipt_json,
+                    capture_bytes.unwrap_or_default()
+                ],
             )
             .map_err(map_sqlite_err)?;
             for &rid in &dedup_rowids {
@@ -1651,97 +2096,183 @@ impl ShardTransport for LocalShard {
     ) -> Result<SearchResponse, DslError> {
         req.validate()?;
         let start = Instant::now();
-        let conn = self.reader.lock().expect("reader lock");
+        let cancel_ref = cancelled.as_deref();
 
-        if let Some(ref flag) = cancelled {
-            if flag.load(Ordering::SeqCst) {
-                return Err(DslError::Cancelled);
-            }
-            let flag_clone = flag.clone();
-            conn.progress_handler(128, Some(move || flag_clone.load(Ordering::SeqCst)))
-                .map_err(map_sqlite_err)?;
-        }
+        // 1. Resolve any Query::Neural embeddings OUTSIDE the SQLite read transaction.
+        let effective_raw = match (&req.query, &req.knn) {
+            (Some(q), Some(k)) => Query::Hybrid(vecsearch_dsl::HybridQuery {
+                queries: vec![q.clone(), Query::Knn(k.clone())],
+                rrf_k: 60.0,
+                weights: None,
+            }),
+            (Some(q), None) => q.clone(),
+            (None, Some(k)) => Query::Knn(k.clone()),
+            (None, None) => Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
+        };
+        let effective_query = self.resolve_neural_queries(&effective_raw, cancel_ref)?;
 
-        let exec_result = (|| -> Result<SearchResponse, DslError> {
-            let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-
-            let effective_query = match (&req.query, &req.knn) {
-                (Some(q), Some(k)) => Query::Hybrid(vecsearch_dsl::HybridQuery {
-                    queries: vec![q.clone(), Query::Knn(k.clone())],
-                    rrf_k: 60.0,
-                    weights: None,
-                }),
-                (Some(q), None) => q.clone(),
-                (None, Some(k)) => Query::Knn(k.clone()),
-                (None, None) => Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
-            };
-
-            let cap = (req.from + req.size).max(100);
-            let (mut scored, mode, approximate, candidates_evaluated) =
-                self.eval_query(&tx, &effective_query, None, cap)?;
-
-            let total_matches = scored.len() as u64;
-            let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();
-            let aggregations = self.compute_aggs(&tx, &req.aggs, &matched_rowids)?;
-
-            if !req.sort.is_empty() {
-                let mut sort_vals: HashMap<i64, Vec<Option<Value>>> =
-                    HashMap::with_capacity(scored.len());
-                for &(rid, _) in &scored {
-                    let json_text: String = tx
-                        .query_row("SELECT json(_source) FROM _docs WHERE rowid=?1", [rid], |r| {
-                            r.get(0)
-                        })
-                        .map_err(map_sqlite_err)?;
-                    let val: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
-                    let mut keys = Vec::with_capacity(req.sort.len());
-                    for spec in &req.sort {
-                        if let Some((field, _)) = spec.0.iter().next() {
-                            keys.push(val.get(field).cloned());
-                        }
-                    }
-                    sort_vals.insert(rid, keys);
+        // 2. Execute SQLite read snapshot cleanly and release lock before any reranker runs.
+        let (mut hits, total_matches, aggregations, mut mode, approximate, candidates_evaluated) = {
+            let conn = self.reader.lock().expect("reader lock");
+            if let Some(ref flag) = cancelled {
+                if flag.load(Ordering::SeqCst) {
+                    return Err(DslError::Cancelled);
                 }
-                scored.sort_by(|a, b| {
-                    let ka = &sort_vals[&a.0];
-                    let kb = &sort_vals[&b.0];
-                    for (idx, spec) in req.sort.iter().enumerate() {
-                        if let Some((_, order)) = spec.0.iter().next() {
-                            let ord = compare_json_opt(ka[idx].as_ref(), kb[idx].as_ref());
-                            let ord = match order {
-                                SortOrder::Asc => ord,
-                                SortOrder::Desc => ord.reverse(),
-                            };
-                            if ord != std::cmp::Ordering::Equal {
-                                return ord;
+                let flag_clone = flag.clone();
+                conn.progress_handler(128, Some(move || flag_clone.load(Ordering::SeqCst)))
+                    .map_err(map_sqlite_err)?;
+            }
+
+            let res = (|| -> Result<_, DslError> {
+                let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+                let rerank_window = req
+                    .rescore
+                    .as_ref()
+                    .map(|r| r.window_size)
+                    .unwrap_or(0);
+                let fetch_limit = (req.from + req.size).max(rerank_window).max(100);
+                let (mut scored, mode, approximate, candidates_evaluated) =
+                    self.eval_query(&tx, &effective_query, None, fetch_limit)?;
+
+                let total_matches = scored.len() as u64;
+                let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();
+                let aggregations = self.compute_aggs(&tx, &req.aggs, &matched_rowids)?;
+
+                if !req.sort.is_empty() {
+                    let mut sort_vals: HashMap<i64, Vec<Option<Value>>> =
+                        HashMap::with_capacity(scored.len());
+                    for &(rid, _) in &scored {
+                        let json_text: String = tx
+                            .query_row(
+                                "SELECT json(_source) FROM _docs WHERE rowid=?1",
+                                [rid],
+                                |r| r.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let val: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
+                        let mut keys = Vec::with_capacity(req.sort.len());
+                        for spec in &req.sort {
+                            if let Some((field, _)) = spec.0.iter().next() {
+                                keys.push(val.get(field).cloned());
                             }
                         }
+                        sort_vals.insert(rid, keys);
                     }
-                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                });
-            }
+                    scored.sort_by(|a, b| {
+                        let ka = &sort_vals[&a.0];
+                        let kb = &sort_vals[&b.0];
+                        for (idx, spec) in req.sort.iter().enumerate() {
+                            if let Some((_, order)) = spec.0.iter().next() {
+                                let ord = compare_json_opt(ka[idx].as_ref(), kb[idx].as_ref());
+                                let ord = match order {
+                                    SortOrder::Asc => ord,
+                                    SortOrder::Desc => ord.reverse(),
+                                };
+                                if ord != std::cmp::Ordering::Equal {
+                                    return ord;
+                                }
+                            }
+                        }
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                }
 
-            let max_score = scored.iter().map(|(_, s)| *s).reduce(f64::max);
-            let page = scored
-                .into_iter()
-                .skip(req.from)
-                .take(req.size)
-                .collect::<Vec<_>>();
+                let take_count = if req.rescore.is_some() {
+                    (req.from + req.size).max(rerank_window)
+                } else {
+                    req.from + req.size
+                };
+                let page = scored.into_iter().take(take_count).collect::<Vec<_>>();
 
-            let mut hits = Vec::with_capacity(page.len());
-            let mut stmt = tx
-                .prepare("SELECT doc_id, json(_source) FROM _docs WHERE rowid=?1")
-                .map_err(map_sqlite_err)?;
-            for (rid, score) in page {
-                let (doc_id, json_text): (String, String) = stmt
-                    .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?)))
+                let mut fetched = Vec::with_capacity(page.len());
+                let mut stmt = tx
+                    .prepare("SELECT doc_id, json(_source) FROM _docs WHERE rowid=?1")
                     .map_err(map_sqlite_err)?;
+                for (rid, score) in page {
+                    let (doc_id, json_text): (String, String) = stmt
+                        .query_row([rid], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .map_err(map_sqlite_err)?;
+                    let full_source: Value =
+                        serde_json::from_str(&json_text).unwrap_or(Value::Null);
+                    fetched.push((doc_id, score, full_source));
+                }
+                drop(stmt);
+                tx.rollback().map_err(map_sqlite_err)?;
+
+                Ok((
+                    fetched,
+                    total_matches,
+                    aggregations,
+                    mode,
+                    approximate,
+                    candidates_evaluated,
+                ))
+            })();
+
+            if cancelled.is_some() {
+                let _ = conn.progress_handler(0, None::<fn() -> bool>);
+            }
+            res?
+        };
+
+        // 3. Optional cross-encoder reranking AFTER releasing the SQLite read lock.
+        if let Some(ref rescore) = req.rescore {
+            if let Some(ref reranker_name) = rescore.reranker {
+                let reranker = self.models.get_reranker(reranker_name).ok_or_else(|| {
+                    DslError::invalid(
+                        format!("reranker '{reranker_name}' is not registered"),
+                        format!("configure settings.rerankers.{reranker_name} or register it in Engine"),
+                    )
+                })?;
+                let text_field = rescore
+                    .text_field
+                    .as_deref()
+                    .or_else(|| self.schema.text_fields.first().map(String::as_str))
+                    .ok_or_else(|| {
+                        DslError::invalid(
+                            "rescore requires a text_field or at least one mapped text field",
+                            "pass rescore.text_field",
+                        )
+                    })?;
+                let query_text = rescore.query_text.as_deref().unwrap_or("");
+                let window = rescore.window_size.min(hits.len());
+                if window > 0 {
+                    let docs: Vec<(String, String)> = hits[..window]
+                        .iter()
+                        .map(|(id, _, src)| {
+                            let txt = src
+                                .get(text_field)
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            (id.clone(), txt)
+                        })
+                        .collect();
+                    let reranked = reranker.rerank(query_text, &docs, cancel_ref)?;
+                    let score_map: HashMap<String, f64> = reranked.into_iter().collect();
+                    for (id, score, _) in &mut hits[..window] {
+                        if let Some(&new_score) = score_map.get(id) {
+                            *score = new_score;
+                        }
+                    }
+                    hits[..window]
+                        .sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    mode = format!("{mode}+rerank({reranker_name})");
+                }
+            }
+        }
+
+        let max_score = hits.iter().map(|(_, s, _)| *s).reduce(f64::max);
+        let final_hits: Vec<Hit> = hits
+            .into_iter()
+            .skip(req.from)
+            .take(req.size)
+            .map(|(doc_id, score, full_source)| {
                 let source = match &req.source {
                     Some(SourceFilter::Enabled(false)) => None,
                     Some(SourceFilter::Fields(fields)) => {
-                        let parsed: Value = serde_json::from_str(&json_text).unwrap_or(Value::Null);
                         let mut filtered = Map::new();
-                        if let Some(obj) = parsed.as_object() {
+                        if let Some(obj) = full_source.as_object() {
                             for f in fields {
                                 if let Some(v) = obj.get(f) {
                                     filtered.insert(f.clone(), v.clone());
@@ -1750,48 +2281,41 @@ impl ShardTransport for LocalShard {
                         }
                         Some(Value::Object(filtered))
                     }
-                    _ => Some(serde_json::from_str(&json_text).unwrap_or(Value::Null)),
+                    _ => Some(full_source),
                 };
-                hits.push(Hit {
+                Hit {
                     index: self.index.clone(),
                     id: doc_id,
                     score: Some(score),
                     source,
-                });
-            }
-            drop(stmt);
-            tx.rollback().map_err(map_sqlite_err)?;
-
-            Ok(SearchResponse {
-                took: start.elapsed().as_millis() as u64,
-                timed_out: false,
-                shards: ShardStats {
-                    total: 1,
-                    successful: 1,
-                    skipped: 0,
-                    failed: 0,
-                },
-                hits: HitsMeta {
-                    total: TotalHits {
-                        value: total_matches,
-                        relation: "eq".to_string(),
-                    },
-                    max_score,
-                    hits,
-                },
-                aggregations,
-                strategy: StrategyMeta {
-                    mode,
-                    approximate,
-                    candidates_evaluated,
-                },
+                }
             })
-        })();
+            .collect();
 
-        if cancelled.is_some() {
-            let _ = conn.progress_handler(0, None::<fn() -> bool>);
-        }
-        exec_result
+        Ok(SearchResponse {
+            took: start.elapsed().as_millis() as u64,
+            timed_out: false,
+            shards: ShardStats {
+                total: 1,
+                successful: 1,
+                skipped: 0,
+                failed: 0,
+            },
+            hits: HitsMeta {
+                total: TotalHits {
+                    value: total_matches,
+                    relation: "eq".to_string(),
+                },
+                max_score,
+                hits: final_hits,
+            },
+            aggregations,
+            strategy: StrategyMeta {
+                mode,
+                approximate,
+                candidates_evaluated,
+            },
+        })
     }
 }
 
@@ -1906,7 +2430,6 @@ fn parse_interval_secs(interval: &str) -> Result<i64, DslError> {
     Ok(n * mult)
 }
 
-/// Bounded Levenshtein edit distance with early exit when distance > max_dist.
 fn levenshtein(a: &str, b: &str, max_dist: usize) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
@@ -1933,16 +2456,52 @@ fn levenshtein(a: &str, b: &str, max_dist: usize) -> usize {
     prev[b.len()]
 }
 
-// Keep unused std::io::Write import clean if needed later.
-#[allow(dead_code)]
-fn _assert_write<W: Write>(_w: &mut W) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Engine;
+    use crate::{Embedder, Engine};
     use tempfile::tempdir;
     use vecsearch_dsl::{OutputFormat, RenderOptions, parse_bulk_ndjson, render_search};
+
+    struct ToyEmbedder;
+    impl Embedder for ToyEmbedder {
+        fn model_id(&self) -> &str {
+            "toy-v1"
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+        fn embed(
+            &self,
+            texts: &[&str],
+            _cancelled: Option<&AtomicBool>,
+        ) -> Result<Vec<Vec<f32>>, DslError> {
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    let s = t.to_lowercase();
+                    vec![
+                        if s.contains("sqlite") || s.contains("database") {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        if s.contains("vector") || s.contains("hnsw") {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        if s.contains("shoe") || s.contains("run") {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        0.1,
+                    ]
+                })
+                .collect())
+        }
+    }
 
     fn sample_mapping(versioned: bool) -> CreateIndexRequest {
         CreateIndexRequest::parse_json(&format!(
@@ -1977,22 +2536,18 @@ mod tests {
         );
         let ops = parse_bulk_ndjson(ndjson, Some("products")).unwrap();
 
-        // Dry run does not persist.
         let dry = engine.bulk("products", &ops, Some("req-1"), true).unwrap();
         assert!(dry.dry_run);
         assert_eq!(engine.list_indices().unwrap()[0].docs_count, 0);
 
-        // Real write commits atomically with idempotency receipt.
         let res = engine.bulk("products", &ops, Some("req-1"), false).unwrap();
         assert!(!res.errors);
         assert_eq!(res.revision, Some(1));
         assert_eq!(engine.list_indices().unwrap()[0].docs_count, 3);
 
-        // Replaying same request_id returns cached receipt without advancing revision.
         let replay = engine.bulk("products", &ops, Some("req-1"), false).unwrap();
         assert_eq!(replay.revision, Some(1));
 
-        // Hybrid RRF + typo-tolerant match ("runing" -> "running") + terms & stats aggs.
         let req = SearchRequest::parse_json(
             r#"{
                 "query": {
@@ -2017,7 +2572,6 @@ mod tests {
         assert!(resp.aggregations.contains_key("by_cat"));
         assert!(resp.aggregations.contains_key("price_stats"));
 
-        // Verify TOON/AXI output contains compact tabular header & next hint.
         let toon = render_search(
             &resp,
             &RenderOptions {
@@ -2030,7 +2584,6 @@ mod tests {
         assert!(toon.contains("agg_by_cat["));
         assert!(toon.contains("next[1]:"));
 
-        // Verify selective Session undo reverts canonical + derived FTS/vec0 indexes atomically.
         let undo_dry = engine.undo("products", "req-1", true).unwrap();
         assert!(undo_dry.dry_run);
         assert_eq!(undo_dry.affected_ids.len(), 3);
@@ -2090,5 +2643,300 @@ mod tests {
         let resp = reopened.search("items", &req, None).unwrap();
         assert_eq!(resp.hits.hits.len(), 1);
         assert_eq!(resp.hits.hits[0].id, "b");
+    }
+
+    #[test]
+    fn oracle_parity_across_hnsw_rescore_diskann_and_ivf_gate() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+
+        let configs = [
+            ("idx_flat", r#""index_kind":"flat""#, false),
+            (
+                "idx_hnsw",
+                r#""index_kind":"hnsw","index_options":{"m":8,"ef_construction":64}"#,
+                true,
+            ),
+            (
+                "idx_rescore_int8",
+                r#""index_kind":"rescore","index_options":{"quantizer":"int8","oversample":8}"#,
+                true,
+            ),
+            (
+                "idx_rescore_bit",
+                r#""index_kind":"rescore","index_options":{"quantizer":"bit","oversample":8}"#,
+                true,
+            ),
+            (
+                "idx_diskann_int8",
+                r#""index_kind":"diskann","index_options":{"neighbor_quantizer":"int8","n_neighbors":8}"#,
+                true,
+            ),
+            (
+                "idx_diskann_bin",
+                r#""index_kind":"diskann","index_options":{"neighbor_quantizer":"binary","n_neighbors":8}"#,
+                true,
+            ),
+        ];
+
+        // Deterministic 32-doc 16-dim zero-centered dataset (signed values so bit quantizers separate clusters).
+        let mut ndjson = String::new();
+        for i in 0..32usize {
+            let mut vec = vec![-0.5f32; 16];
+            vec[i % 16] = 1.0 + (i as f32) * 0.01;
+            vec[(i + 1) % 16] = 0.2;
+            let cat = if i % 2 == 0 { "even" } else { "odd" };
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"d{i}\"}}}}\n"));
+            ndjson.push_str(&format!(
+                "{{\"cat\":\"{cat}\",\"emb\":{}}}\n",
+                serde_json::to_string(&vec).unwrap()
+            ));
+        }
+
+        let mut query_vec = vec![-0.5f32; 16];
+        query_vec[5] = 1.05;
+        query_vec[6] = 0.2;
+        let query_json = format!(
+            r#"{{"knn":{{"field":"emb","vector":{},"k":3}}}}"#,
+            serde_json::to_string(&query_vec).unwrap()
+        );
+        let filtered_json = format!(
+            r#"{{"knn":{{"field":"emb","vector":{},"k":3,"filter":{{"term":{{"cat":"even"}}}}}}}}"#,
+            serde_json::to_string(&query_vec).unwrap()
+        );
+
+        let mut oracle_top1 = String::new();
+        let mut oracle_filtered_top1 = String::new();
+
+        for (name, extra, expect_approx) in configs {
+            let mapping = CreateIndexRequest::parse_json(&format!(
+                r#"{{
+                    "mappings": {{
+                        "properties": {{
+                            "cat": {{ "type": "keyword" }},
+                            "emb": {{ "type": "knn_vector", "dimension": 16, "space_type": "l2", {extra} }}
+                        }}
+                    }}
+                }}"#
+            ))
+            .unwrap();
+            engine.create_index(name, &mapping).unwrap();
+            let ops = parse_bulk_ndjson(&ndjson, Some(name)).unwrap();
+            engine.bulk(name, &ops, None, false).unwrap();
+
+            let resp = engine
+                .search(name, &SearchRequest::parse_json(&query_json).unwrap(), None)
+                .unwrap();
+            assert_eq!(resp.strategy.approximate, expect_approx, "index {name}");
+            assert_eq!(resp.hits.hits.len(), 3, "index {name}");
+            if name == "idx_flat" {
+                oracle_top1 = resp.hits.hits[0].id.clone();
+                assert_eq!(oracle_top1, "d5");
+            } else {
+                assert_eq!(
+                    resp.hits.hits[0].id, oracle_top1,
+                    "top-1 mismatch vs flat oracle for {name}"
+                );
+            }
+
+            let f_resp = engine
+                .search(
+                    name,
+                    &SearchRequest::parse_json(&filtered_json).unwrap(),
+                    None,
+                )
+                .unwrap();
+            assert_eq!(f_resp.hits.hits.len(), 3, "filtered {name}");
+            for hit in &f_resp.hits.hits {
+                assert_eq!(hit.source.as_ref().unwrap()["cat"], "even");
+            }
+            if name == "idx_flat" {
+                oracle_filtered_top1 = f_resp.hits.hits[0].id.clone();
+            } else {
+                assert_eq!(
+                    f_resp.hits.hits[0].id, oracle_filtered_top1,
+                    "filtered top-1 mismatch vs flat oracle for {name}"
+                );
+            }
+        }
+
+        // Default bindings/rust build omits experimental IVF; verify clean fail-fast 400.
+        let ivf_mapping = CreateIndexRequest::parse_json(
+            r#"{
+                "mappings": {
+                    "properties": {
+                        "emb": { "type": "knn_vector", "dimension": 16, "index_kind": "ivf" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ivf_err = engine.create_index("idx_ivf", &ivf_mapping).unwrap_err();
+        assert_eq!(ivf_err.http_status(), 400);
+        assert_eq!(ivf_err.envelope().error.error_type, "unsupported_clause");
+    }
+
+    #[test]
+    fn sparse_inverted_index_hybrid_and_undo() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let mapping = CreateIndexRequest::parse_json(
+            r#"{
+                "settings": { "versioned": true },
+                "mappings": {
+                    "properties": {
+                        "title": { "type": "text" },
+                        "cat": { "type": "keyword" },
+                        "dense": { "type": "knn_vector", "dimension": 2, "index_kind": "hnsw" },
+                        "splade": { "type": "sparse_vector" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        engine.create_index("hybrid3", &mapping).unwrap();
+
+        let ndjson = concat!(
+            "{\"index\":{\"_id\":\"s1\"}}\n",
+            "{\"title\":\"sqlite embedded vector engine\",\"cat\":\"db\",\"dense\":[1.0,0.0],\"splade\":{\"10\":2.0,\"42\":3.0}}\n",
+            "{\"index\":{\"_id\":\"s2\"}}\n",
+            "{\"title\":\"cloud log aggregator\",\"cat\":\"ops\",\"dense\":[0.0,1.0],\"splade\":{\"10\":0.5,\"99\":4.0}}\n"
+        );
+        let ops = parse_bulk_ndjson(ndjson, Some("hybrid3")).unwrap();
+        engine.bulk("hybrid3", &ops, Some("sp-1"), false).unwrap();
+
+        // Exact sparse inverted dot-product: s1 = 2*1 + 3*2 = 8.0, s2 = 0.5*1 = 0.5
+        let sp_req = SearchRequest::parse_json(
+            r#"{"query":{"sparse_vector":{"field":"splade","tokens":{"10":1.0,"42":2.0},"k":2}}}"#,
+        )
+        .unwrap();
+        let sp_resp = engine.search("hybrid3", &sp_req, None).unwrap();
+        assert_eq!(sp_resp.strategy.mode, "sparse_inverted_dot");
+        assert!(!sp_resp.strategy.approximate);
+        assert_eq!(sp_resp.hits.hits[0].id, "s1");
+        assert!((sp_resp.hits.hits[0].score.unwrap() - 8.0).abs() < 1e-5);
+
+        // 3-way hybrid (FTS5 + HNSW dense + Sparse inverted)
+        let tri_req = SearchRequest::parse_json(
+            r#"{
+                "query": {
+                    "hybrid": {
+                        "queries": [
+                            { "match": { "title": "sqlite" } },
+                            { "knn": { "field": "dense", "vector": [1.0, 0.0], "k": 2 } },
+                            { "sparse_vector": { "field": "splade", "tokens": { "42": 1.0 }, "k": 2 } }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let tri_resp = engine.search("hybrid3", &tri_req, None).unwrap();
+        assert_eq!(tri_resp.hits.hits[0].id, "s1");
+        assert!(tri_resp.strategy.approximate);
+
+        // Undo clears _sparse_postings atomically too.
+        engine.undo("hybrid3", "sp-1", false).unwrap();
+        let after = engine.search("hybrid3", &sp_req, None).unwrap();
+        assert_eq!(after.hits.total.value, 0);
+    }
+
+    #[test]
+    fn pluggable_embedder_neural_auto_embed_space_guard_and_subprocess_reranker() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        engine.register_embedder("toy-v1", Arc::new(ToyEmbedder));
+
+        // Persistent python3 JSONL subprocess reranker that boosts docs mentioning "hnsw".
+        let py_script = concat!(
+            "import sys, json\n",
+            "for line in sys.stdin:\n",
+            "    req = json.loads(line)\n",
+            "    out = [{'id': c['id'], 'score': 10.0 if 'hnsw' in c['text'].lower() else 1.0} for c in req['candidates']]\n",
+            "    print(json.dumps(out), flush=True)\n"
+        );
+        let mapping = CreateIndexRequest::parse_json(&format!(
+            r#"{{
+                "settings": {{
+                    "rerankers": {{
+                        "py-rerank": {{
+                            "type": "subprocess",
+                            "command": ["python3", "-c", {}],
+                            "persistent": true
+                        }}
+                    }}
+                }},
+                "mappings": {{
+                    "properties": {{
+                        "title": {{ "type": "text" }},
+                        "emb": {{
+                            "type": "knn_vector",
+                            "dimension": 4,
+                            "index_kind": "hnsw",
+                            "model_id": "toy-v1",
+                            "model_rev": "2026-11",
+                            "source_field": "title"
+                        }}
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(py_script).unwrap()
+        ))
+        .unwrap();
+        engine.create_index("semantic", &mapping).unwrap();
+
+        // Ingest without raw vectors: auto-embedded via ToyEmbedder outside write lock!
+        let ndjson = concat!(
+            "{\"index\":{\"_id\":\"n1\"}}\n",
+            "{\"title\":\"SQLite database engine\"}\n",
+            "{\"index\":{\"_id\":\"n2\"}}\n",
+            "{\"title\":\"SQLite HNSW vector index\"}\n",
+            "{\"index\":{\"_id\":\"n3\"}}\n",
+            "{\"title\":\"Running shoes review\"}\n"
+        );
+        let ops = parse_bulk_ndjson(ndjson, Some("semantic")).unwrap();
+        engine.bulk("semantic", &ops, None, false).unwrap();
+
+        // Strict embedding space guard rejects mismatched model_id or model_rev.
+        let bad_model = SearchRequest::parse_json(
+            r#"{"query":{"neural":{"field":"emb","query_text":"sqlite","k":2,"model_id":"other-model"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            engine.search("semantic", &bad_model, None).unwrap_err().http_status(),
+            409
+        );
+        let bad_rev = SearchRequest::parse_json(
+            r#"{"query":{"neural":{"field":"emb","query_text":"sqlite","k":2,"model_rev":"old-rev"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            engine.search("semantic", &bad_rev, None).unwrap_err().http_status(),
+            409
+        );
+
+        // Plain-text Neural search + subprocess Reranker rescore!
+        let neural_rescore = SearchRequest::parse_json(
+            r#"{
+                "query": {
+                    "neural": {
+                        "field": "emb",
+                        "query_text": "sqlite database",
+                        "k": 3
+                    }
+                },
+                "rescore": {
+                    "window_size": 3,
+                    "reranker": "py-rerank",
+                    "query_text": "hnsw vector",
+                    "text_field": "title"
+                }
+            }"#,
+        )
+        .unwrap();
+        let resp = engine.search("semantic", &neural_rescore, None).unwrap();
+        assert_eq!(resp.hits.hits[0].id, "n2");
+        assert_eq!(resp.hits.hits[0].score, Some(10.0));
+        assert!(resp.strategy.mode.contains("rerank(py-rerank)"));
     }
 }

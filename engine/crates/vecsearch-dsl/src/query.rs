@@ -145,6 +145,8 @@ pub struct KnnQuery {
     pub filter: Option<Box<Query>>,
     #[serde(default)]
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_rev: Option<String>,
 }
 
 impl KnnQuery {
@@ -159,6 +161,72 @@ impl KnnQuery {
             return Err(DslError::invalid(
                 "knn vector must be non-empty finite floats",
                 "pass finite float32 values matching the mapped field dimension",
+            ));
+        }
+        if let Some(f) = &self.filter {
+            f.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NeuralQuery {
+    pub field: String,
+    pub query_text: String,
+    pub k: usize,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_rev: Option<String>,
+    #[serde(default)]
+    pub filter: Option<Box<Query>>,
+}
+
+impl NeuralQuery {
+    pub fn validate(&self) -> Result<(), DslError> {
+        if self.query_text.trim().is_empty() || self.query_text.chars().count() > 4096 {
+            return Err(DslError::invalid(
+                "neural query_text must be 1..=4096 non-blank characters",
+                "pass a non-empty natural-language query_text string",
+            ));
+        }
+        if self.k == 0 || self.k > 4096 {
+            return Err(DslError::invalid(
+                "neural k must be in 1..=4096",
+                "set k between 1 and 4096",
+            ));
+        }
+        if let Some(f) = &self.filter {
+            f.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SparseVectorQuery {
+    pub field: String,
+    pub tokens: BTreeMap<u32, f32>,
+    pub k: usize,
+    #[serde(default)]
+    pub filter: Option<Box<Query>>,
+}
+
+impl SparseVectorQuery {
+    pub fn validate(&self) -> Result<(), DslError> {
+        if self.k == 0 || self.k > 4096 {
+            return Err(DslError::invalid(
+                "sparse_vector k must be in 1..=4096",
+                "set k between 1 and 4096",
+            ));
+        }
+        if self.tokens.is_empty() || self.tokens.values().any(|v| !v.is_finite()) {
+            return Err(DslError::invalid(
+                "sparse_vector tokens must be non-empty finite float weights keyed by u32 term id",
+                "pass {\"tokens\":{\"1\":1.5,\"42\":0.8}}",
             ));
         }
         if let Some(f) = &self.filter {
@@ -207,6 +275,10 @@ pub enum Query {
     Bool(BoolQuery),
     #[serde(rename = "knn")]
     Knn(KnnQuery),
+    #[serde(rename = "neural")]
+    Neural(NeuralQuery),
+    #[serde(rename = "sparse_vector")]
+    SparseVector(SparseVectorQuery),
     #[serde(rename = "hybrid")]
     Hybrid(HybridQuery),
 }
@@ -290,6 +362,8 @@ impl Query {
                 Ok(())
             }
             Self::Knn(k) => k.validate(),
+            Self::Neural(n) => n.validate(),
+            Self::SparseVector(s) => s.validate(),
             Self::Hybrid(h) => {
                 if h.queries.len() < 2 {
                     return Err(DslError::invalid(
@@ -320,6 +394,10 @@ pub struct RescoreSpec {
     pub window_size: usize,
     #[serde(default)]
     pub reranker: Option<String>,
+    #[serde(default)]
+    pub query_text: Option<String>,
+    #[serde(default)]
+    pub text_field: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

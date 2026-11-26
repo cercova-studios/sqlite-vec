@@ -1,3 +1,4 @@
+use crate::models::{Embedder, ModelRegistry, Reranker};
 use crate::shard::{LocalShard, UndoPlan};
 use crate::transport::ShardTransport;
 use serde::{Deserialize, Serialize};
@@ -32,11 +33,19 @@ pub struct UndoResult {
 
 pub struct Engine {
     data_dir: PathBuf,
+    models: Arc<ModelRegistry>,
     indices: RwLock<BTreeMap<String, Arc<LocalShard>>>,
 }
 
 impl Engine {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, DslError> {
+        Self::open_with_models(data_dir, Arc::new(ModelRegistry::new()))
+    }
+
+    pub fn open_with_models(
+        data_dir: impl AsRef<Path>,
+        models: Arc<ModelRegistry>,
+    ) -> Result<Self, DslError> {
         let data_dir = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(&data_dir).map_err(|e| DslError::Storage {
             reason: format!("create data dir {}: {e}", data_dir.display()),
@@ -54,7 +63,7 @@ impl Engine {
             if path.extension().and_then(|s| s.to_str()) == Some("db") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     if is_valid_identifier(stem) {
-                        let shard = LocalShard::open(stem, &path)?;
+                        let shard = LocalShard::open(stem, &path, models.clone())?;
                         loaded.insert(stem.to_string(), Arc::new(shard));
                     }
                 }
@@ -63,12 +72,25 @@ impl Engine {
 
         Ok(Self {
             data_dir,
+            models,
             indices: RwLock::new(loaded),
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn models(&self) -> &Arc<ModelRegistry> {
+        &self.models
+    }
+
+    pub fn register_embedder(&self, name: impl Into<String>, embedder: Arc<dyn Embedder>) {
+        self.models.register_embedder(name, embedder);
+    }
+
+    pub fn register_reranker(&self, name: impl Into<String>, reranker: Arc<dyn Reranker>) {
+        self.models.register_reranker(name, reranker);
     }
 
     fn shard(&self, index: &str) -> Result<Arc<LocalShard>, DslError> {
@@ -97,7 +119,7 @@ impl Engine {
             return Err(DslError::unsupported(
                 "settings.storage=tiered",
                 "tiered Lance storage requires Phase 5 (--features lance)",
-                "use settings.storage=\"sqlite\" in Phase 1",
+                "use settings.storage=\"sqlite\" in Phase 1-4",
             ));
         }
         let mut guard = self.indices.write().expect("indices lock");
@@ -112,7 +134,7 @@ impl Engine {
                 index: index.to_string(),
             });
         }
-        let shard = Arc::new(LocalShard::create(index, &path, req)?);
+        let shard = Arc::new(LocalShard::create(index, &path, req, self.models.clone())?);
         let info = shard.info()?;
         guard.insert(index.to_string(), shard);
         Ok(info)

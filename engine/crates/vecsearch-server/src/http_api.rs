@@ -329,4 +329,102 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn http_phase2_hnsw_sparse_and_subprocess_neural() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(Engine::open(dir.path()).unwrap());
+        let empty_headers = http::HeaderMap::new();
+
+        let py_embed = concat!(
+            "import sys, json\n",
+            "for line in sys.stdin:\n",
+            "    req = json.loads(line)\n",
+            "    vecs = [[1.0 if 'rust' in t.lower() else 0.0, 1.0 if 'sqlite' in t.lower() else 0.0] for t in req['inputs']]\n",
+            "    print(json.dumps({'embeddings': vecs}), flush=True)\n"
+        );
+        let mapping = format!(
+            r#"{{
+                "settings": {{
+                    "embedders": {{
+                        "py-emb": {{
+                            "type": "subprocess",
+                            "command": ["python3", "-c", {}],
+                            "dimensions": 2,
+                            "persistent": true
+                        }}
+                    }}
+                }},
+                "mappings": {{
+                    "properties": {{
+                        "title": {{ "type": "text" }},
+                        "emb": {{
+                            "type": "knn_vector",
+                            "dimension": 2,
+                            "index_kind": "hnsw",
+                            "model_id": "py-emb",
+                            "source_field": "title"
+                        }},
+                        "sparse": {{ "type": "sparse_vector" }}
+                    }}
+                }}
+            }}"#,
+            serde_json::to_string(py_embed).unwrap()
+        );
+        let r = dispatch(
+            engine.clone(),
+            Method::PUT,
+            "/hybrid_api",
+            None,
+            &empty_headers,
+            Bytes::from(mapping),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let bulk = concat!(
+            "{\"index\":{\"_id\":\"h1\"}}\n",
+            "{\"title\":\"Rust SQLite search engine\",\"sparse\":{\"7\":3.0}}\n",
+            "{\"index\":{\"_id\":\"h2\"}}\n",
+            "{\"title\":\"Java cluster notes\",\"sparse\":{\"9\":1.0}}\n"
+        );
+        let r = dispatch(
+            engine.clone(),
+            Method::POST,
+            "/hybrid_api/_bulk",
+            None,
+            &empty_headers,
+            Bytes::from(bulk),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+
+        let search = r#"{
+            "query": {
+                "hybrid": {
+                    "queries": [
+                        { "neural": { "field": "emb", "query_text": "rust sqlite", "k": 2 } },
+                        { "sparse_vector": { "field": "sparse", "tokens": { "7": 2.0 }, "k": 2 } }
+                    ]
+                }
+            }
+        }"#;
+        let mut toon_headers = http::HeaderMap::new();
+        toon_headers.insert(header::ACCEPT, "text/toon".parse().unwrap());
+        let r = dispatch(
+            engine.clone(),
+            Method::POST,
+            "/hybrid_api/_search",
+            None,
+            &toon_headers,
+            Bytes::from(search),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("strategy: hybrid_rrf"));
+        assert!(text.contains("approximate: true"));
+        assert!(text.contains("h1,"));
+    }
 }
