@@ -40,6 +40,8 @@ can differ. The summaries below are historical findings, not fresh test passes.
 
 ## Results by experiment
 
+For cross-file code search, use the [one-shot hybrid baseline and replay](2026-11-26-cross-file/REPLAY.md). It searches once, fetches 12 revision-checked windows, and packs up to 256 tokens. The 18 frozen questions cover one repository.
+
 | Experiment | Recorded result and interpretation | Reproduction/details |
 | --- | --- | --- |
 | HNSW alpha pruning | The synthetic alpha=1.1 throughput claim did not generalize across GloVe/SIFT and paired timing. Keep alpha=1.0. | [2026-10-26-hnsw-alpha](2026-10-26-hnsw-alpha/README.md), [report](2026-10-26-hnsw-alpha/REPORT.md) |
