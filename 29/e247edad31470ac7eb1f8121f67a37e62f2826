@@ -1,0 +1,19 @@
+benchmarks-ann/cross-file/restore_trace.py
+  s_91efa7142fb0c8::t_e026d1c408e2d5 27-28
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "29e247edad31470ac7eb1f8121f67a37e62f2826",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
