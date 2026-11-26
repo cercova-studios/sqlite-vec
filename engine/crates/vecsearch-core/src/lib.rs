@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod fuzzy;
 pub mod models;
 pub mod shard;
 pub mod transport;

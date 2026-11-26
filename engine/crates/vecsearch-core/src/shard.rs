@@ -1,3 +1,4 @@
+use crate::fuzzy::FuzzyLexicon;
 use crate::models::ModelRegistry;
 use crate::transport::ShardTransport;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -22,7 +23,7 @@ use vecsearch_dsl::{
     TotalHits, VectorIndexKind, VectorIndexOptions, VectorMetric,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 pub struct UndoPlan {
     pub affected_ids: Vec<String>,
@@ -38,7 +39,6 @@ struct DenseFieldMeta {
     index_options: VectorIndexOptions,
     model_id: Option<String>,
     model_rev: Option<String>,
-    source_field: Option<String>,
 }
 
 struct ShardSchema {
@@ -47,6 +47,8 @@ struct ShardSchema {
     text_fields: Vec<String>,
     dense_fields: Vec<DenseFieldMeta>,
     sparse_fields: Vec<String>,
+    kw_fields: Vec<(String, FieldKind)>,
+    num_fields: Vec<(String, FieldKind)>,
 }
 
 impl ShardSchema {
@@ -54,6 +56,8 @@ impl ShardSchema {
         let mut text_fields = Vec::new();
         let mut dense_fields = Vec::new();
         let mut sparse_fields = Vec::new();
+        let mut kw_fields = Vec::new();
+        let mut num_fields = Vec::new();
         for (name, field) in &mappings.properties {
             match field.kind {
                 FieldKind::Text => text_fields.push(name.clone()),
@@ -66,11 +70,18 @@ impl ShardSchema {
                         index_options: field.index_options.clone().unwrap_or_default(),
                         model_id: field.model_id.clone(),
                         model_rev: field.model_rev.clone(),
-                        source_field: field.source_field.clone(),
                     });
                 }
                 FieldKind::SparseVector => sparse_fields.push(name.clone()),
-                _ => {}
+                FieldKind::Keyword | FieldKind::Boolean | FieldKind::Date => {
+                    kw_fields.push((name.clone(), field.kind));
+                    if field.kind == FieldKind::Date {
+                        num_fields.push((name.clone(), field.kind));
+                    }
+                }
+                FieldKind::Long | FieldKind::Integer | FieldKind::Double | FieldKind::Float => {
+                    num_fields.push((name.clone(), field.kind));
+                }
             }
         }
         Self {
@@ -79,6 +90,8 @@ impl ShardSchema {
             text_fields,
             dense_fields,
             sparse_fields,
+            kw_fields,
+            num_fields,
         }
     }
 
@@ -88,6 +101,14 @@ impl ShardSchema {
 
     fn dense_field(&self, name: &str) -> Option<&DenseFieldMeta> {
         self.dense_fields.iter().find(|f| f.name == name)
+    }
+
+    fn is_kw_indexed(&self, field: &str) -> bool {
+        self.kw_fields.iter().any(|(f, _)| f == field)
+    }
+
+    fn is_num_indexed(&self, field: &str) -> bool {
+        self.num_fields.iter().any(|(f, _)| f == field)
     }
 }
 
@@ -140,7 +161,7 @@ pub struct LocalShard {
     models: Arc<ModelRegistry>,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
-    vocab_cache: Mutex<(i64, Vec<String>)>,
+    lexicon: Mutex<FuzzyLexicon>,
 }
 
 fn register_sqlite_vec(conn: &Connection) -> Result<(), DslError> {
@@ -202,6 +223,14 @@ fn open_read_only(path: &Path) -> Result<Connection, DslError> {
     Ok(conn)
 }
 
+fn create_facet_tables_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS _dict_terms(code INTEGER PRIMARY KEY, field TEXT NOT NULL, term TEXT NOT NULL, UNIQUE(field, term));
+     CREATE TABLE IF NOT EXISTS _facet_kw(field TEXT NOT NULL, code INTEGER NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY(field, code, rowid)) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS _facet_kw_by_rowid ON _facet_kw(rowid, field, code);
+     CREATE TABLE IF NOT EXISTS _facet_num(field TEXT NOT NULL, val REAL NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY(field, val, rowid)) WITHOUT ROWID;
+     CREATE INDEX IF NOT EXISTS _facet_num_by_rowid ON _facet_num(rowid, field, val);"
+}
+
 fn pack_sparse_blob(tokens: &BTreeMap<u32, f32>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(tokens.len() * 8);
     for (&idx, &val) in tokens {
@@ -239,6 +268,71 @@ fn parse_sparse_json_value(field: &str, val: &Value) -> Result<Vec<u8>, DslError
         }
     }
     Ok(pack_sparse_blob(&sorted))
+}
+
+fn rowids_to_json_array(ids: &[i64]) -> String {
+    let mut s = String::with_capacity(ids.len() * 7 + 2);
+    s.push('[');
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&id.to_string());
+    }
+    s.push(']');
+    s
+}
+
+fn kw_term_string(kind: FieldKind, v: &Value) -> Option<String> {
+    match (kind, v) {
+        (FieldKind::Keyword | FieldKind::Date, Value::String(s)) => Some(s.clone()),
+        (FieldKind::Boolean, Value::Bool(b)) => Some(if *b { "true" } else { "false" }.to_string()),
+        _ => None,
+    }
+}
+
+fn decode_kw_term(kind: FieldKind, term: String) -> Value {
+    if kind == FieldKind::Boolean {
+        match term.as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(term),
+        }
+    } else {
+        Value::String(term)
+    }
+}
+
+fn exact_distance(a: &[f32], b_bytes: &[u8], metric: VectorMetric) -> f32 {
+    debug_assert_eq!(a.len() * 4, b_bytes.len());
+    match metric {
+        VectorMetric::Cosine => {
+            let mut dot = 0.0f32;
+            let mut na = 0.0f32;
+            let mut nb = 0.0f32;
+            for (i, &av) in a.iter().enumerate() {
+                let bv = f32::from_le_bytes(b_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                dot += av * bv;
+                na += av * av;
+                nb += bv * bv;
+            }
+            let denom = (na * nb).sqrt();
+            if denom == 0.0 {
+                1.0
+            } else {
+                (1.0 - dot / denom).max(0.0)
+            }
+        }
+        VectorMetric::L2 | VectorMetric::InnerProduct => {
+            let mut sum = 0.0f32;
+            for (i, &av) in a.iter().enumerate() {
+                let bv = f32::from_le_bytes(b_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                let diff = av - bv;
+                sum += diff * diff;
+            }
+            sum.sqrt()
+        }
+    }
 }
 
 impl LocalShard {
@@ -283,6 +377,8 @@ impl LocalShard {
                  CREATE TABLE _source_vectors(rowid INTEGER NOT NULL REFERENCES _docs(rowid) DEFERRABLE INITIALLY DEFERRED, field TEXT NOT NULL, model_id TEXT, vector BLOB NOT NULL, PRIMARY KEY(rowid, field));",
             )
             .map_err(map_sqlite_err)?;
+            tx.execute_batch(create_facet_tables_sql())
+                .map_err(map_sqlite_err)?;
 
             if schema.settings.versioned {
                 tx.execute_batch(
@@ -364,11 +460,15 @@ impl LocalShard {
                         .dense_fields
                         .iter()
                         .any(|f| f.index_kind == VectorIndexKind::Ivf)
-                        && (msg.contains("ivf") || msg.contains("IVF") || msg.contains("Could not parse"))
+                        && (msg.contains("ivf")
+                            || msg.contains("IVF")
+                            || msg.contains("Could not parse"))
                     {
                         return Err(DslError::unsupported(
                             "index_kind=ivf",
-                            format!("linked sqlite-vec build does not have experimental IVF enabled ({msg})"),
+                            format!(
+                                "linked sqlite-vec build does not have experimental IVF enabled ({msg})"
+                            ),
                             "use index_kind \"hnsw\", \"rescore\", \"diskann\", or \"flat\", or build bindings/rust with SQLITE_VEC_ENABLE_IVF",
                         ));
                     }
@@ -397,7 +497,7 @@ impl LocalShard {
             models,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
-            vocab_cache: Mutex::new((-1, Vec::new())),
+            lexicon: Mutex::new(FuzzyLexicon::build(-1, Vec::new())),
         })
     }
 
@@ -406,7 +506,7 @@ impl LocalShard {
         path: &Path,
         models: Arc<ModelRegistry>,
     ) -> Result<Self, DslError> {
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
@@ -451,6 +551,40 @@ impl LocalShard {
             schema.default_dense_dim(),
         )?;
 
+        // Ensure Phase 3 dictionary/numeric facet tables exist when opening a Phase 1/2 DB.
+        let stored_ver: i64 = conn
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM _meta WHERE key='schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if stored_ver < SCHEMA_VERSION {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sqlite_err)?;
+            tx.execute_batch(create_facet_tables_sql())
+                .map_err(map_sqlite_err)?;
+            let mut rstmt = tx
+                .prepare("SELECT rowid FROM _docs WHERE deleted=0")
+                .map_err(map_sqlite_err)?;
+            let live_ids: Vec<i64> = rstmt
+                .query_map([], |r| r.get(0))
+                .map_err(map_sqlite_err)?
+                .collect::<Result<_, _>>()
+                .map_err(map_sqlite_err)?;
+            drop(rstmt);
+            for rid in live_ids {
+                sync_facets_only(&schema, &tx, rid)?;
+            }
+            tx.execute(
+                "UPDATE _meta SET value=?1 WHERE key='schema_version'",
+                [SCHEMA_VERSION.to_string()],
+            )
+            .map_err(map_sqlite_err)?;
+            tx.commit().map_err(map_sqlite_err)?;
+        }
+
         let reader = open_read_only(path)?;
         Ok(Self {
             index: index.to_string(),
@@ -459,12 +593,14 @@ impl LocalShard {
             models,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
-            vocab_cache: Mutex::new((-1, Vec::new())),
+            lexicon: Mutex::new(FuzzyLexicon::build(-1, Vec::new())),
         })
     }
 
-    /// Validates a document and computes any auto-embeddings OUTSIDE the SQLite write lock.
-    fn prepare_doc(&self, source: &Value) -> Result<Vec<(String, Option<String>, Vec<u8>)>, DslError> {
+    fn prepare_doc(
+        &self,
+        source: &Value,
+    ) -> Result<Vec<(String, Option<String>, Vec<u8>)>, DslError> {
         let obj = source.as_object().ok_or_else(|| {
             DslError::invalid(
                 "document source must be a JSON object",
@@ -554,11 +690,19 @@ impl LocalShard {
                         continue;
                     };
                     match mapping.kind {
-                        FieldKind::Text | FieldKind::Keyword | FieldKind::Date => {
+                        FieldKind::Text | FieldKind::Keyword => {
                             if !val.is_string() {
                                 return Err(DslError::invalid(
                                     format!("field '{field}' expects string"),
                                     format!("provide a JSON string for '{field}'"),
+                                ));
+                            }
+                        }
+                        FieldKind::Date => {
+                            if !val.is_string() && !val.is_i64() {
+                                return Err(DslError::invalid(
+                                    format!("date field '{field}' expects ISO string or epoch int"),
+                                    format!("provide a string or integer timestamp for '{field}'"),
                                 ));
                             }
                         }
@@ -613,6 +757,10 @@ impl LocalShard {
             _ => None,
         };
 
+        // 1. Dictionary-encoded keyword & numeric facet/filter indexes.
+        sync_facets_with_source(&self.schema, tx, rowid, live_source.as_ref())?;
+
+        // 2. FTS5 derived index.
         if !self.schema.text_fields.is_empty() {
             tx.execute("DELETE FROM _fts WHERE rowid=?1", [rowid])
                 .map_err(map_sqlite_err)?;
@@ -645,6 +793,7 @@ impl LocalShard {
             }
         }
 
+        // 3. Dense vec0 derived index.
         if !self.schema.dense_fields.is_empty() {
             tx.execute("DELETE FROM _vec WHERE rowid=?1", [rowid])
                 .map_err(map_sqlite_err)?;
@@ -694,6 +843,7 @@ impl LocalShard {
             }
         }
 
+        // 4. Sparse inverted posting index.
         if !self.schema.sparse_fields.is_empty() {
             tx.execute("DELETE FROM _sparse_postings WHERE rowid=?1", [rowid])
                 .map_err(map_sqlite_err)?;
@@ -708,7 +858,6 @@ impl LocalShard {
                         .optional()
                         .map_err(map_sqlite_err)?;
                     if let Some(blob) = stored {
-                        // Use native sqlite-vec-sparse.c `vec_sparse_each()` to expand postings.
                         tx.execute(
                             "INSERT INTO _sparse_postings(field, term, rowid, weight) SELECT ?1, idx, ?2, value FROM vec_sparse_each(?3)",
                             params![field, rowid, blob],
@@ -880,7 +1029,6 @@ impl LocalShard {
         })
     }
 
-    /// Recursively resolves `Query::Neural` into `Query::Knn` OUTSIDE any SQLite read transaction.
     fn resolve_neural_queries(
         &self,
         q: &Query,
@@ -938,11 +1086,9 @@ impl LocalShard {
             .model_id
             .as_deref()
             .or(meta.model_id.as_deref())
-            .ok_or_else(|| {
-                DslError::SpaceMismatch {
-                    reason: format!("neural query on '{}' has no configured model_id", n.field),
-                    hint: "set model_id on the knn_vector mapping or neural query".into(),
-                }
+            .ok_or_else(|| DslError::SpaceMismatch {
+                reason: format!("neural query on '{}' has no configured model_id", n.field),
+                hint: "set model_id on the knn_vector mapping or neural query".into(),
             })?;
         if let Some(ref mapped_id) = meta.model_id {
             if mapped_id != model_id {
@@ -999,27 +1145,27 @@ impl LocalShard {
         })
     }
 
-    fn load_vocab(&self, conn: &Connection) -> Result<Vec<String>, DslError> {
+    fn ensure_lexicon(&self, conn: &Connection) -> Result<(), DslError> {
         if self.schema.text_fields.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         let data_ver: i64 = conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(map_sqlite_err)?;
-        let mut cache = self.vocab_cache.lock().expect("vocab cache");
-        if cache.0 == data_ver {
-            return Ok(cache.1.clone());
+        let mut lex = self.lexicon.lock().expect("lexicon lock");
+        if lex.data_version == data_ver {
+            return Ok(());
         }
         let mut stmt = conn
-            .prepare("SELECT DISTINCT term FROM _fts_vocab ORDER BY term")
+            .prepare("SELECT term, doc FROM _fts_vocab ORDER BY term")
             .map_err(map_sqlite_err)?;
-        let terms: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
+        let vocab: Vec<(String, u64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)))
             .map_err(map_sqlite_err)?
             .collect::<Result<_, _>>()
             .map_err(map_sqlite_err)?;
-        *cache = (data_ver, terms.clone());
-        Ok(terms)
+        *lex = FuzzyLexicon::build(data_ver, vocab);
+        Ok(())
     }
 
     fn expand_fts_query(
@@ -1038,11 +1184,9 @@ impl LocalShard {
             return Ok(String::new());
         }
 
-        let vocab = if fuzziness.is_some() {
-            self.load_vocab(conn)?
-        } else {
-            Vec::new()
-        };
+        if fuzziness.is_some() {
+            self.ensure_lexicon(conn)?;
+        }
 
         let mut parts = Vec::with_capacity(tokens.len());
         for tok in tokens {
@@ -1063,13 +1207,9 @@ impl LocalShard {
 
             let mut alts = vec![format!("\"{tok}\"*")];
             if max_dist > 0 {
-                for term in &vocab {
-                    if term != &tok && levenshtein(&tok, term, max_dist) <= max_dist {
-                        alts.push(format!("\"{term}\""));
-                        if alts.len() >= 12 {
-                            break;
-                        }
-                    }
+                let lex = self.lexicon.lock().expect("lexicon lock");
+                for term in lex.expand(&tok, max_dist, 10) {
+                    alts.push(format!("\"{term}\""));
                 }
             }
             let group = if alts.len() == 1 {
@@ -1105,6 +1245,7 @@ impl LocalShard {
         query: &Query,
         candidate_filter: Option<&HashSet<i64>>,
         cap: usize,
+        live_docs: usize,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         match query {
             Query::MatchAll(_) => {
@@ -1135,24 +1276,10 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let mut stmt = conn
-                    .prepare("SELECT rowid, -bm25(_fts) AS score FROM _fts WHERE _fts MATCH ?1 ORDER BY bm25(_fts), rowid LIMIT ?2")
-                    .map_err(map_sqlite_err)?;
-                let rows = stmt
-                    .query_map(params![fts_expr, cap as i64], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-                    })
-                    .map_err(map_sqlite_err)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let (rid, score) = row.map_err(map_sqlite_err)?;
-                    if candidate_filter.is_none_or(|f| f.contains(&rid)) {
-                        out.push((rid, score.max(0.0001)));
-                    }
-                }
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
                 let eval = out.len() as u64;
                 let mode = if mq.fuzziness().is_some() {
-                    "fts5_fuzzy_bm25"
+                    "fts5_symspell_bm25"
                 } else {
                     "fts5_bm25"
                 };
@@ -1168,80 +1295,67 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let mut stmt = conn
-                    .prepare("SELECT rowid, -bm25(_fts) AS score FROM _fts WHERE _fts MATCH ?1 ORDER BY bm25(_fts), rowid LIMIT ?2")
-                    .map_err(map_sqlite_err)?;
-                let rows = stmt
-                    .query_map(params![fts_expr, cap as i64], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-                    })
-                    .map_err(map_sqlite_err)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let (rid, score) = row.map_err(map_sqlite_err)?;
-                    if candidate_filter.is_none_or(|f| f.contains(&rid)) {
-                        out.push((rid, score.max(0.0001)));
-                    }
-                }
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
                 let eval = out.len() as u64;
                 Ok((out, "fts5_multi_match".to_string(), false, eval))
             }
             Query::Term(map) => {
                 let (field, tq) = map.iter().next().expect("validated term");
-                let ids = self.eval_filter_field(conn, field, |val| val == Some(tq.value()))?;
+                let ids = self.eval_term_indexed(conn, field, tq.value())?;
                 let out: Vec<(i64, f64)> = ids
                     .into_iter()
                     .filter(|r| candidate_filter.is_none_or(|f| f.contains(r)))
                     .map(|r| (r, 1.0))
                     .collect();
                 let eval = out.len() as u64;
-                Ok((out, "filter_term".to_string(), false, eval))
+                Ok((out, "index_filter_term".to_string(), false, eval))
             }
             Query::Terms(tq) => {
                 let (field, vals) = tq.0.iter().next().expect("validated terms");
-                let ids = self.eval_filter_field(conn, field, |val| {
-                    val.is_some_and(|v| vals.iter().any(|cand| cand == v))
-                })?;
-                let out: Vec<(i64, f64)> = ids
-                    .into_iter()
-                    .filter(|r| candidate_filter.is_none_or(|f| f.contains(r)))
-                    .map(|r| (r, 1.0))
-                    .collect();
+                let mut union: HashSet<i64> = HashSet::new();
+                for v in vals {
+                    for rid in self.eval_term_indexed(conn, field, v)? {
+                        if candidate_filter.is_none_or(|f| f.contains(&rid)) {
+                            union.insert(rid);
+                        }
+                    }
+                }
+                let mut out: Vec<(i64, f64)> = union.into_iter().map(|r| (r, 1.0)).collect();
+                out.sort_unstable_by_key(|(r, _)| *r);
                 let eval = out.len() as u64;
-                Ok((out, "filter_terms".to_string(), false, eval))
+                Ok((out, "index_filter_terms".to_string(), false, eval))
             }
             Query::Range(rq) => {
                 let (field, bound) = rq.0.iter().next().expect("validated range");
-                let ids = self.eval_filter_field(conn, field, |val| match_range(val, bound))?;
+                let ids = self.eval_range_indexed(conn, field, bound)?;
                 let out: Vec<(i64, f64)> = ids
                     .into_iter()
                     .filter(|r| candidate_filter.is_none_or(|f| f.contains(r)))
                     .map(|r| (r, 1.0))
                     .collect();
                 let eval = out.len() as u64;
-                Ok((out, "filter_range".to_string(), false, eval))
+                Ok((out, "index_filter_range".to_string(), false, eval))
             }
             Query::Exists(eq) => {
-                let ids = self.eval_filter_field(conn, &eq.field, |val| {
-                    val.is_some_and(|v| !v.is_null())
-                })?;
+                let ids = self.eval_exists_indexed(conn, &eq.field)?;
                 let out: Vec<(i64, f64)> = ids
                     .into_iter()
                     .filter(|r| candidate_filter.is_none_or(|f| f.contains(r)))
                     .map(|r| (r, 1.0))
                     .collect();
                 let eval = out.len() as u64;
-                Ok((out, "filter_exists".to_string(), false, eval))
+                Ok((out, "index_filter_exists".to_string(), false, eval))
             }
-            Query::Knn(knn) => self.eval_knn(conn, knn, candidate_filter),
+            Query::Knn(knn) => self.eval_knn(conn, knn, candidate_filter, live_docs),
             Query::Neural(_) => unreachable!("resolved before opening read transaction"),
-            Query::SparseVector(sv) => self.eval_sparse(conn, sv, candidate_filter),
+            Query::SparseVector(sv) => self.eval_sparse(conn, sv, candidate_filter, live_docs),
             Query::Bool(b) => {
                 let mut allowed: Option<HashSet<i64>> = candidate_filter.cloned();
                 let mut total_eval = 0u64;
 
                 for f in &b.filter {
-                    let (rows, _, _, ev) = self.eval_query(conn, f, allowed.as_ref(), 100_000)?;
+                    let (rows, _, _, ev) =
+                        self.eval_query(conn, f, allowed.as_ref(), 1_000_000, live_docs)?;
                     total_eval += ev;
                     let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
                     allowed = Some(match allowed {
@@ -1252,7 +1366,8 @@ impl LocalShard {
 
                 let mut excluded: HashSet<i64> = HashSet::new();
                 for mn in &b.must_not {
-                    let (rows, _, _, ev) = self.eval_query(conn, mn, allowed.as_ref(), 100_000)?;
+                    let (rows, _, _, ev) =
+                        self.eval_query(conn, mn, allowed.as_ref(), 1_000_000, live_docs)?;
                     total_eval += ev;
                     excluded.extend(rows.into_iter().map(|(r, _)| r));
                 }
@@ -1267,7 +1382,8 @@ impl LocalShard {
                 if !b.must.is_empty() {
                     let mut active_set: Option<HashSet<i64>> = allowed.clone();
                     for m in &b.must {
-                        let (rows, _, a, ev) = self.eval_query(conn, m, active_set.as_ref(), cap)?;
+                        let (rows, _, a, ev) =
+                            self.eval_query(conn, m, active_set.as_ref(), cap, live_docs)?;
                         approx |= a;
                         total_eval += ev;
                         let next_set: HashSet<i64> = rows.iter().map(|(r, _)| *r).collect();
@@ -1286,7 +1402,8 @@ impl LocalShard {
                     }
                 } else if !b.should.is_empty() {
                     for sh in &b.should {
-                        let (rows, _, a, ev) = self.eval_query(conn, sh, allowed.as_ref(), cap)?;
+                        let (rows, _, a, ev) =
+                            self.eval_query(conn, sh, allowed.as_ref(), cap, live_docs)?;
                         approx |= a;
                         total_eval += ev;
                         for (r, s) in rows {
@@ -1307,6 +1424,7 @@ impl LocalShard {
                         &Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
                         None,
                         cap,
+                        live_docs,
                     )?;
                     total_eval += ev;
                     for (r, s) in rows {
@@ -1320,7 +1438,7 @@ impl LocalShard {
                     let filter_keys: HashSet<i64> = scores.keys().copied().collect();
                     for sh in &b.should {
                         let (rows, _, a, ev) =
-                            self.eval_query(conn, sh, Some(&filter_keys), cap)?;
+                            self.eval_query(conn, sh, Some(&filter_keys), cap, live_docs)?;
                         approx |= a;
                         total_eval += ev;
                         for (r, s) in rows {
@@ -1345,7 +1463,8 @@ impl LocalShard {
                         .as_ref()
                         .and_then(|w| w.get(branch_idx).copied())
                         .unwrap_or(1.0);
-                    let (rows, _, a, ev) = self.eval_query(conn, sub, candidate_filter, cap)?;
+                    let (rows, _, a, ev) =
+                        self.eval_query(conn, sub, candidate_filter, cap, live_docs)?;
                     approx |= a;
                     total_eval += ev;
                     for (rank, (rid, _)) in rows.into_iter().enumerate() {
@@ -1360,11 +1479,206 @@ impl LocalShard {
         }
     }
 
+    fn run_fts(
+        &self,
+        conn: &Connection,
+        fts_expr: &str,
+        candidate_filter: Option<&HashSet<i64>>,
+        cap: usize,
+    ) -> Result<Vec<(i64, f64)>, DslError> {
+        if let Some(filter) = candidate_filter {
+            if filter.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut ids: Vec<i64> = filter.iter().copied().collect();
+            ids.sort_unstable();
+            let json_ids = rowids_to_json_array(&ids);
+            let mut stmt = conn
+                .prepare(
+                    "WITH allowed AS (SELECT value AS id FROM json_each(?2))
+                     SELECT _fts.rowid, -bm25(_fts) AS score
+                     FROM _fts
+                     WHERE _fts MATCH ?1 AND EXISTS (SELECT 1 FROM allowed WHERE allowed.id = _fts.rowid)
+                     ORDER BY bm25(_fts), _fts.rowid
+                     LIMIT ?3",
+                )
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(params![fts_expr, json_ids, cap as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
+                })
+                .map_err(map_sqlite_err)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+        }
+
+        let mut stmt = conn
+            .prepare("SELECT rowid, -bm25(_fts) AS score FROM _fts WHERE _fts MATCH ?1 ORDER BY bm25(_fts), rowid LIMIT ?2")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![fts_expr, cap as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
+            })
+            .map_err(map_sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+    }
+
+    fn eval_term_indexed(
+        &self,
+        conn: &Connection,
+        field: &str,
+        value: &Value,
+    ) -> Result<Vec<i64>, DslError> {
+        let Some(mapping) = self.schema.mappings.properties.get(field) else {
+            return Err(DslError::invalid(
+                format!("unknown mapped field '{field}'"),
+                "declare the field in PUT /{index} mappings.properties",
+            ));
+        };
+        if self.schema.is_kw_indexed(field) {
+            if let Some(term) = kw_term_string(mapping.kind, value) {
+                let code: Option<i64> = conn
+                    .query_row(
+                        "SELECT code FROM _dict_terms WHERE field=?1 AND term=?2",
+                        params![field, term],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sqlite_err)?;
+                let Some(code) = code else {
+                    return Ok(Vec::new());
+                };
+                let mut stmt = conn
+                    .prepare("SELECT rowid FROM _facet_kw WHERE field=?1 AND code=?2")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![field, code], |r| r.get::<_, i64>(0))
+                    .map_err(map_sqlite_err)?;
+                return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+            }
+        }
+        if self.schema.is_num_indexed(field) {
+            if let Some(num) = value.as_f64() {
+                let mut stmt = conn
+                    .prepare("SELECT rowid FROM _facet_num WHERE field=?1 AND val=?2")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map(params![field, num], |r| r.get::<_, i64>(0))
+                    .map_err(map_sqlite_err)?;
+                return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+            }
+        }
+        self.eval_filter_fallback(conn, field, |v| v == Some(value))
+    }
+
+    fn eval_range_indexed(
+        &self,
+        conn: &Connection,
+        field: &str,
+        bound: &RangeBound,
+    ) -> Result<Vec<i64>, DslError> {
+        if !self.schema.mappings.properties.contains_key(field) {
+            return Err(DslError::invalid(
+                format!("unknown mapped field '{field}'"),
+                "declare the field in PUT /{index} mappings.properties",
+            ));
+        }
+        if self.schema.is_num_indexed(field)
+            && (bound.gt.as_ref().is_none_or(Value::is_number)
+                && bound.gte.as_ref().is_none_or(Value::is_number)
+                && bound.lt.as_ref().is_none_or(Value::is_number)
+                && bound.lte.as_ref().is_none_or(Value::is_number))
+        {
+            let mut sql = String::from("SELECT rowid FROM _facet_num WHERE field=?1");
+            let mut binds: Vec<SqlValue> = vec![SqlValue::Text(field.to_string())];
+            if let Some(gt) = bound.gt.as_ref().and_then(Value::as_f64) {
+                binds.push(SqlValue::Real(gt));
+                sql.push_str(&format!(" AND val > ?{}", binds.len()));
+            }
+            if let Some(gte) = bound.gte.as_ref().and_then(Value::as_f64) {
+                binds.push(SqlValue::Real(gte));
+                sql.push_str(&format!(" AND val >= ?{}", binds.len()));
+            }
+            if let Some(lt) = bound.lt.as_ref().and_then(Value::as_f64) {
+                binds.push(SqlValue::Real(lt));
+                sql.push_str(&format!(" AND val < ?{}", binds.len()));
+            }
+            if let Some(lte) = bound.lte.as_ref().and_then(Value::as_f64) {
+                binds.push(SqlValue::Real(lte));
+                sql.push_str(&format!(" AND val <= ?{}", binds.len()));
+            }
+            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(binds), |r| r.get::<_, i64>(0))
+                .map_err(map_sqlite_err)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+        }
+        self.eval_filter_fallback(conn, field, |val| match_range(val, bound))
+    }
+
+    fn eval_exists_indexed(&self, conn: &Connection, field: &str) -> Result<Vec<i64>, DslError> {
+        if !self.schema.mappings.properties.contains_key(field) {
+            return Err(DslError::invalid(
+                format!("unknown mapped field '{field}'"),
+                "declare the field in PUT /{index} mappings.properties",
+            ));
+        }
+        if self.schema.is_kw_indexed(field) {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT rowid FROM _facet_kw WHERE field=?1")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([field], |r| r.get::<_, i64>(0))
+                .map_err(map_sqlite_err)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+        }
+        if self.schema.is_num_indexed(field) {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT rowid FROM _facet_num WHERE field=?1")
+                .map_err(map_sqlite_err)?;
+            let rows = stmt
+                .query_map([field], |r| r.get::<_, i64>(0))
+                .map_err(map_sqlite_err)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+        }
+        self.eval_filter_fallback(conn, field, |val| val.is_some_and(|v| !v.is_null()))
+    }
+
+    fn eval_filter_fallback<F>(
+        &self,
+        conn: &Connection,
+        field: &str,
+        pred: F,
+    ) -> Result<Vec<i64>, DslError>
+    where
+        F: Fn(Option<&Value>) -> bool,
+    {
+        let path = format!("$.{field}");
+        let mut stmt = conn
+            .prepare("SELECT rowid, json_extract(_source, ?1) FROM _docs WHERE deleted=0")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([path], |r| {
+                let rid: i64 = r.get(0)?;
+                let raw: SqlValue = r.get(1)?;
+                Ok((rid, sql_to_json(raw)))
+            })
+            .map_err(map_sqlite_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rid, val) = row.map_err(map_sqlite_err)?;
+            if pred(val.as_ref()) {
+                out.push(rid);
+            }
+        }
+        Ok(out)
+    }
+
     fn eval_sparse(
         &self,
         conn: &Connection,
         sv: &SparseVectorQuery,
         outer_filter: Option<&HashSet<i64>>,
+        live_docs: usize,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         if !self.schema.sparse_fields.contains(&sv.field) {
             return Err(DslError::invalid(
@@ -1376,7 +1690,7 @@ impl LocalShard {
         let mut combined_filter = outer_filter.cloned();
         if let Some(inner_f) = &sv.filter {
             let (rows, _, _, _) =
-                self.eval_query(conn, inner_f, combined_filter.as_ref(), 100_000)?;
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, live_docs)?;
             let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
             combined_filter = Some(match combined_filter {
                 Some(prev) => prev.intersection(&set).copied().collect(),
@@ -1394,31 +1708,22 @@ impl LocalShard {
         }
 
         let rows: Vec<(i64, f64)> = if let Some(allowed) = combined_filter {
-            let placeholders = (0..allowed.len())
-                .map(|i| format!("?{}", i + 4))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT p.rowid, SUM(p.weight * q.value) AS score
-                 FROM vec_sparse_each(?1) q
-                 JOIN _sparse_postings p ON p.field = ?2 AND p.term = q.idx
-                 WHERE p.rowid IN ({placeholders})
-                 GROUP BY p.rowid
-                 ORDER BY score DESC, p.rowid ASC
-                 LIMIT ?3"
-            );
-            let mut bind: Vec<SqlValue> = Vec::with_capacity(allowed.len() + 3);
-            bind.push(SqlValue::Blob(qblob));
-            bind.push(SqlValue::Text(sv.field.clone()));
-            bind.push(SqlValue::Integer(sv.k as i64));
             let mut sorted: Vec<i64> = allowed.into_iter().collect();
             sorted.sort_unstable();
-            for id in sorted {
-                bind.push(SqlValue::Integer(id));
-            }
-            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+            let json_ids = rowids_to_json_array(&sorted);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT p.rowid, SUM(p.weight * q.value) AS score
+                     FROM vec_sparse_each(?1) q
+                     JOIN _sparse_postings p ON p.field = ?2 AND p.term = q.idx
+                     WHERE p.rowid IN (SELECT value FROM json_each(?4))
+                     GROUP BY p.rowid
+                     ORDER BY score DESC, p.rowid ASC
+                     LIMIT ?3",
+                )
+                .map_err(map_sqlite_err)?;
             let mapped = stmt
-                .query_map(rusqlite::params_from_iter(bind), |r| {
+                .query_map(params![qblob, sv.field, sv.k as i64, json_ids], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
                 })
                 .map_err(map_sqlite_err)?;
@@ -1450,11 +1755,51 @@ impl LocalShard {
         Ok((rows, "sparse_inverted_dot".to_string(), false, eval))
     }
 
+    fn eval_exact_subset(
+        &self,
+        conn: &Connection,
+        meta: &DenseFieldMeta,
+        query_vec: &[f32],
+        sorted_ids: &[i64],
+        k: usize,
+    ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
+        let json_ids = rowids_to_json_array(sorted_ids);
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid, vector FROM _source_vectors
+                 WHERE field = ?1 AND rowid IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map(params![meta.name, json_ids], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(map_sqlite_err)?;
+
+        let mut scored: Vec<(i64, f32)> = Vec::with_capacity(sorted_ids.len());
+        for row in rows {
+            let (rid, blob) = row.map_err(map_sqlite_err)?;
+            if blob.len() == meta.dim * 4 {
+                let d = exact_distance(query_vec, &blob, meta.metric);
+                scored.push((rid, d));
+            }
+        }
+        let evaluated = scored.len() as u64;
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(k);
+        let out: Vec<(i64, f64)> = scored
+            .into_iter()
+            .map(|(rid, d)| (rid, 1.0 / (1.0 + (d as f64).max(0.0))))
+            .collect();
+        Ok((out, "exact_filtered_fallback".to_string(), false, evaluated))
+    }
+
     fn eval_knn(
         &self,
         conn: &Connection,
         knn: &KnnQuery,
         outer_filter: Option<&HashSet<i64>>,
+        live_docs: usize,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         let Some(meta) = self.schema.dense_field(&knn.field) else {
             return Err(DslError::invalid(
@@ -1499,7 +1844,7 @@ impl LocalShard {
         let mut combined_filter = outer_filter.cloned();
         if let Some(inner_f) = &knn.filter {
             let (rows, _, _, _) =
-                self.eval_query(conn, inner_f, combined_filter.as_ref(), 100_000)?;
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, live_docs)?;
             let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
             combined_filter = Some(match combined_filter {
                 Some(prev) => prev.intersection(&set).copied().collect(),
@@ -1510,51 +1855,73 @@ impl LocalShard {
         let mode = format!("vec0_knn_{:?}", meta.index_kind).to_lowercase();
         let approx = !matches!(meta.index_kind, VectorIndexKind::Flat);
 
-        let qbytes: Vec<u8> = knn.vector.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let rows: Vec<(i64, f64)> = if let Some(allowed) = combined_filter {
+        if let Some(allowed) = combined_filter {
             if allowed.is_empty() {
-                return Ok((Vec::new(), mode, approx, 0));
+                return Ok((Vec::new(), mode, false, 0));
             }
-            let placeholders = (0..allowed.len())
-                .map(|i| format!("?{}", i + 3))
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT rowid, distance FROM _vec WHERE \"{}\" MATCH ?1 AND k = ?2 AND rowid IN ({placeholders})",
-                knn.field
-            );
-            let mut bind: Vec<SqlValue> = Vec::with_capacity(allowed.len() + 2);
-            bind.push(SqlValue::Blob(qbytes));
-            bind.push(SqlValue::Integer(knn.k as i64));
             let mut sorted_ids: Vec<i64> = allowed.into_iter().collect();
             sorted_ids.sort_unstable();
-            for id in sorted_ids {
-                bind.push(SqlValue::Integer(id));
+
+            // Selectivity-aware routing:
+            // On highly selective filters (<= 256 rows, or < 2% selectivity up to 2048 rows),
+            // bypass approximate graph traversal and run exact filtered scoring for 100% recall.
+            let highly_selective = sorted_ids.len() <= 256
+                || (live_docs > 0 && sorted_ids.len() * 50 <= live_docs && sorted_ids.len() <= 2048);
+            if approx && highly_selective {
+                return self.eval_exact_subset(conn, meta, &knn.vector, &sorted_ids, knn.k);
             }
-            let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-            let mapped = stmt
-                .query_map(rusqlite::params_from_iter(bind), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-                })
-                .map_err(map_sqlite_err)?;
-            mapped
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sqlite_err)?
-        } else {
+
+            // Medium/broad selectivity: use single-bind `json_each` subquery (no 32k param cap!)
+            // with adaptive candidate expansion on approximate indexes.
+            let qbytes: Vec<u8> = knn.vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let json_ids = rowids_to_json_array(&sorted_ids);
+            let target_k = if approx && live_docs > 0 && sorted_ids.len() * 2 <= live_docs {
+                (knn.k * 4).min(4096).min(sorted_ids.len())
+            } else {
+                knn.k.min(sorted_ids.len())
+            };
             let sql = format!(
-                "SELECT rowid, distance FROM _vec WHERE \"{}\" MATCH ?1 AND k = ?2",
+                "SELECT rowid, distance FROM _vec WHERE \"{}\" MATCH ?1 AND k = ?2 AND rowid IN (SELECT value FROM json_each(?3))",
                 knn.field
             );
             let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
-            let mapped = stmt
-                .query_map(params![qbytes, knn.k as i64], |r| {
+            let rows: Vec<(i64, f64)> = stmt
+                .query_map(params![qbytes, target_k as i64, json_ids], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
                 })
-                .map_err(map_sqlite_err)?;
-            mapped
-                .collect::<Result<Vec<_>, _>>()
                 .map_err(map_sqlite_err)?
-        };
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_sqlite_err)?;
+
+            // Safety net: if a disconnected filtered subgraph returned fewer than needed,
+            // fall back to exact scoring over surviving rows when within budget.
+            let expected_min = knn.k.min(sorted_ids.len());
+            if approx && rows.len() < expected_min && sorted_ids.len() <= 8192 {
+                return self.eval_exact_subset(conn, meta, &knn.vector, &sorted_ids, knn.k);
+            }
+
+            let eval = rows.len() as u64;
+            let scored: Vec<(i64, f64)> = rows
+                .into_iter()
+                .take(knn.k)
+                .map(|(rid, d)| (rid, 1.0 / (1.0 + d.max(0.0))))
+                .collect();
+            return Ok((scored, format!("{mode}_filtered"), approx, eval));
+        }
+
+        let qbytes: Vec<u8> = knn.vector.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sql = format!(
+            "SELECT rowid, distance FROM _vec WHERE \"{}\" MATCH ?1 AND k = ?2",
+            knn.field
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sqlite_err)?;
+        let rows: Vec<(i64, f64)> = stmt
+            .query_map(params![qbytes, knn.k as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+            })
+            .map_err(map_sqlite_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_sqlite_err)?;
 
         let scored: Vec<(i64, f64)> = rows
             .into_iter()
@@ -1564,106 +1931,173 @@ impl LocalShard {
         Ok((scored, mode, approx, eval))
     }
 
-    fn eval_filter_field<F>(
-        &self,
-        conn: &Connection,
-        field: &str,
-        pred: F,
-    ) -> Result<Vec<i64>, DslError>
-    where
-        F: Fn(Option<&Value>) -> bool,
-    {
-        if !self.schema.mappings.properties.contains_key(field) {
-            return Err(DslError::invalid(
-                format!("unknown mapped field '{field}'"),
-                "declare the field in PUT /{index} mappings.properties",
-            ));
-        }
-        let path = format!("$.{field}");
-        let mut stmt = conn
-            .prepare("SELECT rowid, json_extract(_source, ?1) FROM _docs WHERE deleted=0")
-            .map_err(map_sqlite_err)?;
-        let rows = stmt
-            .query_map([path], |r| {
-                let rid: i64 = r.get(0)?;
-                let raw: SqlValue = r.get(1)?;
-                Ok((rid, sql_to_json(raw)))
-            })
-            .map_err(map_sqlite_err)?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (rid, val) = row.map_err(map_sqlite_err)?;
-            if pred(val.as_ref()) {
-                out.push(rid);
-            }
-        }
-        Ok(out)
-    }
-
     fn compute_aggs(
         &self,
         conn: &Connection,
         aggs: &BTreeMap<String, AggSpec>,
         matched_rowids: &[i64],
+        all_live: bool,
     ) -> Result<BTreeMap<String, AggResult>, DslError> {
         let mut out = BTreeMap::new();
         if aggs.is_empty() {
             return Ok(out);
         }
-        let mut docs: Vec<Value> = Vec::with_capacity(matched_rowids.len());
-        if !matched_rowids.is_empty() {
-            let mut stmt = conn
-                .prepare("SELECT json(_source) FROM _docs WHERE rowid=?1 AND deleted=0")
-                .map_err(map_sqlite_err)?;
-            for &rid in matched_rowids {
-                if let Some(txt) = stmt
-                    .query_row([rid], |r| r.get::<_, String>(0))
-                    .optional()
-                    .map_err(map_sqlite_err)?
-                {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        docs.push(v);
-                    }
-                }
-            }
-        }
+        let json_ids = if all_live || matched_rowids.is_empty() {
+            None
+        } else {
+            Some(rowids_to_json_array(matched_rowids))
+        };
 
         for (name, spec) in aggs {
             match spec {
                 AggSpec::Terms(t) => {
-                    let mut counts: BTreeMap<String, (Value, u64)> = BTreeMap::new();
-                    for doc in &docs {
-                        if let Some(val) = doc.get(&t.field).filter(|v| !v.is_null()) {
-                            let k = val.to_string();
-                            let entry = counts.entry(k).or_insert_with(|| (val.clone(), 0));
-                            entry.1 += 1;
+                    if matched_rowids.is_empty() {
+                        out.insert(name.clone(), AggResult::Buckets { buckets: Vec::new() });
+                        continue;
+                    }
+                    let kind = self
+                        .schema
+                        .mappings
+                        .properties
+                        .get(&t.field)
+                        .map(|m| m.kind);
+                    if let Some(k) = kind {
+                        if self.schema.is_kw_indexed(&t.field) {
+                            let buckets: Vec<AggBucket> = if let Some(ref jids) = json_ids {
+                                let mut stmt = conn
+                                    .prepare(
+                                        "SELECT d.term, COUNT(*) AS cnt
+                                         FROM _facet_kw f
+                                         JOIN _dict_terms d ON d.code = f.code
+                                         WHERE f.field = ?1 AND f.rowid IN (SELECT value FROM json_each(?2))
+                                         GROUP BY f.code
+                                         ORDER BY cnt DESC, d.term ASC
+                                         LIMIT ?3",
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let mapped = stmt
+                                    .query_map(params![t.field, jids, t.size as i64], |r| {
+                                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                                    })
+                                    .map_err(map_sqlite_err)?;
+                                mapped
+                                    .map(|r| {
+                                        r.map(|(term, doc_count)| AggBucket {
+                                            key: decode_kw_term(k, term),
+                                            doc_count,
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(map_sqlite_err)?
+                            } else {
+                                let mut stmt = conn
+                                    .prepare(
+                                        "SELECT d.term, COUNT(*) AS cnt
+                                         FROM _facet_kw f
+                                         JOIN _dict_terms d ON d.code = f.code
+                                         WHERE f.field = ?1
+                                         GROUP BY f.code
+                                         ORDER BY cnt DESC, d.term ASC
+                                         LIMIT ?2",
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let mapped = stmt
+                                    .query_map(params![t.field, t.size as i64], |r| {
+                                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                                    })
+                                    .map_err(map_sqlite_err)?;
+                                mapped
+                                    .map(|r| {
+                                        r.map(|(term, doc_count)| AggBucket {
+                                            key: decode_kw_term(k, term),
+                                            doc_count,
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(map_sqlite_err)?
+                            };
+                            out.insert(name.clone(), AggResult::Buckets { buckets });
+                            continue;
+                        } else if self.schema.is_num_indexed(&t.field) {
+                            let buckets: Vec<AggBucket> = if let Some(ref jids) = json_ids {
+                                let mut stmt = conn
+                                    .prepare(
+                                        "SELECT val, COUNT(*) AS cnt
+                                         FROM _facet_num
+                                         WHERE field = ?1 AND rowid IN (SELECT value FROM json_each(?2))
+                                         GROUP BY val
+                                         ORDER BY cnt DESC, val ASC
+                                         LIMIT ?3",
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let mapped = stmt
+                                    .query_map(params![t.field, jids, t.size as i64], |r| {
+                                        Ok(AggBucket {
+                                            key: json!(r.get::<_, f64>(0)?),
+                                            doc_count: r.get::<_, i64>(1)? as u64,
+                                        })
+                                    })
+                                    .map_err(map_sqlite_err)?;
+                                mapped
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(map_sqlite_err)?
+                            } else {
+                                let mut stmt = conn
+                                    .prepare(
+                                        "SELECT val, COUNT(*) AS cnt
+                                         FROM _facet_num
+                                         WHERE field = ?1
+                                         GROUP BY val
+                                         ORDER BY cnt DESC, val ASC
+                                         LIMIT ?2",
+                                    )
+                                    .map_err(map_sqlite_err)?;
+                                let mapped = stmt
+                                    .query_map(params![t.field, t.size as i64], |r| {
+                                        Ok(AggBucket {
+                                            key: json!(r.get::<_, f64>(0)?),
+                                            doc_count: r.get::<_, i64>(1)? as u64,
+                                        })
+                                    })
+                                    .map_err(map_sqlite_err)?;
+                                mapped
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(map_sqlite_err)?
+                            };
+                            out.insert(name.clone(), AggResult::Buckets { buckets });
+                            continue;
                         }
                     }
-                    let mut buckets: Vec<AggBucket> = counts
-                        .into_values()
-                        .map(|(key, doc_count)| AggBucket { key, doc_count })
-                        .collect();
-                    buckets.sort_by(|a, b| {
-                        b.doc_count
-                            .cmp(&a.doc_count)
-                            .then_with(|| a.key.to_string().cmp(&b.key.to_string()))
-                    });
-                    buckets.truncate(t.size);
-                    out.insert(name.clone(), AggResult::Buckets { buckets });
+                    out.insert(name.clone(), AggResult::Buckets { buckets: Vec::new() });
                 }
                 AggSpec::Range(r) => {
                     let mut buckets = Vec::with_capacity(r.ranges.len());
                     for def in &r.ranges {
-                        let mut count = 0u64;
-                        for doc in &docs {
-                            if let Some(num) = doc.get(&r.field).and_then(Value::as_f64) {
-                                let ge = def.from.is_none_or(|f| num >= f);
-                                let lt = def.to.is_none_or(|t| num < t);
-                                if ge && lt {
-                                    count += 1;
-                                }
+                        let count: u64 = if matched_rowids.is_empty() {
+                            0
+                        } else {
+                            let mut sql = String::from("SELECT COUNT(*) FROM _facet_num WHERE field=?1");
+                            let mut binds: Vec<SqlValue> = vec![SqlValue::Text(r.field.clone())];
+                            if let Some(f) = def.from {
+                                binds.push(SqlValue::Real(f));
+                                sql.push_str(&format!(" AND val >= ?{}", binds.len()));
                             }
-                        }
+                            if let Some(t) = def.to {
+                                binds.push(SqlValue::Real(t));
+                                sql.push_str(&format!(" AND val < ?{}", binds.len()));
+                            }
+                            if let Some(ref jids) = json_ids {
+                                binds.push(SqlValue::Text(jids.clone()));
+                                sql.push_str(&format!(
+                                    " AND rowid IN (SELECT value FROM json_each(?{}))",
+                                    binds.len()
+                                ));
+                            }
+                            conn.query_row(&sql, rusqlite::params_from_iter(binds), |row| {
+                                Ok(row.get::<_, i64>(0)? as u64)
+                            })
+                            .map_err(map_sqlite_err)?
+                        };
                         let key = def.key.clone().unwrap_or_else(|| {
                             format!(
                                 "{}-{}",
@@ -1680,48 +2114,97 @@ impl LocalShard {
                 }
                 AggSpec::DateHistogram(dh) => {
                     let step_secs = parse_interval_secs(&dh.fixed_interval)?;
-                    let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
-                    for doc in &docs {
-                        if let Some(ts) = doc.get(&dh.field).and_then(Value::as_i64) {
-                            let bucket = ts.div_euclid(step_secs) * step_secs;
-                            *counts.entry(bucket).or_insert(0) += 1;
-                        }
+                    if matched_rowids.is_empty() {
+                        out.insert(name.clone(), AggResult::Buckets { buckets: Vec::new() });
+                        continue;
                     }
-                    let buckets = counts
-                        .into_iter()
-                        .map(|(k, c)| AggBucket {
-                            key: json!(k),
-                            doc_count: c,
-                        })
-                        .collect();
+                    let buckets: Vec<AggBucket> = if let Some(ref jids) = json_ids {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT (CAST(val AS INTEGER) / ?2) * ?2 AS b, COUNT(*)
+                                 FROM _facet_num
+                                 WHERE field = ?1 AND rowid IN (SELECT value FROM json_each(?3))
+                                 GROUP BY b
+                                 ORDER BY b ASC",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let mapped = stmt
+                            .query_map(params![dh.field, step_secs, jids], |r| {
+                                Ok(AggBucket {
+                                    key: json!(r.get::<_, i64>(0)?),
+                                    doc_count: r.get::<_, i64>(1)? as u64,
+                                })
+                            })
+                            .map_err(map_sqlite_err)?;
+                        mapped
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?
+                    } else {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT (CAST(val AS INTEGER) / ?2) * ?2 AS b, COUNT(*)
+                                 FROM _facet_num
+                                 WHERE field = ?1
+                                 GROUP BY b
+                                 ORDER BY b ASC",
+                            )
+                            .map_err(map_sqlite_err)?;
+                        let mapped = stmt
+                            .query_map(params![dh.field, step_secs], |r| {
+                                Ok(AggBucket {
+                                    key: json!(r.get::<_, i64>(0)?),
+                                    doc_count: r.get::<_, i64>(1)? as u64,
+                                })
+                            })
+                            .map_err(map_sqlite_err)?;
+                        mapped
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(map_sqlite_err)?
+                    };
                     out.insert(name.clone(), AggResult::Buckets { buckets });
                 }
                 AggSpec::Stats(s) => {
-                    let mut count = 0u64;
-                    let mut sum = 0.0f64;
-                    let mut min: Option<f64> = None;
-                    let mut max: Option<f64> = None;
-                    for doc in &docs {
-                        if let Some(num) = doc.get(&s.field).and_then(Value::as_f64) {
-                            count += 1;
-                            sum += num;
-                            min = Some(min.map_or(num, |m| m.min(num)));
-                            max = Some(max.map_or(num, |m| m.max(num)));
-                        }
+                    if matched_rowids.is_empty() {
+                        out.insert(
+                            name.clone(),
+                            AggResult::Stats {
+                                count: 0,
+                                min: None,
+                                max: None,
+                                avg: None,
+                                sum: 0.0,
+                            },
+                        );
+                        continue;
                     }
-                    let avg = if count > 0 {
-                        Some(sum / count as f64)
-                    } else {
-                        None
-                    };
+                    let row: (i64, Option<f64>, Option<f64>, Option<f64>, f64) =
+                        if let Some(ref jids) = json_ids {
+                            conn.query_row(
+                                "SELECT COUNT(*), MIN(val), MAX(val), AVG(val), COALESCE(SUM(val), 0.0)
+                                 FROM _facet_num
+                                 WHERE field = ?1 AND rowid IN (SELECT value FROM json_each(?2))",
+                                params![s.field, jids],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            )
+                            .map_err(map_sqlite_err)?
+                        } else {
+                            conn.query_row(
+                                "SELECT COUNT(*), MIN(val), MAX(val), AVG(val), COALESCE(SUM(val), 0.0)
+                                 FROM _facet_num
+                                 WHERE field = ?1",
+                                [s.field.as_str()],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            )
+                            .map_err(map_sqlite_err)?
+                        };
                     out.insert(
                         name.clone(),
                         AggResult::Stats {
-                            count,
-                            min,
-                            max,
-                            avg,
-                            sum,
+                            count: row.0 as u64,
+                            min: row.1,
+                            max: row.2,
+                            avg: row.3,
+                            sum: row.4,
                         },
                     );
                 }
@@ -1729,6 +2212,79 @@ impl LocalShard {
         }
         Ok(out)
     }
+}
+
+fn sync_facets_only(schema: &ShardSchema, tx: &Connection, rowid: i64) -> Result<(), DslError> {
+    let doc_row: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT deleted, json(_source) FROM _docs WHERE rowid=?1",
+            [rowid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_sqlite_err)?;
+    let live_source: Option<Value> = match doc_row {
+        Some((0, txt)) => Some(serde_json::from_str(&txt).map_err(|e| DslError::Storage {
+            reason: e.to_string(),
+        })?),
+        _ => None,
+    };
+    sync_facets_with_source(schema, tx, rowid, live_source.as_ref())
+}
+
+fn sync_facets_with_source(
+    schema: &ShardSchema,
+    tx: &Connection,
+    rowid: i64,
+    live_source: Option<&Value>,
+) -> Result<(), DslError> {
+    if !schema.kw_fields.is_empty() {
+        tx.execute("DELETE FROM _facet_kw WHERE rowid=?1", [rowid])
+            .map_err(map_sqlite_err)?;
+        if let Some(obj) = live_source.and_then(Value::as_object) {
+            for (field, kind) in &schema.kw_fields {
+                if let Some(val) = obj.get(field) {
+                    if let Some(term) = kw_term_string(*kind, val) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _dict_terms(field, term) VALUES(?1, ?2)",
+                            params![field, term],
+                        )
+                        .map_err(map_sqlite_err)?;
+                        let code: i64 = tx
+                            .query_row(
+                                "SELECT code FROM _dict_terms WHERE field=?1 AND term=?2",
+                                params![field, term],
+                                |r| r.get(0),
+                            )
+                            .map_err(map_sqlite_err)?;
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _facet_kw(field, code, rowid) VALUES(?1, ?2, ?3)",
+                            params![field, code, rowid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    }
+                }
+            }
+        }
+    }
+    if !schema.num_fields.is_empty() {
+        tx.execute("DELETE FROM _facet_num WHERE rowid=?1", [rowid])
+            .map_err(map_sqlite_err)?;
+        if let Some(obj) = live_source.and_then(Value::as_object) {
+            for (field, _) in &schema.num_fields {
+                if let Some(num) = obj.get(field).and_then(Value::as_f64) {
+                    if num.is_finite() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _facet_num(field, val, rowid) VALUES(?1, ?2, ?3)",
+                            params![field, num, rowid],
+                        )
+                        .map_err(map_sqlite_err)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ShardTransport for LocalShard {
@@ -1787,7 +2343,6 @@ impl ShardTransport for LocalShard {
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
         let start = Instant::now();
-        // Prepare vectors and auto-embeddings outside the SQLite write lock.
         let mut prepared = Vec::with_capacity(ops.len());
         for op in ops {
             let vectors = match op.action {
@@ -2098,7 +2653,6 @@ impl ShardTransport for LocalShard {
         let start = Instant::now();
         let cancel_ref = cancelled.as_deref();
 
-        // 1. Resolve any Query::Neural embeddings OUTSIDE the SQLite read transaction.
         let effective_raw = match (&req.query, &req.knn) {
             (Some(q), Some(k)) => Query::Hybrid(vecsearch_dsl::HybridQuery {
                 queries: vec![q.clone(), Query::Knn(k.clone())],
@@ -2109,9 +2663,9 @@ impl ShardTransport for LocalShard {
             (None, Some(k)) => Query::Knn(k.clone()),
             (None, None) => Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
         };
+        let is_match_all = matches!(effective_raw, Query::MatchAll(_));
         let effective_query = self.resolve_neural_queries(&effective_raw, cancel_ref)?;
 
-        // 2. Execute SQLite read snapshot cleanly and release lock before any reranker runs.
         let (mut hits, total_matches, aggregations, mut mode, approximate, candidates_evaluated) = {
             let conn = self.reader.lock().expect("reader lock");
             if let Some(ref flag) = cancelled {
@@ -2125,18 +2679,21 @@ impl ShardTransport for LocalShard {
 
             let res = (|| -> Result<_, DslError> {
                 let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-                let rerank_window = req
-                    .rescore
-                    .as_ref()
-                    .map(|r| r.window_size)
-                    .unwrap_or(0);
+                let live_docs: usize = tx
+                    .query_row("SELECT COUNT(*) FROM _docs WHERE deleted=0", [], |r| {
+                        Ok(r.get::<_, i64>(0)? as usize)
+                    })
+                    .map_err(map_sqlite_err)?;
+                let rerank_window = req.rescore.as_ref().map(|r| r.window_size).unwrap_or(0);
                 let fetch_limit = (req.from + req.size).max(rerank_window).max(100);
                 let (mut scored, mode, approximate, candidates_evaluated) =
-                    self.eval_query(&tx, &effective_query, None, fetch_limit)?;
+                    self.eval_query(&tx, &effective_query, None, fetch_limit, live_docs)?;
 
                 let total_matches = scored.len() as u64;
                 let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();
-                let aggregations = self.compute_aggs(&tx, &req.aggs, &matched_rowids)?;
+                let all_live = is_match_all && matched_rowids.len() == live_docs;
+                let aggregations =
+                    self.compute_aggs(&tx, &req.aggs, &matched_rowids, all_live)?;
 
                 if !req.sort.is_empty() {
                     let mut sort_vals: HashMap<i64, Vec<Option<Value>>> =
@@ -2215,13 +2772,14 @@ impl ShardTransport for LocalShard {
             res?
         };
 
-        // 3. Optional cross-encoder reranking AFTER releasing the SQLite read lock.
         if let Some(ref rescore) = req.rescore {
             if let Some(ref reranker_name) = rescore.reranker {
                 let reranker = self.models.get_reranker(reranker_name).ok_or_else(|| {
                     DslError::invalid(
                         format!("reranker '{reranker_name}' is not registered"),
-                        format!("configure settings.rerankers.{reranker_name} or register it in Engine"),
+                        format!(
+                            "configure settings.rerankers.{reranker_name} or register it in Engine"
+                        ),
                     )
                 })?;
                 let text_field = rescore
@@ -2428,32 +2986,6 @@ fn parse_interval_secs(interval: &str) -> Result<i64, DslError> {
         }
     };
     Ok(n * mult)
-}
-
-fn levenshtein(a: &str, b: &str, max_dist: usize) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > max_dist {
-        return max_dist + 1;
-    }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr = vec![0; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, &cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
-            row_min = row_min.min(curr[j + 1]);
-        }
-        if row_min > max_dist {
-            return max_dist + 1;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b.len()]
 }
 
 #[cfg(test)]
@@ -2679,7 +3211,6 @@ mod tests {
             ),
         ];
 
-        // Deterministic 32-doc 16-dim zero-centered dataset (signed values so bit quantizers separate clusters).
         let mut ndjson = String::new();
         for i in 0..32usize {
             let mut vec = vec![-0.5f32; 16];
@@ -2760,7 +3291,6 @@ mod tests {
             }
         }
 
-        // Default bindings/rust build omits experimental IVF; verify clean fail-fast 400.
         let ivf_mapping = CreateIndexRequest::parse_json(
             r#"{
                 "mappings": {
@@ -2774,6 +3304,94 @@ mod tests {
         let ivf_err = engine.create_index("idx_ivf", &ivf_mapping).unwrap_err();
         assert_eq!(ivf_err.http_status(), 400);
         assert_eq!(ivf_err.envelope().error.error_type, "unsupported_clause");
+    }
+
+    #[test]
+    fn selectivity_routing_exact_fallback_vs_filtered_hnsw_and_fast_facets() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let mapping = CreateIndexRequest::parse_json(
+            r#"{
+                "mappings": {
+                    "properties": {
+                        "title": { "type": "text" },
+                        "tier": { "type": "keyword" },
+                        "price": { "type": "double" },
+                        "emb": { "type": "knn_vector", "dimension": 16, "index_kind": "hnsw", "index_options": { "m": 8, "ef_construction": 64 } }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        engine.create_index("selectivity", &mapping).unwrap();
+
+        // 400 docs: 10 "rare" docs (2.5% -> exact fallback) vs 390 "common" docs (97.5% -> filtered HNSW).
+        let mut ndjson = String::new();
+        for i in 0..400usize {
+            let mut vec = vec![-0.4f32; 16];
+            vec[i % 16] = 1.0 + (i as f32) * 0.001;
+            let tier = if i < 10 { "rare" } else { "common" };
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"r{i}\"}}}}\n"));
+            ndjson.push_str(&format!(
+                "{{\"title\":\"catalog item number {i}\",\"tier\":\"{tier}\",\"price\":{}.0,\"emb\":{}}}\n",
+                i % 100,
+                serde_json::to_string(&vec).unwrap()
+            ));
+        }
+        let ops = parse_bulk_ndjson(&ndjson, Some("selectivity")).unwrap();
+        engine.bulk("selectivity", &ops, None, false).unwrap();
+
+        let mut q = vec![-0.4f32; 16];
+        q[3] = 1.003;
+        // Highly selective filter ("rare" = 10/400) -> triggers exact_filtered_fallback (100% recall, approximate=false).
+        let rare_req = SearchRequest::parse_json(&format!(
+            r#"{{
+                "knn": {{ "field": "emb", "vector": {}, "k": 3, "filter": {{ "term": {{ "tier": "rare" }} }} }}
+            }}"#,
+            serde_json::to_string(&q).unwrap()
+        ))
+        .unwrap();
+        let rare_resp = engine.search("selectivity", &rare_req, None).unwrap();
+        assert_eq!(rare_resp.strategy.mode, "exact_filtered_fallback");
+        assert!(!rare_resp.strategy.approximate);
+        assert_eq!(rare_resp.hits.hits[0].id, "r3");
+
+        // Broad filter ("common" = 390/400) -> stays on filtered HNSW (`vec0_knn_hnsw_filtered`).
+        let common_req = SearchRequest::parse_json(&format!(
+            r#"{{
+                "knn": {{ "field": "emb", "vector": {}, "k": 3, "filter": {{ "term": {{ "tier": "common" }} }} }}
+            }}"#,
+            serde_json::to_string(&q).unwrap()
+        ))
+        .unwrap();
+        let common_resp = engine.search("selectivity", &common_req, None).unwrap();
+        assert_eq!(common_resp.strategy.mode, "vec0_knn_hnsw_filtered");
+        assert!(common_resp.strategy.approximate);
+        assert_eq!(common_resp.hits.hits.len(), 3);
+
+        // Dictionary-encoded terms + range + stats aggregations over all 400 docs.
+        let agg_req = SearchRequest::parse_json(
+            r#"{
+                "query": { "range": { "price": { "gte": 10, "lt": 30 } } },
+                "aggs": {
+                    "tiers": { "terms": { "field": "tier", "size": 5 } },
+                    "prices": { "stats": { "field": "price" } },
+                    "buckets": { "range": { "field": "price", "ranges": [ { "to": 20 }, { "from": 20 } ] } }
+                },
+                "size": 0
+            }"#,
+        )
+        .unwrap();
+        let agg_resp = engine.search("selectivity", &agg_req, None).unwrap();
+        assert_eq!(agg_resp.hits.total.value, 80); // 20 prices * 4 cycles
+        match &agg_resp.aggregations["prices"] {
+            AggResult::Stats { count, min, max, .. } => {
+                assert_eq!(*count, 80);
+                assert_eq!(*min, Some(10.0));
+                assert_eq!(*max, Some(29.0));
+            }
+            _ => panic!("expected stats"),
+        }
     }
 
     #[test]
@@ -2805,7 +3423,6 @@ mod tests {
         let ops = parse_bulk_ndjson(ndjson, Some("hybrid3")).unwrap();
         engine.bulk("hybrid3", &ops, Some("sp-1"), false).unwrap();
 
-        // Exact sparse inverted dot-product: s1 = 2*1 + 3*2 = 8.0, s2 = 0.5*1 = 0.5
         let sp_req = SearchRequest::parse_json(
             r#"{"query":{"sparse_vector":{"field":"splade","tokens":{"10":1.0,"42":2.0},"k":2}}}"#,
         )
@@ -2816,7 +3433,6 @@ mod tests {
         assert_eq!(sp_resp.hits.hits[0].id, "s1");
         assert!((sp_resp.hits.hits[0].score.unwrap() - 8.0).abs() < 1e-5);
 
-        // 3-way hybrid (FTS5 + HNSW dense + Sparse inverted)
         let tri_req = SearchRequest::parse_json(
             r#"{
                 "query": {
@@ -2835,7 +3451,6 @@ mod tests {
         assert_eq!(tri_resp.hits.hits[0].id, "s1");
         assert!(tri_resp.strategy.approximate);
 
-        // Undo clears _sparse_postings atomically too.
         engine.undo("hybrid3", "sp-1", false).unwrap();
         let after = engine.search("hybrid3", &sp_req, None).unwrap();
         assert_eq!(after.hits.total.value, 0);
@@ -2847,7 +3462,6 @@ mod tests {
         let engine = Engine::open(dir.path()).unwrap();
         engine.register_embedder("toy-v1", Arc::new(ToyEmbedder));
 
-        // Persistent python3 JSONL subprocess reranker that boosts docs mentioning "hnsw".
         let py_script = concat!(
             "import sys, json\n",
             "for line in sys.stdin:\n",
@@ -2885,7 +3499,6 @@ mod tests {
         .unwrap();
         engine.create_index("semantic", &mapping).unwrap();
 
-        // Ingest without raw vectors: auto-embedded via ToyEmbedder outside write lock!
         let ndjson = concat!(
             "{\"index\":{\"_id\":\"n1\"}}\n",
             "{\"title\":\"SQLite database engine\"}\n",
@@ -2897,13 +3510,15 @@ mod tests {
         let ops = parse_bulk_ndjson(ndjson, Some("semantic")).unwrap();
         engine.bulk("semantic", &ops, None, false).unwrap();
 
-        // Strict embedding space guard rejects mismatched model_id or model_rev.
         let bad_model = SearchRequest::parse_json(
             r#"{"query":{"neural":{"field":"emb","query_text":"sqlite","k":2,"model_id":"other-model"}}}"#,
         )
         .unwrap();
         assert_eq!(
-            engine.search("semantic", &bad_model, None).unwrap_err().http_status(),
+            engine
+                .search("semantic", &bad_model, None)
+                .unwrap_err()
+                .http_status(),
             409
         );
         let bad_rev = SearchRequest::parse_json(
@@ -2911,11 +3526,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            engine.search("semantic", &bad_rev, None).unwrap_err().http_status(),
+            engine
+                .search("semantic", &bad_rev, None)
+                .unwrap_err()
+                .http_status(),
             409
         );
 
-        // Plain-text Neural search + subprocess Reranker rescore!
         let neural_rescore = SearchRequest::parse_json(
             r#"{
                 "query": {
