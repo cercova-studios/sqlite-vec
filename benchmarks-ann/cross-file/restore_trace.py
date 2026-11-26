@@ -24,7 +24,8 @@ def restore(work):
             continue
         else:
             path = root / key
-        if local.get(str(path.resolve())) != digest:
+        # The freeze records snapshot filenames, including symlinks into the model cache.
+        if local.get(str(path)) != digest:
             raise ValueError(f"Replay fingerprint differs for {key}")
     trace = gzip.decompress((here / "traces.jsonl.gz").read_bytes())
     if hashlib.sha256(trace).hexdigest() != "a869a3c399e04cee4cc8fdb42ade2d3fba50860ecb4a021d66dc50bbe8dd09f8":
