@@ -1,0 +1,27 @@
+engine/crates/vecsearch-server/src/http_api.rs
+  s_91efa7142fb0c8::t_b35c8147479ed6 332-429
+engine/crates/vecsearch-dsl/src/lib.rs
+  s_91efa7142fb0c8::t_c21f05fb5c1f02 11-12,16-19
+engine/crates/vecsearch-dsl/src/mapping.rs
+  s_91efa7142fb0c8::t_fa0ca6598ab668 42-73,85-88,102-103,153-177,190-191,195-197,220,224,244-264,286-329,335,339
+engine/crates/vecsearch-dsl/src/query.rs
+  s_91efa7142fb0c8::t_e9e5d32382f92d 148-149,173-238,278-281,365-366,397-400
+engine/scripts/post-push-cleanup.sh
+  s_91efa7142fb0c8::t_08518250656e60 1-59
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "69ef0bbaf149b15967c369d8c96bba5c1b2c73a1",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
