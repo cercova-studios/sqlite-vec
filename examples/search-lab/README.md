@@ -72,7 +72,7 @@ server's persistent SQLite connection. Calls use one serialized connection on a 
 | `traverse` | Unique `ids`; `depth` default 1; `limit` default 50 | Distinct nodes and minimum hops from any eligible seed, ordered by depth then ID; eligible seeds included at depth zero |
 | `reach` | Typed `g1/1` request described below | Validated minimum-hop reachability in the configured node and edge domain |
 | `witness` | Typed `g2/1` request with explicit work and byte budgets, described below | One shortest path with stable incoming edge IDs |
-| `fetch` | Unique `ids` | Evidence in requested ID order, plus explicit `missing_ids` for absent or ineligible IDs |
+| `fetch` | Unique `ids`, or `spans` for a code corpus | Evidence in request order. ID fetch reports absent or ineligible IDs in `missing_ids`. Span fetch rejects the batch if any citation is stale. |
 
 `text` uses FTS5 query syntax, including phrases and Boolean operators. Malformed
 FTS expressions return `database_error`. Supplied vectors must match configured
@@ -174,6 +174,41 @@ a separate WAL test commits evidence during an operation and checks that only th
 next operation sees it. A persistent connection can retain native adjacency caches;
 it does not freeze the database revision.
 
+### Fetch exact lines from a code index
+
+Add `"source_spans":{"repository":"my-project","files":"source_files"}` to the
+corpus configuration. Use a stable repository identifier. The index producer
+supplies these additional columns and publishes related changes in one
+transaction with the document, FTS and vector rows.
+
+| Table | Columns for source spans |
+|---|---|
+| Configured files table | `id INTEGER PRIMARY KEY`, repository-relative `path TEXT`, `revision TEXT` (pinned commit or worktree generation), `content BLOB` (original file bytes) |
+| Configured documents table | `file_id INTEGER` referencing the files table, `byte_start INTEGER`, `byte_end INTEGER`. The existing UTF-8 `body` must equal the nonempty byte slice. |
+
+`describe.source_spans` identifies a code corpus. Each row from `search`,
+`traverse` or `reach` carries a `span`. Pass those objects back verbatim in
+`fetch.args.spans` (1–64 unique document IDs). For example, pipe a successful
+JSONL search result through `jq` to build a fetch request:
+
+```sh
+jq -c '{op:"fetch",corpus,args:{spans:[.rows[].span]}}'
+```
+
+The citation includes the corpus, document ID, repository, revision, path and
+SHA-256 of the entire file. Byte offsets are zero-based with an exclusive end.
+Display lines are one-based and inclusive. LF ends a line, including in CRLF,
+and a trailing newline belongs to the cited line. Fetch returns each citation
+and its exact UTF-8 `body`, preserving line endings.
+
+An edit on disk leaves the indexed snapshot readable. After the producer indexes
+the edit, a change anywhere in the file invalidates the old citation, even if
+the commit label and cited text stayed the same. Fetch returns `stale_span`
+with no partial evidence for a changed, removed or ineligible citation. Repeat
+the search to obtain current coordinates. ID-only fetch is available for corpora
+without this mapping. Hashing reads the whole indexed file for each returned
+span, so include file size and repeated hits when measuring code-search latency.
+
 ## Limits and failure handling
 
 | Admission/output bound | Maximum |
@@ -208,7 +243,8 @@ object. Trusted views may themselves be expensive; review them before admission.
 ```sh
 cargo test --release --locked --manifest-path examples/search-lab/Cargo.toml
 uv run --project examples/search-lab --group dev pytest -q \
-  examples/search-lab/test_adapter.py examples/search-lab/test_graph_semantics.py
+  examples/search-lab/test_adapter.py examples/search-lab/test_graph_semantics.py \
+  examples/search-lab/test_source_spans.py
 uv run --project examples/search-lab python examples/search-lab/measure.py \
   --config /tmp/search-lab-demo/config.json
 ```

@@ -205,6 +205,13 @@ the same snapshot. Admission limits restrict supported workloads; they do not
 provide hard native memory or work budgets for BFS. The typed `witness` operation uses the bounded native evidence helper with per-call budgets and MCP cancellation. See the adapter
 [contract and runnable example](examples/search-lab/README.md).
 
+Code corpora can opt into revision-aware source spans. The host indexes file
+bytes and their revision in ordinary SQLite tables. Search and traversal attach
+the repository, path, revision, full-file SHA-256 and byte/line coordinates to
+each returned document. Fetch checks the complete span and current eligibility
+in its own read transaction. It returns the cited bytes or rejects the batch.
+The adapter reads source bytes only from the index.
+
 ## Experimental task writer
 
 `examples/write-prototype` is a separate Rust library over fresh ordinary SQLite
