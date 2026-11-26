@@ -1,0 +1,70 @@
+#!/usr/bin/env sh
+# Diff-aware pre-commit hook: runs only the test suites matching staged files.
+set -eu
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+# 1. Guard against accidental SQLite DB artifacts or merge conflict markers in staged files.
+if printf '%s\n' "$STAGED" | grep -E '\.(db|db-wal|db-shm)$' >/dev/null 2>&1; then
+  echo "pre-commit: refusing to commit SQLite database artifacts:" >&2
+  printf '%s\n' "$STAGED" | grep -E '\.(db|db-wal|db-shm)$' >&2
+  exit 1
+fi
+
+if git diff --cached --check >/dev/null 2>&1; then
+  :
+else
+  echo "pre-commit: whitespace or conflict-marker error detected by 'git diff --cached --check'" >&2
+  git diff --cached --check >&2
+  exit 1
+fi
+
+RAN=0
+
+# 2. Test engine/ if any staged path is under engine/
+if printf '%s\n' "$STAGED" | grep -E '^engine/' >/dev/null 2>&1; then
+  echo "pre-commit: testing engine/ workspace..."
+  cargo test --manifest-path engine/Cargo.toml --offline
+  RAN=1
+fi
+
+# 3. Test bindings/rust/ if staged
+if printf '%s\n' "$STAGED" | grep -E '^bindings/rust/' >/dev/null 2>&1; then
+  echo "pre-commit: testing bindings/rust/..."
+  cargo test --manifest-path bindings/rust/Cargo.toml --offline
+  RAN=1
+fi
+
+# 4. Test C core unit tests if C sources/headers staged and vendor SQLite is present
+if printf '%s\n' "$STAGED" | grep -E '^(sqlite-vec.*\.c|sqlite-vec.*\.h(\.tmpl)?|tests/test-unit\.c)$' >/dev/null 2>&1; then
+  if [ -f vendor/sqlite3.c ]; then
+    echo "pre-commit: running C core unit tests (make test-unit)..."
+    make test-unit
+    RAN=1
+  else
+    echo "pre-commit: skipping make test-unit (vendor/sqlite3.c not present)" >&2
+  fi
+fi
+
+# 5. Test examples/search-lab/ if staged
+if printf '%s\n' "$STAGED" | grep -E '^examples/search-lab/' >/dev/null 2>&1; then
+  echo "pre-commit: testing examples/search-lab/..."
+  cargo test --manifest-path examples/search-lab/Cargo.toml --offline
+  RAN=1
+fi
+
+# 6. Test examples/write-prototype/ if staged
+if printf '%s\n' "$STAGED" | grep -E '^examples/write-prototype/' >/dev/null 2>&1; then
+  echo "pre-commit: testing examples/write-prototype/..."
+  cargo test --manifest-path examples/write-prototype/Cargo.toml --offline
+  RAN=1
+fi
+
+if [ "$RAN" -eq 0 ]; then
+  echo "pre-commit: diff checks passed (no test suite matched staged paths)."
+else
+  echo "pre-commit: all diff-triggered tests passed."
+fi
