@@ -59,9 +59,18 @@ SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
 ** transaction), and must let reads see the transaction's own writes.
 */
 #define SQLITE_VEC_STORAGE_KEY_PREFIX "sqlite-vec-storage:"
-#define SQLITE_VEC_STORAGE_VERSION 2
+#define SQLITE_VEC_STORAGE_VERSION 3
 
 typedef struct sqlite3_vec_storage sqlite3_vec_storage; /* one per vec0 table */
+
+/* ABI v3: table/column statistics returned by xStats for cold-segment pruning. */
+typedef struct sqlite3_vec_storage_stats {
+  sqlite3_int64 nRows;
+  sqlite3_int64 nFragments;
+  int hasMinMax; /* 1 when minVal/maxVal are populated for the requested column */
+  double minVal;
+  double maxVal;
+} sqlite3_vec_storage_stats;
 
 typedef struct sqlite3_vec_storage_methods {
   int iVersion; /* SQLITE_VEC_STORAGE_VERSION */
@@ -128,6 +137,22 @@ typedef struct sqlite3_vec_storage_methods {
   ** forwards the commands it does not handle itself. Returns SQLITE_EMPTY
   ** for commands the provider does not know. */
   int (*xCommand)(sqlite3_vec_storage *, const char *zCommand);
+
+  /* ABI v3 (iVersion >= 3): optional top-k KNN pushdown directly into the
+  ** storage provider (e.g. Lance IVF_HNSW_SQ or columnar cold segments).
+  ** iVec is the 0-based vector column index. aAllowRowids (nAllow >= 0) is an
+  ** optional rowid allowlist (NULL / nAllow < 0 means unfiltered).
+  ** Return SQLITE_EMPTY to fall back to xScan; SQLITE_OK after writing *pnOut
+  ** nearest-first hits (0 <= *pnOut <= k) into aOutRowids and aOutDistances. */
+  int (*xSearch)(sqlite3_vec_storage *, int iVec, const void *pQuery, int nQueryBytes,
+                 int metric, sqlite3_int64 k,
+                 const sqlite3_int64 *aAllowRowids, int nAllow,
+                 sqlite3_int64 *aOutRowids, float *aOutDistances, int *pnOut);
+
+  /* ABI v3 (iVersion >= 3): optional segment/column stats for query pruning.
+  ** iCol == -1 requests table-level stats only; iCol >= 0 requests bounds for
+  ** that storage column. */
+  int (*xStats)(sqlite3_vec_storage *, int iCol, sqlite3_vec_storage_stats *pOut);
 } sqlite3_vec_storage_methods;
 
 #ifdef __cplusplus

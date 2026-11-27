@@ -91,6 +91,20 @@ fn build_tools() -> Vec<Tool> {
             }),
             false,
         ),
+        (
+            "optimize",
+            "Seal hot tiered rows into immutable cold segments (defaults to dry_run=true unless execute=true).",
+            json!({
+                "type":"object",
+                "properties":{
+                    "index":{"type":"string"},
+                    "execute":{"type":"boolean"}
+                },
+                "required":["index"],
+                "additionalProperties":false
+            }),
+            false,
+        ),
     ];
 
     defs.into_iter()
@@ -200,6 +214,15 @@ impl ServerHandler for McpServer {
                     })?;
                     let execute = args["execute"].as_bool().unwrap_or(false);
                     let res = engine.undo(index, req_id, !execute)?;
+                    let txt = serde_json::to_string_pretty(&res).expect("pretty");
+                    Ok((txt, serde_json::to_value(&res).expect("to_value")))
+                }
+                "optimize" => {
+                    let index = args["index"].as_str().ok_or_else(|| {
+                        DslError::invalid("missing 'index'", "pass index name string")
+                    })?;
+                    let execute = args["execute"].as_bool().unwrap_or(false);
+                    let res = engine.optimize(index, !execute)?;
                     let txt = serde_json::to_string_pretty(&res).expect("pretty");
                     Ok((txt, serde_json::to_value(&res).expect("to_value")))
                 }

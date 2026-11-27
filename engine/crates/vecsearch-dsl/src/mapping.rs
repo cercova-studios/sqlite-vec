@@ -87,6 +87,8 @@ pub struct IndexSettings {
     #[serde(default)]
     pub storage: StorageMode,
     #[serde(default)]
+    pub cold_uri: Option<String>,
+    #[serde(default)]
     pub embedders: BTreeMap<String, ModelBackend>,
     #[serde(default)]
     pub rerankers: BTreeMap<String, ModelBackend>,
@@ -105,6 +107,7 @@ impl Default for IndexSettings {
             time_bucket_secs: None,
             versioned: false,
             storage: StorageMode::Sqlite,
+            cold_uri: None,
             embedders: BTreeMap::new(),
             rerankers: BTreeMap::new(),
         }

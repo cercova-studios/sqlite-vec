@@ -1,6 +1,7 @@
 use crate::models::{Embedder, ModelRegistry, Reranker};
 use crate::router::ShardRouter;
 use crate::shard::UndoPlan;
+use crate::tiering::OptimizeResult;
 use crate::transport::BinaryDocOp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -127,13 +128,6 @@ impl Engine {
             ));
         }
         req.validate()?;
-        if req.settings.storage == vecsearch_dsl::StorageMode::Tiered {
-            return Err(DslError::unsupported(
-                "settings.storage=tiered",
-                "tiered Lance storage requires Phase 5 (--features lance)",
-                "use settings.storage=\"sqlite\" in Phase 1-4",
-            ));
-        }
         let mut guard = self.indices.write().expect("indices lock");
         if guard.contains_key(index) {
             return Err(DslError::IndexAlreadyExists {
@@ -274,5 +268,9 @@ impl Engine {
             affected_ids,
             revision,
         })
+    }
+
+    pub fn optimize(&self, index: &str, dry_run: bool) -> Result<OptimizeResult, DslError> {
+        self.router(index)?.optimize(dry_run)
     }
 }

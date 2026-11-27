@@ -24,7 +24,8 @@ commands:
   bulk <index> [--request-id ID] [--dry-run]   Ingest NDJSON from stdin
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]
-  undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)";
+  undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
+  optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)";
 
 fn read_arg_or_stdin(arg: Option<String>) -> Result<String, DslError> {
     match arg.as_deref() {
@@ -341,6 +342,47 @@ async fn run() -> Result<i32, DslError> {
                     println!(
                         "next[1]:\n  Re-run with --execute to apply undo of '{}'",
                         res.undo_of
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "optimize" => {
+            let index = args.next().ok_or_else(|| {
+                DslError::invalid(
+                    "optimize requires <index>",
+                    "vecsearch optimize <index> [--execute]",
+                )
+            })?;
+            let mut execute = false;
+            for flag in args {
+                if flag == "--execute" {
+                    execute = true;
+                } else {
+                    return Err(DslError::invalid(
+                        format!("unknown optimize flag '{flag}'"),
+                        "pass --execute to commit hot->cold sealing",
+                    ));
+                }
+            }
+            let res = engine.optimize(&index, !execute)?;
+            if format == OutputFormat::Json {
+                println!("{}", serde_json::to_string(&res).expect("serialize"));
+            } else {
+                println!(
+                    "optimize:\n  index: {}\n  sealed_docs: {}\n  new_segments: {}\n  total_cold_segments: {}\n  total_cold_docs: {}\n  remaining_hot_docs: {}\n  dry_run: {}",
+                    res.index,
+                    res.sealed_docs,
+                    res.new_segments,
+                    res.total_cold_segments,
+                    res.total_cold_docs,
+                    res.remaining_hot_docs,
+                    res.dry_run
+                );
+                if res.dry_run {
+                    println!(
+                        "next[1]:\n  Re-run with --execute to seal {} hot docs into cold storage",
+                        res.sealed_docs
                     );
                 }
             }

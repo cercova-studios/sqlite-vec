@@ -1,5 +1,8 @@
 use crate::fuzzy::FuzzyLexicon;
 use crate::models::ModelRegistry;
+use crate::tiering::{
+    ColdSegmentDoc, ColdSegmentStore, LocalColdStore, OptimizeResult,
+};
 use crate::transport::{BinaryDocOp, ShardTransport};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::session::{ConflictAction, Session, invert_strm};
@@ -159,6 +162,7 @@ pub struct LocalShard {
     path: PathBuf,
     schema: ShardSchema,
     models: Arc<ModelRegistry>,
+    cold_store: Option<Arc<dyn ColdSegmentStore>>,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     lexicon: Mutex<FuzzyLexicon>,
@@ -229,6 +233,27 @@ fn create_facet_tables_sql() -> &'static str {
      CREATE INDEX IF NOT EXISTS _facet_kw_by_rowid ON _facet_kw(rowid, field, code);
      CREATE TABLE IF NOT EXISTS _facet_num(field TEXT NOT NULL, val REAL NOT NULL, rowid INTEGER NOT NULL, PRIMARY KEY(field, val, rowid)) WITHOUT ROWID;
      CREATE INDEX IF NOT EXISTS _facet_num_by_rowid ON _facet_num(rowid, field, val);"
+}
+
+fn create_tiered_tables_sql() -> &'static str {
+    "CREATE TABLE IF NOT EXISTS _cold_segments(segment_id INTEGER PRIMARY KEY, uri TEXT NOT NULL, row_count INTEGER NOT NULL, bytes INTEGER NOT NULL, stats_json TEXT NOT NULL);
+     CREATE TABLE IF NOT EXISTS _docs_tier(rowid INTEGER PRIMARY KEY, segment_id INTEGER NOT NULL);
+     CREATE TABLE IF NOT EXISTS _cold_tombstones(rowid INTEGER PRIMARY KEY);"
+}
+
+fn open_cold_store_if_tiered(
+    settings: &IndexSettings,
+    db_path: &Path,
+) -> Result<Option<Arc<dyn ColdSegmentStore>>, DslError> {
+    if settings.storage != vecsearch_dsl::StorageMode::Tiered {
+        return Ok(None);
+    }
+    let dir = match &settings.cold_uri {
+        Some(uri) if !uri.trim().is_empty() => PathBuf::from(uri),
+        _ => PathBuf::from(format!("{}.cold", db_path.display())),
+    };
+    let store = LocalColdStore::open(dir, None)?;
+    Ok(Some(Arc::new(store)))
 }
 
 fn pack_sparse_blob(tokens: &BTreeMap<u32, f32>) -> Vec<u8> {
@@ -379,6 +404,10 @@ impl LocalShard {
             .map_err(map_sqlite_err)?;
             tx.execute_batch(create_facet_tables_sql())
                 .map_err(map_sqlite_err)?;
+            if schema.settings.storage == vecsearch_dsl::StorageMode::Tiered {
+                tx.execute_batch(create_tiered_tables_sql())
+                    .map_err(map_sqlite_err)?;
+            }
 
             if schema.settings.versioned {
                 tx.execute_batch(
@@ -489,12 +518,14 @@ impl LocalShard {
             return Err(e);
         }
 
+        let cold_store = open_cold_store_if_tiered(&schema.settings, path)?;
         let reader = open_read_only(path)?;
         Ok(Self {
             index: index.to_string(),
             path: path.to_path_buf(),
             schema,
             models,
+            cold_store,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
             lexicon: Mutex::new(FuzzyLexicon::build(-1, Vec::new())),
@@ -565,6 +596,10 @@ impl LocalShard {
                 .map_err(map_sqlite_err)?;
             tx.execute_batch(create_facet_tables_sql())
                 .map_err(map_sqlite_err)?;
+            if schema.settings.storage == vecsearch_dsl::StorageMode::Tiered {
+                tx.execute_batch(create_tiered_tables_sql())
+                    .map_err(map_sqlite_err)?;
+            }
             let mut rstmt = tx
                 .prepare("SELECT rowid FROM _docs WHERE deleted=0")
                 .map_err(map_sqlite_err)?;
@@ -585,12 +620,14 @@ impl LocalShard {
             tx.commit().map_err(map_sqlite_err)?;
         }
 
+        let cold_store = open_cold_store_if_tiered(&schema.settings, path)?;
         let reader = open_read_only(path)?;
         Ok(Self {
             index: index.to_string(),
             path: path.to_path_buf(),
             schema,
             models,
+            cold_store,
             writer: Mutex::new(conn),
             reader: Mutex::new(reader),
             lexicon: Mutex::new(FuzzyLexicon::build(-1, Vec::new())),
@@ -867,7 +904,181 @@ impl LocalShard {
                 }
             }
         }
+
+        // 5. Tiered storage tombstone: if a previously sealed cold doc is updated or deleted,
+        // mark it tombstoned in cold tier so the new hot row (or deletion) wins atomically.
+        if self.cold_store.is_some() {
+            let was_cold: Option<i64> = tx
+                .query_row(
+                    "SELECT segment_id FROM _docs_tier WHERE rowid=?1",
+                    [rowid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sqlite_err)?;
+            if was_cold.is_some() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO _cold_tombstones(rowid) VALUES(?1)",
+                    [rowid],
+                )
+                .map_err(map_sqlite_err)?;
+                tx.execute("DELETE FROM _docs_tier WHERE rowid=?1", [rowid])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
         Ok(())
+    }
+
+    pub fn optimize(&self, dry_run: bool) -> Result<OptimizeResult, DslError> {
+        let Some(ref cold_store) = self.cold_store else {
+            // Non-tiered SQLite index: report counts without sealing.
+            let info = self.info()?;
+            return Ok(OptimizeResult {
+                acknowledged: !dry_run,
+                dry_run,
+                index: self.index.clone(),
+                sealed_docs: 0,
+                new_segments: 0,
+                total_cold_segments: 0,
+                total_cold_docs: 0,
+                remaining_hot_docs: info.docs_count,
+            });
+        };
+
+        let mut conn = self.writer.lock().expect("writer lock");
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_err)?;
+
+        let existing_segs: u64 = tx
+            .query_row("SELECT COUNT(*) FROM _cold_segments", [], |r| {
+                Ok(r.get::<_, i64>(0)? as u64)
+            })
+            .map_err(map_sqlite_err)?;
+        let existing_cold_docs: u64 = tx
+            .query_row("SELECT COUNT(*) FROM _docs_tier", [], |r| {
+                Ok(r.get::<_, i64>(0)? as u64)
+            })
+            .map_err(map_sqlite_err)?;
+
+        let mut stmt = tx
+            .prepare(
+                "SELECT d.rowid, d.doc_id, json(d._source)
+                 FROM _docs d
+                 WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM _docs_tier t WHERE t.rowid = d.rowid)
+                 ORDER BY d.rowid",
+            )
+            .map_err(map_sqlite_err)?;
+        let hot_rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(map_sqlite_err)?
+            .collect::<Result<_, _>>()
+            .map_err(map_sqlite_err)?;
+        drop(stmt);
+
+        if dry_run || hot_rows.is_empty() {
+            let seal_count = hot_rows.len() as u64;
+            tx.rollback().map_err(map_sqlite_err)?;
+            return Ok(OptimizeResult {
+                acknowledged: !dry_run,
+                dry_run,
+                index: self.index.clone(),
+                sealed_docs: seal_count,
+                new_segments: u64::from(seal_count > 0),
+                total_cold_segments: existing_segs + u64::from(!dry_run && seal_count > 0),
+                total_cold_docs: existing_cold_docs + if dry_run { 0 } else { seal_count },
+                remaining_hot_docs: if dry_run { seal_count } else { 0 },
+            });
+        }
+
+        let next_seg_id: u64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(segment_id), 0) + 1 FROM _cold_segments",
+                [],
+                |r| Ok(r.get::<_, i64>(0)? as u64),
+            )
+            .map_err(map_sqlite_err)?;
+
+        let mut cold_docs = Vec::with_capacity(hot_rows.len());
+        let mut vstmt = tx
+            .prepare("SELECT field, vector FROM _source_vectors WHERE rowid=?1")
+            .map_err(map_sqlite_err)?;
+        for (rowid, doc_id, src_json) in &hot_rows {
+            let mut vectors = BTreeMap::new();
+            let vrows = vstmt
+                .query_map([rowid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(map_sqlite_err)?;
+            for vr in vrows {
+                let (f, b) = vr.map_err(map_sqlite_err)?;
+                vectors.insert(f, b);
+            }
+            cold_docs.push(ColdSegmentDoc {
+                rowid: *rowid,
+                doc_id: doc_id.clone(),
+                source_json: src_json.as_bytes().to_vec(),
+                vectors,
+            });
+        }
+        drop(vstmt);
+
+        let num_fields: Vec<String> = self
+            .schema
+            .num_fields
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect();
+        let kw_fields: Vec<String> = self
+            .schema
+            .kw_fields
+            .iter()
+            .map(|(f, _)| f.clone())
+            .collect();
+
+        // Write immutable cold segment atomically before updating SQLite pointer.
+        let stats = cold_store.write_segment(next_seg_id, &cold_docs, &num_fields, &kw_fields)?;
+        let stats_json = serde_json::to_string(&stats).expect("serialize ColdSegmentStats");
+
+        tx.execute(
+            "INSERT INTO _cold_segments(segment_id, uri, row_count, bytes, stats_json) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                next_seg_id as i64,
+                cold_store.uri(),
+                stats.row_count as i64,
+                stats.bytes as i64,
+                stats_json,
+            ],
+        )
+        .map_err(map_sqlite_err)?;
+
+        for (rowid, _, _) in &hot_rows {
+            tx.execute(
+                "INSERT OR REPLACE INTO _docs_tier(rowid, segment_id) VALUES(?1, ?2)",
+                params![rowid, next_seg_id as i64],
+            )
+            .map_err(map_sqlite_err)?;
+            // Free hot vector storage once sealed in immutable cold segment.
+            if !self.schema.dense_fields.is_empty() {
+                tx.execute("DELETE FROM _vec WHERE rowid=?1", [rowid])
+                    .map_err(map_sqlite_err)?;
+            }
+            tx.execute("DELETE FROM _source_vectors WHERE rowid=?1", [rowid])
+                .map_err(map_sqlite_err)?;
+        }
+
+        tx.commit().map_err(map_sqlite_err)?;
+        let sealed = hot_rows.len() as u64;
+        Ok(OptimizeResult {
+            acknowledged: true,
+            dry_run: false,
+            index: self.index.clone(),
+            sealed_docs: sealed,
+            new_segments: 1,
+            total_cold_segments: existing_segs + 1,
+            total_cold_docs: existing_cold_docs + sealed,
+            remaining_hot_docs: 0,
+        })
     }
 
     pub fn undo(&self, target_request: &str, dry_run: bool) -> Result<UndoPlan, DslError> {
@@ -1852,6 +2063,63 @@ impl LocalShard {
             });
         }
 
+        let mut hot_res = self.eval_knn_hot(conn, meta, knn, combined_filter.as_ref(), live_docs)?;
+        if let Some(ref cold_store) = self.cold_store {
+            let mut seg_stmt = conn
+                .prepare("SELECT segment_id FROM _cold_segments ORDER BY segment_id")
+                .map_err(map_sqlite_err)?;
+            let seg_ids: Vec<u64> = seg_stmt
+                .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))
+                .map_err(map_sqlite_err)?
+                .collect::<Result<_, _>>()
+                .map_err(map_sqlite_err)?;
+            drop(seg_stmt);
+
+            if !seg_ids.is_empty() {
+                let mut tomb_stmt = conn
+                    .prepare("SELECT rowid FROM _cold_tombstones")
+                    .map_err(map_sqlite_err)?;
+                let tombstones: HashSet<i64> = tomb_stmt
+                    .query_map([], |r| r.get::<_, i64>(0))
+                    .map_err(map_sqlite_err)?
+                    .collect::<Result<_, _>>()
+                    .map_err(map_sqlite_err)?;
+                drop(tomb_stmt);
+
+                let mut merged: HashMap<i64, f64> = hot_res.0.into_iter().collect();
+                for seg_id in seg_ids {
+                    let cold_hits = cold_store.search_knn(
+                        seg_id,
+                        &knn.field,
+                        &knn.vector,
+                        meta.metric,
+                        knn.k,
+                        combined_filter.as_ref(),
+                        &tombstones,
+                    )?;
+                    hot_res.3 += cold_hits.len() as u64;
+                    for (rid, score) in cold_hits {
+                        merged.entry(rid).or_insert(score);
+                    }
+                }
+                let mut combined: Vec<(i64, f64)> = merged.into_iter().collect();
+                combined.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                combined.truncate(knn.k);
+                hot_res.0 = combined;
+                hot_res.1 = format!("{}+tiered", hot_res.1);
+            }
+        }
+        Ok(hot_res)
+    }
+
+    fn eval_knn_hot(
+        &self,
+        conn: &Connection,
+        meta: &DenseFieldMeta,
+        knn: &KnnQuery,
+        combined_filter: Option<&HashSet<i64>>,
+        live_docs: usize,
+    ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         let mode = format!("vec0_knn_{:?}", meta.index_kind).to_lowercase();
         let approx = !matches!(meta.index_kind, VectorIndexKind::Flat);
 
@@ -1859,7 +2127,7 @@ impl LocalShard {
             if allowed.is_empty() {
                 return Ok((Vec::new(), mode, false, 0));
             }
-            let mut sorted_ids: Vec<i64> = allowed.into_iter().collect();
+            let mut sorted_ids: Vec<i64> = allowed.iter().copied().collect();
             sorted_ids.sort_unstable();
 
             // Selectivity-aware routing:
@@ -3629,5 +3897,164 @@ mod tests {
         assert_eq!(resp.hits.hits[0].id, "n2");
         assert_eq!(resp.hits.hits[0].score, Some(10.0));
         assert!(resp.strategy.mode.contains("rerank(py-rerank)"));
+    }
+
+    #[test]
+    fn tiered_hot_cold_optimize_update_delete_reopen_and_orphan_recovery() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+
+        let mapping = CreateIndexRequest::parse_json(
+            r#"{
+                "settings": { "storage": "tiered" },
+                "mappings": {
+                    "properties": {
+                        "title": { "type": "text" },
+                        "category": { "type": "keyword" },
+                        "price": { "type": "double" },
+                        "emb": { "type": "knn_vector", "dimension": 4, "index_kind": "hnsw", "space_type": "l2" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        engine.create_index("archive", &mapping).unwrap();
+
+        // Ingest 20 initial hot docs.
+        let mut ndjson = String::new();
+        for i in 0..20usize {
+            let cat = if i % 2 == 0 { "books" } else { "essays" };
+            let angle = (i as f32) * 0.15;
+            let v = [angle.cos(), angle.sin(), 0.0, (i as f32) * 0.01];
+            ndjson.push_str(&format!("{{\"index\":{{\"_id\":\"c{i}\"}}}}\n"));
+            ndjson.push_str(&format!(
+                "{{\"title\":\"archive entry {i} sqlite\",\"category\":\"{cat}\",\"price\":{}.0,\"emb\":[{},{},{},{}]}}\n",
+                10 + i * 5,
+                v[0],
+                v[1],
+                v[2],
+                v[3]
+            ));
+        }
+        let ops = parse_bulk_ndjson(&ndjson, Some("archive")).unwrap();
+        engine.bulk("archive", &ops, None, false).unwrap();
+
+        // Dry-run optimize reports 20 hot docs without moving anything.
+        let plan = engine.optimize("archive", true).unwrap();
+        assert!(plan.dry_run);
+        assert_eq!(plan.sealed_docs, 20);
+        assert_eq!(plan.total_cold_segments, 0);
+        assert_eq!(plan.remaining_hot_docs, 20);
+
+        // Execute optimize: seals all 20 docs into 1 cold segment and clears hot _vec.
+        let opt = engine.optimize("archive", false).unwrap();
+        assert!(!opt.dry_run);
+        assert_eq!(opt.sealed_docs, 20);
+        assert_eq!(opt.new_segments, 1);
+        assert_eq!(opt.total_cold_segments, 1);
+        assert_eq!(opt.total_cold_docs, 20);
+        assert_eq!(opt.remaining_hot_docs, 0);
+
+        // Ingest 10 fresh hot docs + update cold doc c0 + delete cold doc c1.
+        let mut delta = String::new();
+        for i in 0..10usize {
+            delta.push_str(&format!("{{\"index\":{{\"_id\":\"h{i}\"}}}}\n"));
+            delta.push_str(&format!(
+                "{{\"title\":\"fresh hot note {i} sqlite\",\"category\":\"notes\",\"price\":{}.0,\"emb\":[0.0,0.0,1.0,{}]}}\n",
+                200 + i,
+                (i as f32) * 0.02
+            ));
+        }
+        // Update cold doc c0 to point strongly to [0, 1, 0, 0] instead of [1, 0, 0, 0].
+        delta.push_str("{\"index\":{\"_id\":\"c0\"}}\n");
+        delta.push_str("{\"title\":\"updated cold entry sqlite\",\"category\":\"books\",\"price\":999.0,\"emb\":[0.0,1.0,0.0,0.0]}\n");
+        // Delete cold doc c1.
+        delta.push_str("{\"delete\":{\"_id\":\"c1\"}}\n");
+        let delta_ops = parse_bulk_ndjson(&delta, Some("archive")).unwrap();
+        engine.bulk("archive", &delta_ops, None, false).unwrap();
+
+        // 1. Hot+Cold KNN near [1, 0, 0, 0]: c0 moved away, c1 deleted -> c2 (cold) should lead.
+        let knn_cold = SearchRequest::parse_json(
+            r#"{"size": 5, "query": {"knn": {"field": "emb", "vector": [1.0, 0.0, 0.0, 0.0], "k": 5}}}"#,
+        )
+        .unwrap();
+        let resp_cold = engine.search("archive", &knn_cold, None).unwrap();
+        assert!(!resp_cold.hits.hits.is_empty());
+        assert_eq!(resp_cold.hits.hits[0].id, "c2");
+        assert!(resp_cold.hits.hits.iter().all(|h| h.id != "c1"));
+
+        // 2. Updated cold doc c0 now matches [0, 1, 0, 0] from hot tier with its new source.
+        let knn_updated = SearchRequest::parse_json(
+            r#"{"size": 3, "query": {"knn": {"field": "emb", "vector": [0.0, 1.0, 0.0, 0.0], "k": 3}}}"#,
+        )
+        .unwrap();
+        let resp_upd = engine.search("archive", &knn_updated, None).unwrap();
+        assert_eq!(resp_upd.hits.hits[0].id, "c0");
+        assert_eq!(
+            resp_upd.hits.hits[0].source.as_ref().unwrap()["price"],
+            json!(999.0)
+        );
+
+        // 3. Hot-only target [0, 0, 1, 0] returns h0 first.
+        let knn_hot = SearchRequest::parse_json(
+            r#"{"size": 3, "query": {"knn": {"field": "emb", "vector": [0.0, 0.0, 1.0, 0.0], "k": 3}}}"#,
+        )
+        .unwrap();
+        let resp_hot = engine.search("archive", &knn_hot, None).unwrap();
+        assert_eq!(resp_hot.hits.hits[0].id, "h0");
+
+        // 4. Filtered KNN + hybrid + aggs across Hot + Cold.
+        let hybrid_filtered = SearchRequest::parse_json(
+            r#"{
+                "size": 5,
+                "query": {
+                    "bool": {
+                        "must": [{
+                            "hybrid": {
+                                "queries": [
+                                    { "match": { "title": "sqlite" } },
+                                    { "knn": { "field": "emb", "vector": [1.0, 0.0, 0.0, 0.0], "k": 5 } }
+                                ]
+                            }
+                        }],
+                        "filter": [{ "term": { "category": "books" } }]
+                    }
+                },
+                "aggs": {
+                    "cats": { "terms": { "field": "category" } },
+                    "prices": { "stats": { "field": "price" } }
+                }
+            }"#,
+        )
+        .unwrap();
+        let resp_hf = engine.search("archive", &hybrid_filtered, None).unwrap();
+        assert!(!resp_hf.hits.hits.is_empty());
+        assert!(
+            resp_hf
+                .hits
+                .hits
+                .iter()
+                .all(|h| h.source.as_ref().unwrap()["category"] == "books")
+        );
+        assert!(resp_hf.aggregations.contains_key("cats"));
+        assert!(resp_hf.aggregations.contains_key("prices"));
+
+        // 5. Simulate an uncommitted crash-orphan cold segment file and reopen Engine.
+        let orphan_path = dir.path().join("archive.db.cold").join("seg-00000099.vseg");
+        std::fs::write(&orphan_path, b"CORRUPT_ORPHAN_CRASH_BYTES").unwrap();
+        drop(engine);
+
+        let reopened = Engine::open(dir.path()).unwrap();
+        let resp_after = reopened.search("archive", &knn_cold, None).unwrap();
+        assert_eq!(resp_after.hits.hits[0].id, "c2");
+        assert!(resp_after.hits.hits.iter().all(|h| h.id != "c1"));
+        // Verify 29 live docs total (20 initial - 1 deleted + 10 hot).
+        let idx_info = reopened
+            .list_indices()
+            .unwrap()
+            .into_iter()
+            .find(|i| i.index == "archive")
+            .unwrap();
+        assert_eq!(idx_info.docs_count, 29);
     }
 }

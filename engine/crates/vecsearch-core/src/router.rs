@@ -1,5 +1,6 @@
 use crate::models::ModelRegistry;
 use crate::shard::{LocalShard, UndoPlan};
+use crate::tiering::OptimizeResult;
 use crate::transport::{BinaryDocOp, ShardTransport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -233,6 +234,10 @@ impl ShardRouter {
                     if p.exists() {
                         let _ = fs::remove_file(p);
                     }
+                }
+                let cold = data_dir.join(format!("{}.db.cold", self.index));
+                if cold.exists() {
+                    let _ = fs::remove_dir_all(cold);
                 }
             }
             ShardBackend::Sharded { dir, .. } => {
@@ -657,6 +662,43 @@ impl ShardRouter {
                 Ok(UndoPlan {
                     affected_ids: affected,
                     revision: max_rev,
+                })
+            }
+        }
+    }
+
+    pub fn optimize(&self, dry_run: bool) -> Result<OptimizeResult, DslError> {
+        match &self.backend {
+            ShardBackend::Single(s) => s.optimize(dry_run),
+            ShardBackend::Sharded { local_shards, .. } => {
+                let locals: Vec<Arc<LocalShard>> = local_shards
+                    .read()
+                    .expect("local shards lock")
+                    .values()
+                    .cloned()
+                    .collect();
+                let mut sealed_docs = 0u64;
+                let mut new_segments = 0u64;
+                let mut total_cold_segments = 0u64;
+                let mut total_cold_docs = 0u64;
+                let mut remaining_hot_docs = 0u64;
+                for s in locals {
+                    let r = s.optimize(dry_run)?;
+                    sealed_docs += r.sealed_docs;
+                    new_segments += r.new_segments;
+                    total_cold_segments += r.total_cold_segments;
+                    total_cold_docs += r.total_cold_docs;
+                    remaining_hot_docs += r.remaining_hot_docs;
+                }
+                Ok(OptimizeResult {
+                    acknowledged: !dry_run,
+                    dry_run,
+                    index: self.index.clone(),
+                    sealed_docs,
+                    new_segments,
+                    total_cold_segments,
+                    total_cold_docs,
+                    remaining_hot_docs,
                 })
             }
         }

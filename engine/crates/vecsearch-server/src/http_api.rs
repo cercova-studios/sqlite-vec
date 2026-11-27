@@ -170,10 +170,14 @@ pub async fn dispatch(
                 let res = engine.undo(index, req_id, dry_run)?;
                 Ok((200, serde_json::to_string(&res).expect("serialize")))
             }
+            (Method::POST, [index, "_optimize"]) => {
+                let res = engine.optimize(index, dry_run)?;
+                Ok((200, serde_json::to_string(&res).expect("serialize")))
+            }
             _ => Err(DslError::unsupported(
                 path_owned,
                 "route is not in v1 ES/OS REST subset",
-                "supported routes: GET /_health, GET /_cat/indices, PUT/DELETE /{index}, PUT/GET/DELETE /{index}/_doc/{id}, POST /{index}/_bulk, POST /{index}/_search, POST /{index}/_undo/{request_id}",
+                "supported routes: GET /_health, GET /_cat/indices, PUT/DELETE /{index}, PUT/GET/DELETE /{index}/_doc/{id}, POST /{index}/_bulk, POST /{index}/_search, POST /{index}/_undo/{request_id}, POST /{index}/_optimize",
             )),
         }
     })

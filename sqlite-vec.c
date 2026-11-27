@@ -9477,6 +9477,34 @@ static int vec0_knn_storage(vec0_vtab *p, int col, const void *query,
     sqlite3_free(s.distances);
     return SQLITE_NOMEM;
   }
+  if (p->storage->iVersion >= 3 && p->storage->xSearch) {
+    int nOut = 0;
+    const i64 *aAllow = rowidsIn ? (const i64 *)rowidsIn->z : NULL;
+    int nAllow = rowidsIn ? (int)rowidsIn->length : -1;
+    int sRc = p->storage->xSearch(
+        p->storageHandle, col, query, (int)vector_column_byte_size(*s.col),
+        (int)s.col->distance_metric, k, aAllow, nAllow, s.rowids, s.distances, &nOut);
+    if (sRc == SQLITE_OK) {
+      if (nOut < 0 || nOut > k) {
+        sqlite3_free(s.rowids);
+        sqlite3_free(s.distances);
+        vtab_set_error(&p->base, "storage xSearch returned out-of-range result count");
+        return SQLITE_ERROR;
+      }
+      memset(knn, 0, sizeof(*knn));
+      knn->rowids = s.rowids;
+      knn->distances = s.distances;
+      knn->k = k;
+      knn->k_used = nOut;
+      vec0_knn_apply_distance_constraints(knn, idxStr, argc, argv);
+      return SQLITE_OK;
+    }
+    if (sRc != SQLITE_EMPTY) {
+      sqlite3_free(s.rowids);
+      sqlite3_free(s.distances);
+      return vec0_storage_error(p, sRc);
+    }
+  }
   int rc = vec0_storage_error(p, p->storage->xScan(p->storageHandle, p->numAuxiliaryColumns + col,
                                                    vec0_knn_scan_row, &s));
   if (rc != SQLITE_OK) {

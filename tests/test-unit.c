@@ -2310,6 +2310,166 @@ static void test_vec0_failed_drop_preserves_vtab(void) {
   }
 }
 
+typedef struct MockV3Store {
+  int search_calls;
+  int scan_calls;
+  int force_fallback;
+  float vecs[2][2];
+} MockV3Store;
+
+static MockV3Store g_mock_v3;
+
+static int mock_v3_open(sqlite3 *db, const char *zSchema, const char *zTable,
+                        const char *zUri, int bCreate, int nAux,
+                        const char *const *azAux, const int *aAuxType, int nVec,
+                        const char *const *azVec, const int *aVecBytes,
+                        const int *aVecDims, sqlite3_vec_storage **ppStore,
+                        char **pzErr) {
+  (void)db; (void)zSchema; (void)zTable; (void)zUri; (void)bCreate;
+  (void)nAux; (void)azAux; (void)aAuxType; (void)nVec; (void)azVec;
+  (void)aVecBytes; (void)aVecDims; (void)pzErr;
+  memset(&g_mock_v3, 0, sizeof(g_mock_v3));
+  g_mock_v3.vecs[0][0] = 1.0f; g_mock_v3.vecs[0][1] = 0.0f;
+  g_mock_v3.vecs[1][0] = 0.0f; g_mock_v3.vecs[1][1] = 1.0f;
+  *ppStore = (sqlite3_vec_storage *)&g_mock_v3;
+  return SQLITE_OK;
+}
+static void mock_v3_close(sqlite3_vec_storage *p) { (void)p; }
+static int mock_v3_destroy(sqlite3_vec_storage *p) { (void)p; return SQLITE_OK; }
+static int mock_v3_rename(sqlite3_vec_storage *p, const char *z) { (void)p; (void)z; return SQLITE_OK; }
+static int mock_v3_put(sqlite3_vec_storage *p, sqlite3_int64 rowid,
+                       sqlite3_value **apAux, const void *const *apVec) {
+  (void)p; (void)rowid; (void)apAux; (void)apVec; return SQLITE_OK;
+}
+static int mock_v3_set(sqlite3_vec_storage *p, sqlite3_int64 r, int c, sqlite3_value *v) {
+  (void)p; (void)r; (void)c; (void)v; return SQLITE_OK;
+}
+static int mock_v3_set_vec(sqlite3_vec_storage *p, sqlite3_int64 r, int i, const void *v) {
+  (void)p; (void)r; (void)i; (void)v; return SQLITE_OK;
+}
+static int mock_v3_delete(sqlite3_vec_storage *p, sqlite3_int64 r) { (void)p; (void)r; return SQLITE_OK; }
+static int mock_v3_column(sqlite3_vec_storage *p, sqlite3_int64 r, int c, sqlite3_context *ctx) {
+  (void)p; (void)r; (void)c; sqlite3_result_null(ctx); return SQLITE_OK;
+}
+static int mock_v3_read(sqlite3_vec_storage *p, sqlite3_int64 r, int c, const void **pp, int *pn) {
+  (void)p; (void)r; (void)c; *pp = NULL; *pn = 0; return SQLITE_OK;
+}
+static int mock_v3_scan(sqlite3_vec_storage *p, int c,
+                        int (*cb)(void *, sqlite3_int64, const void *, int), void *arg) {
+  MockV3Store *m = (MockV3Store *)p;
+  (void)c;
+  m->scan_calls++;
+  int rc = cb(arg, 1, m->vecs[0], (int)sizeof(m->vecs[0]));
+  if (rc != SQLITE_OK) return rc;
+  return cb(arg, 2, m->vecs[1], (int)sizeof(m->vecs[1]));
+}
+static int mock_v3_prefetch(sqlite3_vec_storage *p, const sqlite3_int64 *a, int n) {
+  (void)p; (void)a; (void)n; return SQLITE_OK;
+}
+static int mock_v3_tx0(sqlite3_vec_storage *p) { (void)p; return SQLITE_OK; }
+static int mock_v3_tx1(sqlite3_vec_storage *p, int i) { (void)p; (void)i; return SQLITE_OK; }
+static const char *mock_v3_errmsg(sqlite3_vec_storage *p) { (void)p; return ""; }
+static int mock_v3_command(sqlite3_vec_storage *p, const char *z) {
+  MockV3Store *m = (MockV3Store *)p;
+  if (strcmp(z, "fallback=1") == 0) { m->force_fallback = 1; return SQLITE_OK; }
+  if (strcmp(z, "fallback=0") == 0) { m->force_fallback = 0; return SQLITE_OK; }
+  return SQLITE_EMPTY;
+}
+static int mock_v3_search(sqlite3_vec_storage *p, int iVec, const void *pQuery, int nQueryBytes,
+                          int metric, sqlite3_int64 k, const sqlite3_int64 *aAllow, int nAllow,
+                          sqlite3_int64 *aOutRowids, float *aOutDistances, int *pnOut) {
+  MockV3Store *m = (MockV3Store *)p;
+  (void)iVec; (void)pQuery; (void)nQueryBytes; (void)metric;
+  m->search_calls++;
+  if (m->force_fallback) return SQLITE_EMPTY;
+  int out = 0;
+  sqlite3_int64 cand_ids[2] = {2, 1};
+  float cand_d[2] = {0.1f, 0.9f};
+  for (int i = 0; i < 2 && out < k; i++) {
+    if (aAllow && nAllow >= 0) {
+      int ok = 0;
+      for (int j = 0; j < nAllow; j++) {
+        if (aAllow[j] == cand_ids[i]) { ok = 1; break; }
+      }
+      if (!ok) continue;
+    }
+    aOutRowids[out] = cand_ids[i];
+    aOutDistances[out] = cand_d[i];
+    out++;
+  }
+  *pnOut = out;
+  return SQLITE_OK;
+}
+static int mock_v3_stats(sqlite3_vec_storage *p, int iCol, sqlite3_vec_storage_stats *pOut) {
+  (void)p;
+  pOut->nRows = 2;
+  pOut->nFragments = 1;
+  pOut->hasMinMax = (iCol >= 0) ? 1 : 0;
+  pOut->minVal = 10.0;
+  pOut->maxVal = 90.0;
+  return SQLITE_OK;
+}
+
+static const sqlite3_vec_storage_methods g_mock_v3_methods = {
+  SQLITE_VEC_STORAGE_VERSION,
+  mock_v3_open, mock_v3_close, mock_v3_destroy, mock_v3_rename,
+  mock_v3_put, mock_v3_set, mock_v3_set_vec, mock_v3_delete,
+  mock_v3_column, mock_v3_read, mock_v3_scan, mock_v3_prefetch,
+  mock_v3_tx0, mock_v3_tx0, mock_v3_tx0, mock_v3_tx1, mock_v3_tx1, mock_v3_tx1,
+  mock_v3_errmsg, mock_v3_command, mock_v3_search, mock_v3_stats
+};
+
+static void test_storage_abi_v3_search_and_stats(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_set_clientdata(db, SQLITE_VEC_STORAGE_KEY_PREFIX "mockv3",
+                                (void *)&g_mock_v3_methods, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tv3 USING vec0(v float[2], storage=mockv3);",
+                      NULL, NULL, NULL) == SQLITE_OK);
+
+  // 1. Pushdown xSearch handles unfiltered KNN without calling xScan.
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tv3 WHERE v MATCH '[0,1]' AND k = 1",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 2);
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 1);
+  assert(g_mock_v3.scan_calls == 0);
+
+  // 2. Pushdown xSearch receives rowid IN allowlist.
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tv3 WHERE v MATCH '[0,1]' AND k = 2 AND rowid IN (1)",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 1);
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 2);
+  assert(g_mock_v3.scan_calls == 0);
+
+  // 3. Returning SQLITE_EMPTY from xSearch transparently falls back to xScan.
+  assert(sqlite3_exec(db, "INSERT INTO tv3(tv3) VALUES('fallback=1');", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tv3 WHERE v MATCH '[1,0]' AND k = 1",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 1);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 3);
+  assert(g_mock_v3.scan_calls == 1);
+
+  // 4. Verify xStats contract directly.
+  sqlite3_vec_storage_stats st;
+  memset(&st, 0, sizeof(st));
+  assert(g_mock_v3_methods.xStats((sqlite3_vec_storage *)&g_mock_v3, 0, &st) == SQLITE_OK);
+  assert(st.nRows == 2 && st.nFragments == 1 && st.hasMinMax == 1 && st.minVal == 10.0 && st.maxVal == 90.0);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All storage ABI v3 tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -2368,5 +2528,6 @@ int main() {
   test_graph_witness_arena_boundaries();
   test_flat_selective_blob_reads();
   test_vec0_failed_drop_preserves_vtab();
+  test_storage_abi_v3_search_and_stats();
   printf("All unit tests passed.\n");
 }
