@@ -1,4 +1,6 @@
-use crate::fuzzy::{FuzzyLexicon, damerau_levenshtein, expand_query_tokens, tokenize_text};
+use crate::fuzzy::{
+    ExpandedToken, FuzzyLexicon, damerau_levenshtein, expand_query_tokens, tokenize_text,
+};
 use crate::ranking::{
     distance_to_score, exact_distance_f32, exact_distance_int8, fuse_rrf, passes_vector_cutoff,
     quantize_vec_int8, sort_scored_ids,
@@ -300,6 +302,14 @@ pub struct PaletteQuery {
     /// `false` (coordinated disjunctive BM25 with statistical fuzzy-noise quorum).
     #[serde(default)]
     pub match_all_terms: bool,
+    /// Optional per-field lexical BM25 boosts (e.g. `{"title": 2.5, "passage": 1.0}`).
+    /// When empty, `"title"` defaults to `2.0` and all other text fields default to `1.0`.
+    #[serde(default)]
+    pub field_boosts: BTreeMap<String, f64>,
+    /// When set (e.g. `140`), attach per-field highlight excerpts + UTF-16 match spans
+    /// (compatible with JS `String.prototype.slice`) to each `PaletteHit`.
+    #[serde(default)]
+    pub snippet_chars: Option<usize>,
 }
 
 fn default_palette_size() -> usize {
@@ -326,8 +336,28 @@ impl Default for PaletteQuery {
             rrf_k: default_palette_rrf_k(),
             weights: None,
             match_all_terms: false,
+            field_boosts: BTreeMap::new(),
+            snippet_chars: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HighlightSpan {
+    /// Inclusive start offset in UTF-16 code units (matches JS `String.prototype.slice`).
+    pub start: usize,
+    /// Exclusive end offset in UTF-16 code units (matches JS `String.prototype.slice`).
+    pub end: usize,
+    /// `true` for exact/prefix match, `false` for SymSpell fuzzy expansion match.
+    pub exact: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FieldHighlight {
+    /// Windowed excerpt around the primary match (with `…` ellipsis when clipped).
+    pub text: String,
+    /// Sorted non-overlapping UTF-16 highlight spans within `text`.
+    pub spans: Vec<HighlightSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -337,6 +367,8 @@ pub struct PaletteHit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distance: Option<f64>,
     pub source: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub highlights: BTreeMap<String, FieldHighlight>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -629,9 +661,20 @@ impl SnapshotReader {
         allowed: Option<&HashSet<usize>>,
         cap: usize,
         conjunctive: bool,
-    ) -> Result<(Vec<(String, f64)>, bool), DslError> {
+        field_boosts: Option<&BTreeMap<String, f64>>,
+    ) -> Result<(Vec<(String, f64)>, bool, Vec<ExpandedToken>, Vec<String>), DslError> {
         if let Some(f) = fuzziness {
             f.validate()?;
+        }
+        if let Some(boosts) = field_boosts {
+            for (f, &w) in boosts {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err(DslError::invalid(
+                        format!("field_boosts['{f}'] must be a positive finite number"),
+                        "set field boosts like {\"title\": 2.0, \"passage\": 1.0}",
+                    ));
+                }
+            }
         }
         let active_fields: Vec<String> = match fields {
             Some(req_fields) => {
@@ -659,8 +702,22 @@ impl SnapshotReader {
 
         let expanded = expand_query_tokens(raw_text, fuzziness, self.lexicon.as_ref(), 10);
         if expanded.is_empty() || self.docs.is_empty() {
-            return Ok((Vec::new(), built_now));
+            return Ok((Vec::new(), built_now, expanded, active_fields));
         }
+
+        let resolve_boost = |field: &str| -> f64 {
+            match field_boosts {
+                None => 1.0,
+                Some(map) if map.is_empty() => {
+                    if field == "title" {
+                        2.0
+                    } else {
+                        1.0
+                    }
+                }
+                Some(map) => map.get(field).copied().unwrap_or(1.0),
+            }
+        };
 
         let n_docs = self.docs.len() as f64;
         let stopword_df_cap = (self.docs.len() / 2).max(2);
@@ -676,6 +733,7 @@ impl SnapshotReader {
                     let Some(field_postings) = self.postings.get(field) else {
                         continue;
                     };
+                    let f_boost = resolve_boost(field);
                     let lens = &self.doc_lens[field];
                     let avgdl = self.avg_doc_len[field];
 
@@ -705,7 +763,7 @@ impl SnapshotReader {
                             }
                             let tf_f = tf as f64;
                             let dl = lens[doc_idx] as f64;
-                            let score = idf * (tf_f * (K1 + 1.0))
+                            let score = f_boost * idf * (tf_f * (K1 + 1.0))
                                 / (tf_f + K1 * (1.0 - B + B * (dl / avgdl)));
                             *group_scores.entry(doc_idx).or_insert(0.0) += score.max(0.0001);
                         }
@@ -725,7 +783,7 @@ impl SnapshotReader {
                     }
                 });
                 if combined_scores.as_ref().is_some_and(HashMap::is_empty) {
-                    return Ok((Vec::new(), built_now));
+                    return Ok((Vec::new(), built_now, expanded, active_fields));
                 }
             }
 
@@ -736,11 +794,11 @@ impl SnapshotReader {
                 .collect();
             sort_scored_ids(&mut scored);
             scored.truncate(cap);
-            return Ok((scored, built_now));
+            return Ok((scored, built_now, expanded, active_fields));
         }
 
         // Coordinated disjunctive BM25 (OR with exact/prefix > edit-1 > edit-2 weighting,
-        // coverage bonus, and statistical fuzzy-noise quorum so misses stay clean).
+        // per-field boosts, coverage bonus, and statistical fuzzy-noise quorum).
         #[derive(Default)]
         struct DocAcc {
             score: f64,
@@ -756,14 +814,13 @@ impl SnapshotReader {
         for tok in &expanded {
             let tok_chars: Vec<char> = tok.raw.chars().collect();
             let long_token = tok_chars.len() >= 3;
-            // Per-doc aggregation within this single query token:
-            // (score, any_exact_or_prefix, any_informative, any_informative_exact)
             let mut per_doc: HashMap<usize, (f64, bool, bool, bool)> = HashMap::new();
 
             for field in &active_fields {
                 let Some(field_postings) = self.postings.get(field) else {
                     continue;
                 };
+                let f_boost = resolve_boost(field);
                 let lens = &self.doc_lens[field];
                 let avgdl = self.avg_doc_len[field];
 
@@ -801,7 +858,7 @@ impl SnapshotReader {
                         let dl = lens[doc_idx] as f64;
                         let bm25 = idf * (tf_f * (K1 + 1.0))
                             / (tf_f + K1 * (1.0 - B + B * (dl / avgdl)));
-                        let weighted = (bm25 * match_weight).max(0.0001);
+                        let weighted = (bm25 * match_weight * f_boost).max(0.0001);
                         let entry = per_doc
                             .entry(doc_idx)
                             .or_insert((0.0, false, false, false));
@@ -834,15 +891,10 @@ impl SnapshotReader {
             let passes_quorum = match total_tokens {
                 1 => true,
                 2 | 3 => {
-                    // Require >= 2 matched tokens (with >= 1 non-stopword) OR an informative exact whole-word match.
                     (acc.matched_tokens >= 2 && acc.informative_matched >= 1)
                         || (acc.exact_tokens >= 1 && acc.informative_exact >= 1)
                 }
-                _ => {
-                    // For longer queries (>= 4 tokens), require >= 2 matched tokens (with >= 1 non-stopword),
-                    // preventing single-word prefix/fuzzy coincidences from polluting miss queries.
-                    acc.matched_tokens >= 2 && acc.informative_matched >= 1
-                }
+                _ => acc.matched_tokens >= 2 && acc.informative_matched >= 1,
             };
             if !passes_quorum {
                 continue;
@@ -854,7 +906,7 @@ impl SnapshotReader {
 
         sort_scored_ids(&mut scored);
         scored.truncate(cap);
-        Ok((scored, built_now))
+        Ok((scored, built_now, expanded, active_fields))
     }
 
     fn eval_vector_knn(
@@ -938,18 +990,23 @@ impl SnapshotReader {
         let vectors_ready = self.has_vectors();
         let mut lexicon_built_on_call = false;
         let mut distances: HashMap<String, f64> = HashMap::new();
+        let mut expanded_for_highlights: Vec<ExpandedToken> = Vec::new();
+        let mut highlight_fields: Vec<String> = Vec::new();
 
         let (ranked, mode) = match (has_text, has_vec, vectors_ready) {
             (true, false, _) => {
-                let (rows, built) = self.eval_text_bm25(
+                let (rows, built, expanded, active_fields) = self.eval_text_bm25(
                     q.query_text.as_deref().unwrap_or(""),
                     q.text_fields.as_deref(),
                     q.fuzziness.as_ref(),
                     allowed.as_ref(),
                     cap,
                     q.match_all_terms,
+                    Some(&q.field_boosts),
                 )?;
                 lexicon_built_on_call = built;
+                expanded_for_highlights = expanded;
+                highlight_fields = active_fields;
                 let mode = if q.fuzziness.is_some() {
                     "snapshot_symspell_bm25"
                 } else {
@@ -959,15 +1016,18 @@ impl SnapshotReader {
             }
             (true, true, false) => {
                 // Progressive split-snapshot fallback: serve lexical/fuzzy immediately while vectors stream.
-                let (rows, built) = self.eval_text_bm25(
+                let (rows, built, expanded, active_fields) = self.eval_text_bm25(
                     q.query_text.as_deref().unwrap_or(""),
                     q.text_fields.as_deref(),
                     q.fuzziness.as_ref(),
                     allowed.as_ref(),
                     cap,
                     q.match_all_terms,
+                    Some(&q.field_boosts),
                 )?;
                 lexicon_built_on_call = built;
+                expanded_for_highlights = expanded;
+                highlight_fields = active_fields;
                 let mode = if q.fuzziness.is_some() {
                     "snapshot_symspell_bm25_vectors_pending"
                 } else {
@@ -1001,15 +1061,18 @@ impl SnapshotReader {
                 (rows, "snapshot_vector_exact".to_string())
             }
             (true, true, true) => {
-                let (lex_rows, built) = self.eval_text_bm25(
+                let (lex_rows, built, expanded, active_fields) = self.eval_text_bm25(
                     q.query_text.as_deref().unwrap_or(""),
                     q.text_fields.as_deref(),
                     q.fuzziness.as_ref(),
                     allowed.as_ref(),
                     cap,
                     q.match_all_terms,
+                    Some(&q.field_boosts),
                 )?;
                 lexicon_built_on_call = built;
+                expanded_for_highlights = expanded;
+                highlight_fields = active_fields;
                 let vrows = self.eval_vector_knn(
                     q.vector_field.as_deref(),
                     q.query_vector.as_deref().unwrap_or(&[]),
@@ -1029,17 +1092,36 @@ impl SnapshotReader {
             (false, false, _) => unreachable!(),
         };
 
+        let snippet_limit = q.snippet_chars.filter(|&n| n > 0);
         let total = ranked.len();
         let hits = ranked
             .into_iter()
             .take(q.size)
             .map(|(id, score)| {
                 let idx = self.id_to_idx[&id];
+                let source = self.docs[idx].source.clone();
+                let mut highlights = BTreeMap::new();
+                if let Some(max_chars) = snippet_limit {
+                    if !expanded_for_highlights.is_empty() {
+                        if let Some(obj) = source.as_object() {
+                            for field in &highlight_fields {
+                                if let Some(txt) = obj.get(field).and_then(Value::as_str) {
+                                    if let Some(hl) =
+                                        build_field_highlight(txt, &expanded_for_highlights, max_chars)
+                                    {
+                                        highlights.insert(field.clone(), hl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 PaletteHit {
                     distance: distances.get(&id).copied(),
                     id,
                     score,
-                    source: self.docs[idx].source.clone(),
+                    source,
+                    highlights,
                 }
             })
             .collect();
@@ -1135,13 +1217,14 @@ impl SnapshotReader {
             }
             Query::Match(map) => {
                 let (field, mq) = map.iter().next().expect("validated match");
-                let (rows, _) = self.eval_text_bm25(
+                let (rows, _, _, _) = self.eval_text_bm25(
                     mq.text(),
                     Some(std::slice::from_ref(field)),
                     mq.fuzziness(),
                     allowed,
                     cap,
                     true,
+                    None,
                 )?;
                 let mode = if mq.fuzziness().is_some() {
                     "snapshot_symspell_bm25"
@@ -1151,13 +1234,14 @@ impl SnapshotReader {
                 Ok((rows, mode.to_string()))
             }
             Query::MultiMatch(mm) => {
-                let (rows, _) = self.eval_text_bm25(
+                let (rows, _, _, _) = self.eval_text_bm25(
                     &mm.query,
                     Some(&mm.fields),
                     mm.fuzziness.as_ref(),
                     allowed,
                     cap,
                     true,
+                    None,
                 )?;
                 Ok((rows, "snapshot_multi_match".to_string()))
             }
@@ -1308,6 +1392,150 @@ impl SnapshotReader {
             "snapshot_vector_exact".to_string(),
         ))
     }
+}
+
+fn build_field_highlight(
+    text: &str,
+    expanded: &[ExpandedToken],
+    max_chars: usize,
+) -> Option<FieldHighlight> {
+    // 1. Scan token byte ranges using the exact same alphanumeric + '_' word boundary as `tokenize_text`.
+    let mut matches: Vec<(usize, usize, bool)> = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        let is_word = ch.is_alphanumeric() || ch == '_';
+        if is_word && tok_start.is_none() {
+            tok_start = Some(idx);
+        } else if !is_word {
+            if let Some(s) = tok_start.take() {
+                if let Some(exact) = match_token_against_expanded(&text[s..idx], expanded) {
+                    matches.push((s, idx, exact));
+                }
+            }
+        }
+    }
+    if let Some(s) = tok_start {
+        if let Some(exact) = match_token_against_expanded(&text[s..], expanded) {
+            matches.push((s, text.len(), exact));
+        }
+    }
+    if matches.is_empty() {
+        return None;
+    }
+
+    // 2. Compute character-indexed snippet window centered around the first exact (or fuzzy) match.
+    let mut char_bytes: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    char_bytes.push(text.len());
+    let total_chars = char_bytes.len() - 1;
+
+    let (win_start, win_end, prefix_ellip, suffix_ellip) = if total_chars <= max_chars {
+        (0, text.len(), false, false)
+    } else {
+        let anchor = matches
+            .iter()
+            .find(|m| m.2)
+            .copied()
+            .unwrap_or(matches[0]);
+        let anchor_start_c = char_bytes.binary_search(&anchor.0).unwrap_or(0);
+        let anchor_end_c = char_bytes.binary_search(&anchor.1).unwrap_or(total_chars);
+
+        let mut c_start = anchor_start_c.saturating_sub(max_chars / 3);
+        let mut c_end = (c_start + max_chars).min(total_chars);
+        if c_end == total_chars {
+            c_start = total_chars.saturating_sub(max_chars);
+        }
+        if c_end < anchor_end_c {
+            c_end = anchor_end_c.min(total_chars);
+        }
+
+        // Snap start forward to word boundary without crossing anchor.
+        if c_start > 0 {
+            let mut s = c_start;
+            while s < anchor_start_c {
+                let ch = text[char_bytes[s]..].chars().next().unwrap_or(' ');
+                if ch.is_whitespace() {
+                    s += 1;
+                    while s < anchor_start_c
+                        && text[char_bytes[s]..]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_whitespace)
+                    {
+                        s += 1;
+                    }
+                    c_start = s;
+                    break;
+                }
+                s += 1;
+            }
+        }
+        // Snap end backward to word boundary without cutting anchor.
+        if c_end < total_chars {
+            let mut e = c_end;
+            while e > anchor_end_c {
+                let prev_ch = text[char_bytes[e - 1]..char_bytes[e]]
+                    .chars()
+                    .next()
+                    .unwrap_or(' ');
+                if prev_ch.is_whitespace() {
+                    while e > anchor_end_c
+                        && text[char_bytes[e - 1]..char_bytes[e]]
+                            .chars()
+                            .next()
+                            .is_some_and(char::is_whitespace)
+                    {
+                        e -= 1;
+                    }
+                    c_end = e;
+                    break;
+                }
+                e -= 1;
+            }
+        }
+        let ws = char_bytes[c_start];
+        let we = char_bytes[c_end];
+        (ws, we, ws > 0, we < text.len())
+    };
+
+    // 3. Assemble snippet string and compute JS-compatible UTF-16 code unit spans.
+    let mut out = String::new();
+    let mut utf16_offset = 0usize;
+    if prefix_ellip {
+        out.push('…');
+        utf16_offset += '…'.len_utf16();
+    }
+    out.push_str(&text[win_start..win_end]);
+    if suffix_ellip {
+        out.push('…');
+    }
+
+    let mut spans = Vec::new();
+    for (ms, me, exact) in matches {
+        if ms >= win_start && me <= win_end {
+            let start = utf16_offset + text[win_start..ms].encode_utf16().count();
+            let end = start + text[ms..me].encode_utf16().count();
+            spans.push(HighlightSpan { start, end, exact });
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    Some(FieldHighlight { text: out, spans })
+}
+
+fn match_token_against_expanded(raw_word: &str, expanded: &[ExpandedToken]) -> Option<bool> {
+    let lower = raw_word.to_lowercase();
+    for tok in expanded {
+        if lower.starts_with(&tok.raw) {
+            return Some(true);
+        }
+    }
+    for tok in expanded {
+        if tok.fuzzy_terms.iter().any(|ft| ft == &lower) {
+            return Some(false);
+        }
+    }
+    None
 }
 
 fn filter_source(src: &Value, filter: Option<&SourceFilter>) -> Option<Value> {
@@ -1511,5 +1739,92 @@ mod tests {
                 assert!(drift < 0.005, "int8 cosine drift {drift} too large on {}", h.id);
             }
         }
+    }
+
+    #[test]
+    fn title_boost_and_utf16_highlight_snippets() {
+        let snap = PublicSnapshot {
+            meta: SnapshotMeta {
+                index: "blog".into(),
+                public_fields: vec!["title".into(), "passage".into()],
+                text_fields: vec!["title".into(), "passage".into()],
+                keyword_fields: vec![],
+                vector_field: None,
+            },
+            docs: vec![
+                SnapshotDoc {
+                    doc_id: "body-only".into(),
+                    source: json!({
+                        "title": "Miscellaneous Archive Notes",
+                        "passage": "A long introductory paragraph about databases and caching — plus 🚀 running SymSpell fuzzy search inside a compact WebAssembly worker thread without blocking UI frames."
+                    }),
+                    vector: None,
+                },
+                SnapshotDoc {
+                    doc_id: "title-hit".into(),
+                    source: json!({
+                        "title": "Running SymSpell in Workers",
+                        "passage": "Short overview of browser architecture."
+                    }),
+                    vector: None,
+                },
+            ],
+        };
+        let mut reader = SnapshotReader::from_snapshot(snap);
+
+        // Default palette boost (title 2.0x > passage 1.0x) ranks `title-hit` above `body-only`.
+        let res = reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("runing symspell".into()),
+                fuzziness: Some(Fuzziness::Auto("AUTO".into())),
+                snippet_chars: Some(70),
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res.hits[0].id, "title-hit");
+        assert_eq!(res.hits[1].id, "body-only");
+
+        // Verify UTF-16 slice offsets on `title-hit` (fuzzy "Running" + exact "SymSpell").
+        let title_hl = res.hits[0].highlights.get("title").expect("title highlight");
+        let utf16: Vec<u16> = title_hl.text.encode_utf16().collect();
+        let matched_words: Vec<(String, bool)> = title_hl
+            .spans
+            .iter()
+            .map(|sp| (String::from_utf16(&utf16[sp.start..sp.end]).unwrap(), sp.exact))
+            .collect();
+        assert_eq!(
+            matched_words,
+            vec![("Running".to_string(), false), ("SymSpell".to_string(), true)]
+        );
+
+        // Verify UTF-16 offsets stay exact after em-dash + 2-unit emoji (`🚀`) + ellipsis clipping!
+        let body_hl = res.hits[1]
+            .highlights
+            .get("passage")
+            .expect("passage highlight");
+        assert!(body_hl.text.starts_with('…'));
+        let body_u16: Vec<u16> = body_hl.text.encode_utf16().collect();
+        let body_words: Vec<(String, bool)> = body_hl
+            .spans
+            .iter()
+            .map(|sp| (String::from_utf16(&body_u16[sp.start..sp.end]).unwrap(), sp.exact))
+            .collect();
+        assert!(body_words.contains(&("SymSpell".to_string(), true)));
+        assert!(body_words.contains(&("running".to_string(), false)));
+
+        // Caller can override `field_boosts` explicitly (boosting passage 10x flips order).
+        let mut custom_boosts = BTreeMap::new();
+        custom_boosts.insert("title".to_string(), 0.2);
+        custom_boosts.insert("passage".to_string(), 10.0);
+        let flipped = reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("symspell".into()),
+                field_boosts: custom_boosts,
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(flipped.hits[0].id, "body-only");
     }
 }

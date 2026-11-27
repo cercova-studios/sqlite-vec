@@ -230,13 +230,25 @@ if (fs.existsSync(splitTextPath) && fs.existsSync(splitVecPath)) {
 
     const post = await sw.call({
       type: "search_palette",
-      query: { query_text: "runing", query_vector: qVec, fuzziness: "AUTO", min_similarity: 0.2, size: 5 },
+      query: {
+        query_text: "runing",
+        query_vector: qVec,
+        fuzziness: "AUTO",
+        min_similarity: 0.2,
+        snippet_chars: 80,
+        size: 5,
+      },
     });
     assert.equal(post.ok, true);
     assert.equal(post.response.vectors_loaded, true);
     assert.equal(post.response.lexicon_built_on_call, false);
     assert.equal(post.response.mode, "snapshot_hybrid_rrf");
     assert.ok(post.response.hits.length > 0);
+    // Verify JS `String.prototype.slice(start, end)` decodes matched word directly via UTF-16 spans!
+    const topHl = post.response.hits[0].highlights?.title || post.response.hits[0].highlights?.passage;
+    assert.ok(topHl && topHl.spans.length > 0, "expected highlight spans on top hit");
+    const sliced = topHl.text.slice(topHl.spans[0].start, topHl.spans[0].end).toLowerCase();
+    assert.equal(sliced, "running", `expected JS UTF-16 slice to yield "running", got "${sliced}"`);
 
     const times = [];
     for (let i = 0; i < 50; i++) {

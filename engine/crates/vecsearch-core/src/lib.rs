@@ -17,6 +17,6 @@ pub use shard::{LocalShard, PublicSnapshotOptions};
 pub use tiering::{ColdSegmentDoc, ColdSegmentStats, ColdSegmentStore, LocalColdStore, OptimizeResult};
 pub use transport::{BinaryDocOp, ShardTransport};
 pub use vecsearch_query::{
-    PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot, SnapshotDoc, SnapshotMeta,
-    SnapshotReader, SnapshotVectorMeta, VectorQuantization,
+    FieldHighlight, HighlightSpan, PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot,
+    SnapshotDoc, SnapshotMeta, SnapshotReader, SnapshotVectorMeta, VectorQuantization,
 };

@@ -15,6 +15,6 @@ pub use ranking::{
     fuse_rrf_i64, passes_vector_cutoff, quantize_vec_int8, sort_scored_ids,
 };
 pub use snapshot::{
-    PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot, SnapshotDoc, SnapshotMeta,
-    SnapshotReader, SnapshotVectorMeta, VectorQuantization,
+    FieldHighlight, HighlightSpan, PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot,
+    SnapshotDoc, SnapshotMeta, SnapshotReader, SnapshotVectorMeta, VectorQuantization,
 };
