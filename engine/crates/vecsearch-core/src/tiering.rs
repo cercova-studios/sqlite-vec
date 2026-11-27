@@ -9,7 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -75,7 +75,42 @@ pub trait ColdSegmentStore: Send + Sync {
 struct CachedSegment {
     docs: Vec<ColdSegmentDoc>,
     by_rowid: HashMap<i64, usize>,
+    sparse_fields: Vec<String>,
     approx_bytes: usize,
+}
+
+impl CachedSegment {
+    fn dense_l2_top_k(&mut self, field: &str, query: &[f32], k: usize) -> Option<Vec<(i64, f64)>> {
+        if k == 0 || k > self.docs.len() / 32 || self.sparse_fields.iter().any(|s| s == field) {
+            return None;
+        }
+        let mut best = BinaryHeap::with_capacity(k);
+        for (i, doc) in self.docs.iter().enumerate() {
+            let Some(vector) = doc.vectors.get(field) else {
+                // Only remember fields present in the first row; arbitrary missing names cost no space.
+                if i > 0 {
+                    self.sparse_fields.push(field.to_owned());
+                }
+                return None;
+            };
+            let distance = exact_dist(query, vector, VectorMetric::L2);
+            if distance.is_finite() {
+                // Nonnegative L2 distances sort by their bits, with row ID breaking ties.
+                let key = (distance.to_bits(), doc.rowid);
+                if best.len() < k {
+                    best.push(key);
+                } else if key < *best.peek().unwrap() {
+                    *best.peek_mut().unwrap() = key;
+                }
+            }
+        }
+        Some(
+            best.into_sorted_vec()
+                .into_iter()
+                .map(|(bits, rowid)| (rowid, 1.0 / (1.0 + f64::from(f32::from_bits(bits)))))
+                .collect(),
+        )
+    }
 }
 
 struct SegmentLru {
@@ -123,7 +158,10 @@ pub struct LocalColdStore {
 }
 
 impl LocalColdStore {
-    pub fn open(dir: impl AsRef<Path>, cache_budget_bytes: Option<usize>) -> Result<Self, DslError> {
+    pub fn open(
+        dir: impl AsRef<Path>,
+        cache_budget_bytes: Option<usize>,
+    ) -> Result<Self, DslError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|e| DslError::Storage {
             reason: format!("create cold store dir {}: {e}", dir.display()),
@@ -165,6 +203,7 @@ impl LocalColdStore {
         let cached = CachedSegment {
             docs,
             by_rowid,
+            sparse_fields: Vec::new(),
             approx_bytes: raw.len(),
         };
         self.cache
@@ -259,22 +298,24 @@ fn decode_vseg(raw: &[u8]) -> Result<Vec<ColdSegmentDoc>, DslError> {
     for _ in 0..n_docs {
         let rowid = read_i64(raw, &mut pos)?;
         let id_len = read_u32(raw, &mut pos)? as usize;
-        let doc_id = String::from_utf8(read_slice(raw, &mut pos, id_len)?.to_vec()).map_err(
-            |e| DslError::Storage {
-                reason: format!("corrupt cold doc_id UTF-8: {e}"),
-            },
-        )?;
+        let doc_id =
+            String::from_utf8(read_slice(raw, &mut pos, id_len)?.to_vec()).map_err(|e| {
+                DslError::Storage {
+                    reason: format!("corrupt cold doc_id UTF-8: {e}"),
+                }
+            })?;
         let src_len = read_u32(raw, &mut pos)? as usize;
         let source_json = read_slice(raw, &mut pos, src_len)?.to_vec();
         let n_vecs = read_u16(raw, &mut pos)? as usize;
         let mut vectors = BTreeMap::new();
         for _ in 0..n_vecs {
             let flen = read_u16(raw, &mut pos)? as usize;
-            let field = String::from_utf8(read_slice(raw, &mut pos, flen)?.to_vec()).map_err(
-                |e| DslError::Storage {
-                    reason: format!("corrupt cold field UTF-8: {e}"),
-                },
-            )?;
+            let field =
+                String::from_utf8(read_slice(raw, &mut pos, flen)?.to_vec()).map_err(|e| {
+                    DslError::Storage {
+                        reason: format!("corrupt cold field UTF-8: {e}"),
+                    }
+                })?;
             let vlen = read_u32(raw, &mut pos)? as usize;
             let vbytes = read_slice(raw, &mut pos, vlen)?.to_vec();
             vectors.insert(field, vbytes);
@@ -416,10 +457,7 @@ impl ColdSegmentStore for LocalColdStore {
         self.load_segment(segment_id)?;
         let guard = self.cache.lock().expect("cold cache lock");
         let seg = &guard.entries[&segment_id];
-        Ok(seg
-            .by_rowid
-            .get(&rowid)
-            .map(|&idx| seg.docs[idx].clone()))
+        Ok(seg.by_rowid.get(&rowid).map(|&idx| seg.docs[idx].clone()))
     }
 
     fn search_knn(
@@ -433,8 +471,16 @@ impl ColdSegmentStore for LocalColdStore {
         tombstones: &HashSet<i64>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
         self.load_segment(segment_id)?;
-        let guard = self.cache.lock().expect("cold cache lock");
-        let seg = &guard.entries[&segment_id];
+        let mut guard = self.cache.lock().expect("cold cache lock");
+        let seg = guard
+            .entries
+            .get_mut(&segment_id)
+            .expect("loaded cold segment");
+        if metric == VectorMetric::L2 && allow_rowids.is_none() && tombstones.is_empty() {
+            if let Some(hits) = seg.dense_l2_top_k(field, query, k) {
+                return Ok(hits);
+            }
+        }
         let mut scored: Vec<(i64, f32)> = Vec::new();
         for doc in &seg.docs {
             if tombstones.contains(&doc.rowid) {
@@ -469,6 +515,82 @@ mod tests {
     }
 
     #[test]
+    fn cold_l2_heap_preserves_ties_and_only_checks_density_for_small_unfiltered_k() {
+        let dir = tempdir().unwrap();
+        let store = LocalColdStore::open(dir.path(), None).unwrap();
+        for (id, n) in [(1, 96), (2, 128)] {
+            let docs: Vec<_> = (0..n)
+                .rev()
+                .map(|rowid| {
+                    let mut vectors =
+                        BTreeMap::from([("dense".into(), vec_bytes(&[(rowid % 2) as f32]))]);
+                    if rowid != 0 {
+                        vectors.insert("partial".into(), vec_bytes(&[1.0]));
+                    }
+                    ColdSegmentDoc {
+                        rowid,
+                        doc_id: rowid.to_string(),
+                        source_json: b"{}".to_vec(),
+                        vectors,
+                    }
+                })
+                .collect();
+            store.write_segment(id, &docs, &[], &[]).unwrap();
+            let all = (0..n).collect();
+            let empty = HashSet::new();
+            let search = |field, metric, k, filter, deleted| {
+                store
+                    .search_knn(id, field, &[0.0], metric, k, filter, deleted)
+                    .unwrap()
+            };
+            let cutoff = n as usize / 32;
+            for k in [0, 1, cutoff, cutoff + 1] {
+                let hits = search("dense", VectorMetric::L2, k, None, &empty);
+                assert_eq!(
+                    hits,
+                    (0..k as i64).map(|i| (2 * i, 1.0)).collect::<Vec<_>>()
+                );
+                let mut cache = store.cache.lock().unwrap();
+                assert_eq!(
+                    cache
+                        .entries
+                        .get_mut(&id)
+                        .unwrap()
+                        .dense_l2_top_k("dense", &[0.0], k)
+                        .is_some(),
+                    k > 0 && k <= cutoff
+                );
+            }
+            let deleted = HashSet::from([2]);
+            for (metric, k, filter, tombstones) in [
+                (VectorMetric::L2, cutoff + 1, None, &empty),
+                (VectorMetric::Cosine, 1, None, &empty),
+                (VectorMetric::InnerProduct, 1, None, &empty),
+                (VectorMetric::L2, 1, Some(&all), &empty),
+                (VectorMetric::L2, 1, None, &deleted),
+            ] {
+                search("partial", metric, k, filter, tombstones);
+            }
+            assert!(search("absent", VectorMetric::L2, 1, None, &empty).is_empty());
+            assert!(
+                store.cache.lock().unwrap().entries[&id]
+                    .sparse_fields
+                    .is_empty()
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    search("partial", VectorMetric::L2, 2, None, &empty),
+                    vec![(1, 0.5), (2, 0.5)]
+                );
+                assert_eq!(
+                    store.cache.lock().unwrap().entries[&id].sparse_fields,
+                    ["partial"]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn local_cold_store_lru_eviction_and_tombstone_filtering() {
         let dir = tempdir().unwrap();
         // Tiny budget so only ~1 segment fits in cache at a time.
@@ -480,8 +602,11 @@ mod tests {
             ColdSegmentDoc {
                 rowid,
                 doc_id: format!("doc-{rowid}"),
-                source_json: format!(r#"{{"tag":"{tag}","price":{price},"pad":"{}"}}"#, "x".repeat(120))
-                    .into_bytes(),
+                source_json: format!(
+                    r#"{{"tag":"{tag}","price":{price},"pad":"{}"}}"#,
+                    "x".repeat(120)
+                )
+                .into_bytes(),
                 vectors,
             }
         };
