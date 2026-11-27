@@ -1,6 +1,7 @@
 use crate::models::{Embedder, ModelRegistry, Reranker};
-use crate::shard::{LocalShard, UndoPlan};
-use crate::transport::ShardTransport;
+use crate::router::ShardRouter;
+use crate::shard::UndoPlan;
+use crate::transport::BinaryDocOp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -34,7 +35,7 @@ pub struct UndoResult {
 pub struct Engine {
     data_dir: PathBuf,
     models: Arc<ModelRegistry>,
-    indices: RwLock<BTreeMap<String, Arc<LocalShard>>>,
+    indices: RwLock<BTreeMap<String, Arc<ShardRouter>>>,
 }
 
 impl Engine {
@@ -60,11 +61,18 @@ impl Engine {
                 reason: e.to_string(),
             })?;
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("db") {
+            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("db") {
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                     if is_valid_identifier(stem) {
-                        let shard = LocalShard::open(stem, &path, models.clone())?;
-                        loaded.insert(stem.to_string(), Arc::new(shard));
+                        let router = ShardRouter::open_single(stem, &path, models.clone())?;
+                        loaded.insert(stem.to_string(), Arc::new(router));
+                    }
+                }
+            } else if path.is_dir() && path.join("_router.json").is_file() {
+                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                    if is_valid_identifier(name) {
+                        let router = ShardRouter::open_sharded(name, &path, models.clone())?;
+                        loaded.insert(name.to_string(), Arc::new(router));
                     }
                 }
             }
@@ -93,7 +101,7 @@ impl Engine {
         self.models.register_reranker(name, reranker);
     }
 
-    fn shard(&self, index: &str) -> Result<Arc<LocalShard>, DslError> {
+    fn router(&self, index: &str) -> Result<Arc<ShardRouter>, DslError> {
         let guard = self.indices.read().expect("indices lock");
         guard
             .get(index)
@@ -101,6 +109,10 @@ impl Engine {
             .ok_or_else(|| DslError::IndexNotFound {
                 index: index.to_string(),
             })
+    }
+
+    pub fn shard_keys(&self, index: &str) -> Result<Vec<String>, DslError> {
+        Ok(self.router(index)?.shard_keys())
     }
 
     pub fn create_index(
@@ -128,15 +140,14 @@ impl Engine {
                 index: index.to_string(),
             });
         }
-        let path = self.data_dir.join(format!("{index}.db"));
-        if path.exists() {
-            return Err(DslError::IndexAlreadyExists {
-                index: index.to_string(),
-            });
-        }
-        let shard = Arc::new(LocalShard::create(index, &path, req, self.models.clone())?);
-        let info = shard.info()?;
-        guard.insert(index.to_string(), shard);
+        let router = Arc::new(ShardRouter::create(
+            index,
+            &self.data_dir,
+            req,
+            self.models.clone(),
+        )?);
+        let info = router.info()?;
+        guard.insert(index.to_string(), router);
         Ok(info)
     }
 
@@ -145,8 +156,8 @@ impl Engine {
         index: &str,
         dry_run: bool,
     ) -> Result<DeleteIndexResult, DslError> {
-        let shard = self.shard(index)?;
-        let info = shard.info()?;
+        let router = self.router(index)?;
+        let info = router.info()?;
         if dry_run {
             return Ok(DeleteIndexResult {
                 acknowledged: false,
@@ -157,13 +168,8 @@ impl Engine {
         }
         let mut guard = self.indices.write().expect("indices lock");
         guard.remove(index);
-        drop(shard);
-        for suffix in ["", "-wal", "-shm"] {
-            let p = self.data_dir.join(format!("{index}.db{suffix}"));
-            if p.exists() {
-                let _ = fs::remove_file(p);
-            }
-        }
+        router.remove_files(&self.data_dir);
+        drop(router);
         Ok(DeleteIndexResult {
             acknowledged: true,
             dry_run: false,
@@ -173,13 +179,13 @@ impl Engine {
     }
 
     pub fn list_indices(&self) -> Result<Vec<IndexInfo>, DslError> {
-        let shards: Vec<Arc<LocalShard>> = {
+        let routers: Vec<Arc<ShardRouter>> = {
             let guard = self.indices.read().expect("indices lock");
             guard.values().cloned().collect()
         };
-        let mut out = Vec::with_capacity(shards.len());
-        for shard in shards {
-            out.push(shard.info()?);
+        let mut out = Vec::with_capacity(routers.len());
+        for router in routers {
+            out.push(router.info()?);
         }
         Ok(out)
     }
@@ -218,7 +224,7 @@ impl Engine {
     }
 
     pub fn get_doc(&self, index: &str, id: &str) -> Result<Value, DslError> {
-        self.shard(index)?.get_doc(id)
+        self.router(index)?.get_doc(id)
     }
 
     pub fn bulk(
@@ -228,7 +234,17 @@ impl Engine {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        self.shard(index)?.bulk(ops, request_id, dry_run)
+        self.router(index)?.bulk(ops, request_id, dry_run)
+    }
+
+    pub fn bulk_binary(
+        &self,
+        index: &str,
+        ops: &[BinaryDocOp],
+        request_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<BulkResponse, DslError> {
+        self.router(index)?.bulk_binary(ops, request_id, dry_run)
     }
 
     pub fn search(
@@ -237,7 +253,7 @@ impl Engine {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError> {
-        self.shard(index)?.search(req, cancelled)
+        self.router(index)?.search(req, cancelled)
     }
 
     pub fn undo(
@@ -249,7 +265,7 @@ impl Engine {
         let UndoPlan {
             affected_ids,
             revision,
-        } = self.shard(index)?.undo(request_id, dry_run)?;
+        } = self.router(index)?.undo(request_id, dry_run)?;
         Ok(UndoResult {
             acknowledged: !dry_run,
             dry_run,

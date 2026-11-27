@@ -493,6 +493,8 @@ pub struct SearchRequest {
     pub rescore: Option<RescoreSpec>,
     #[serde(rename = "_source", default)]
     pub source: Option<SourceFilter>,
+    #[serde(default)]
+    pub routing: Option<String>,
 }
 
 fn default_size() -> usize {
@@ -510,6 +512,7 @@ impl Default for SearchRequest {
             aggs: BTreeMap::new(),
             rescore: None,
             source: None,
+            routing: None,
         }
     }
 }

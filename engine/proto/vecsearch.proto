@@ -1,0 +1,55 @@
+syntax = "proto3";
+package vecsearch.v1;
+
+// Binary high-throughput ingest and remote ShardTransport RPC contract.
+// Vectors are packed as raw little-endian float32 bytes (zero JSON float parsing).
+service VecSearch {
+  rpc BulkIngest (BulkBinaryRequest) returns (BulkBinaryResponse);
+  rpc Search (SearchRpcRequest) returns (SearchRpcResponse);
+  rpc Info (IndexInfoRpcRequest) returns (IndexInfoRpcResponse);
+  rpc GetDoc (GetDocRpcRequest) returns (GetDocRpcResponse);
+}
+
+message BinaryDoc {
+  string action = 1; // "index" | "create" | "delete"
+  string id = 2;
+  bytes source_json = 3; // JSON object for scalar/text fields
+  map<string, bytes> vectors = 4; // field -> packed little-endian f32 bytes
+}
+
+message BulkBinaryRequest {
+  string index = 1;
+  string request_id = 2;
+  bool dry_run = 3;
+  repeated BinaryDoc docs = 4;
+}
+
+message BulkBinaryResponse {
+  bytes response_json = 1;
+}
+
+message SearchRpcRequest {
+  string index = 1;
+  bytes request_json = 2;
+}
+
+message SearchRpcResponse {
+  bytes response_json = 1;
+}
+
+message IndexInfoRpcRequest {
+  string index = 1;
+}
+
+message IndexInfoRpcResponse {
+  bytes info_json = 1;
+}
+
+message GetDocRpcRequest {
+  string index = 1;
+  string id = 2;
+}
+
+message GetDocRpcResponse {
+  bytes doc_json = 1;
+}

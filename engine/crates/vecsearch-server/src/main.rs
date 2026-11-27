@@ -115,6 +115,32 @@ async fn run() -> Result<i32, DslError> {
                 .map_err(|reason| DslError::Storage { reason })?;
             Ok(0)
         }
+        #[cfg(feature = "grpc")]
+        "serve-grpc" => {
+            let mut bind_str = "127.0.0.1:50051".to_string();
+            while let Some(flag) = args.next() {
+                if flag == "--bind" {
+                    bind_str = args.next().ok_or_else(|| {
+                        DslError::invalid("--bind requires host:port", "pass --bind 127.0.0.1:50051")
+                    })?;
+                } else {
+                    return Err(DslError::invalid(
+                        format!("unknown serve-grpc flag '{flag}'"),
+                        "supported flag: --bind HOST:PORT",
+                    ));
+                }
+            }
+            let addr: SocketAddr = bind_str.parse().map_err(|e| {
+                DslError::invalid(
+                    format!("invalid bind address '{bind_str}': {e}"),
+                    "use 127.0.0.1:50051",
+                )
+            })?;
+            vecsearch_core::grpc::serve_grpc(engine, addr)
+                .await
+                .map_err(|reason| DslError::Storage { reason })?;
+            Ok(0)
+        }
         "mcp" => {
             mcp::serve_mcp(engine)
                 .await

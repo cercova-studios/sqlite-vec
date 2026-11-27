@@ -1,6 +1,6 @@
 use crate::fuzzy::FuzzyLexicon;
 use crate::models::ModelRegistry;
-use crate::transport::ShardTransport;
+use crate::transport::{BinaryDocOp, ShardTransport};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::session::{ConflictAction, Session, invert_strm};
 use rusqlite::{
@@ -2342,7 +2342,6 @@ impl ShardTransport for LocalShard {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        let start = Instant::now();
         let mut prepared = Vec::with_capacity(ops.len());
         for op in ops {
             let vectors = match op.action {
@@ -2354,9 +2353,82 @@ impl ShardTransport for LocalShard {
                 }
                 BulkAction::Delete => Vec::new(),
             };
-            prepared.push((op, vectors));
+            prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
         }
+        self.commit_prepared(prepared, request_id, dry_run)
+    }
 
+    fn bulk_binary(
+        &self,
+        ops: &[BinaryDocOp],
+        request_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<BulkResponse, DslError> {
+        let mut prepared = Vec::with_capacity(ops.len());
+        for op in ops {
+            let vectors = match op.action {
+                BulkAction::Index | BulkAction::Create => {
+                    let src = op.source.as_ref().ok_or_else(|| {
+                        DslError::invalid("missing document source", "provide a JSON object")
+                    })?;
+                    // Validate non-vector fields and auto-embeddings, then overlay binary vectors directly.
+                    let mut vecs = self.prepare_doc(src)?;
+                    for (field, raw_bytes) in &op.vectors {
+                        let meta = self.schema.dense_field(field).ok_or_else(|| {
+                            DslError::invalid(
+                                format!("binary vector field '{field}' is not mapped as knn_vector"),
+                                "declare the field as type \"knn_vector\" in PUT /{index}",
+                            )
+                        })?;
+                        if raw_bytes.len() != meta.dim * 4 {
+                            return Err(DslError::SpaceMismatch {
+                                reason: format!(
+                                    "binary vector '{field}' has {} bytes, expected {} ({} float32s)",
+                                    raw_bytes.len(),
+                                    meta.dim * 4,
+                                    meta.dim
+                                ),
+                                hint: format!("pack {} little-endian f32 values", meta.dim),
+                            });
+                        }
+                        for chunk in raw_bytes.chunks_exact(4) {
+                            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+                            if !v.is_finite() {
+                                return Err(DslError::invalid(
+                                    format!("binary vector '{field}' contains non-finite float"),
+                                    "ensure all packed f32 values are finite",
+                                ));
+                            }
+                        }
+                        vecs.retain(|(f, _, _)| f != field);
+                        vecs.push((field.clone(), meta.model_id.clone(), raw_bytes.clone()));
+                    }
+                    vecs
+                }
+                BulkAction::Delete => Vec::new(),
+            };
+            prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
+        }
+        self.commit_prepared(prepared, request_id, dry_run)
+    }
+
+    fn search(
+        &self,
+        req: &SearchRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+    ) -> Result<SearchResponse, DslError> {
+        self.search_inner(req, cancelled)
+    }
+}
+
+impl LocalShard {
+    fn commit_prepared(
+        &self,
+        prepared: Vec<(BulkAction, &str, Option<&Value>, Vec<(String, Option<String>, Vec<u8>)>)>,
+        request_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<BulkResponse, DslError> {
+        let start = Instant::now();
         let mut conn = self.writer.lock().expect("writer lock");
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2405,23 +2477,23 @@ impl ShardTransport for LocalShard {
                 None
             };
 
-            for (op, vectors) in prepared {
+            for (action, doc_id, source, vectors) in prepared {
                 let existing: Option<(i64, i64)> = tx
                     .query_row(
                         "SELECT rowid, deleted FROM _docs WHERE doc_id=?1",
-                        [&op.id],
+                        [doc_id],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
                     .map_err(map_sqlite_err)?;
 
-                match op.action {
+                match action {
                     BulkAction::Create => {
                         if matches!(existing, Some((_, 0))) {
                             any_error = true;
                             items.push(BulkItemResult {
-                                action: op.action,
-                                id: op.id.clone(),
+                                action,
+                                id: doc_id.to_string(),
                                 status: 409,
                                 result: "conflict".to_string(),
                                 error: Some("document already exists".to_string()),
@@ -2430,15 +2502,15 @@ impl ShardTransport for LocalShard {
                         }
                         if dry_run {
                             items.push(BulkItemResult {
-                                action: op.action,
-                                id: op.id.clone(),
+                                action,
+                                id: doc_id.to_string(),
                                 status: 201,
                                 result: "would_create".to_string(),
                                 error: None,
                             });
                             continue;
                         }
-                        let src_json = serde_json::to_string(op.source.as_ref().unwrap())
+                        let src_json = serde_json::to_string(source.unwrap())
                             .expect("serialize source");
                         let rowid = if let Some((rid, _)) = existing {
                             tx.execute(
@@ -2450,7 +2522,7 @@ impl ShardTransport for LocalShard {
                         } else {
                             tx.execute(
                                 "INSERT INTO _docs(doc_id, rev, deleted, _source) VALUES(?1, ?2, 0, jsonb(?3))",
-                                params![op.id, next_rev, src_json],
+                                params![doc_id, next_rev, src_json],
                             )
                             .map_err(map_sqlite_err)?;
                             tx.last_insert_rowid()
@@ -2466,8 +2538,8 @@ impl ShardTransport for LocalShard {
                         }
                         changed_rowids.push(rowid);
                         items.push(BulkItemResult {
-                            action: op.action,
-                            id: op.id.clone(),
+                            action,
+                            id: doc_id.to_string(),
                             status: 201,
                             result: "created".to_string(),
                             error: None,
@@ -2477,8 +2549,8 @@ impl ShardTransport for LocalShard {
                         let existed_live = matches!(existing, Some((_, 0)));
                         if dry_run {
                             items.push(BulkItemResult {
-                                action: op.action,
-                                id: op.id.clone(),
+                                action,
+                                id: doc_id.to_string(),
                                 status: if existed_live { 200 } else { 201 },
                                 result: if existed_live {
                                     "would_update"
@@ -2490,7 +2562,7 @@ impl ShardTransport for LocalShard {
                             });
                             continue;
                         }
-                        let src_json = serde_json::to_string(op.source.as_ref().unwrap())
+                        let src_json = serde_json::to_string(source.unwrap())
                             .expect("serialize source");
                         let rowid = if let Some((rid, _)) = existing {
                             tx.execute(
@@ -2502,7 +2574,7 @@ impl ShardTransport for LocalShard {
                         } else {
                             tx.execute(
                                 "INSERT INTO _docs(doc_id, rev, deleted, _source) VALUES(?1, ?2, 0, jsonb(?3))",
-                                params![op.id, next_rev, src_json],
+                                params![doc_id, next_rev, src_json],
                             )
                             .map_err(map_sqlite_err)?;
                             tx.last_insert_rowid()
@@ -2518,8 +2590,8 @@ impl ShardTransport for LocalShard {
                         }
                         changed_rowids.push(rowid);
                         items.push(BulkItemResult {
-                            action: op.action,
-                            id: op.id.clone(),
+                            action,
+                            id: doc_id.to_string(),
                             status: if existed_live { 200 } else { 201 },
                             result: if existed_live { "updated" } else { "created" }.to_string(),
                             error: None,
@@ -2528,8 +2600,8 @@ impl ShardTransport for LocalShard {
                     BulkAction::Delete => {
                         let Some((rid, 0)) = existing else {
                             items.push(BulkItemResult {
-                                action: op.action,
-                                id: op.id.clone(),
+                                action,
+                                id: doc_id.to_string(),
                                 status: 404,
                                 result: "not_found".to_string(),
                                 error: None,
@@ -2538,8 +2610,8 @@ impl ShardTransport for LocalShard {
                         };
                         if dry_run {
                             items.push(BulkItemResult {
-                                action: op.action,
-                                id: op.id.clone(),
+                                action,
+                                id: doc_id.to_string(),
                                 status: 200,
                                 result: "would_delete".to_string(),
                                 error: None,
@@ -2555,8 +2627,8 @@ impl ShardTransport for LocalShard {
                             .map_err(map_sqlite_err)?;
                         changed_rowids.push(rid);
                         items.push(BulkItemResult {
-                            action: op.action,
-                            id: op.id.clone(),
+                            action,
+                            id: doc_id.to_string(),
                             status: 200,
                             result: "deleted".to_string(),
                             error: None,
@@ -2643,8 +2715,10 @@ impl ShardTransport for LocalShard {
         tx.commit().map_err(map_sqlite_err)?;
         Ok(response)
     }
+}
 
-    fn search(
+impl LocalShard {
+    fn search_inner(
         &self,
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,

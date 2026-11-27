@@ -79,6 +79,10 @@ pub struct IndexSettings {
     #[serde(default)]
     pub routing: RoutingPolicy,
     #[serde(default)]
+    pub routing_field: Option<String>,
+    #[serde(default)]
+    pub time_bucket_secs: Option<i64>,
+    #[serde(default)]
     pub versioned: bool,
     #[serde(default)]
     pub storage: StorageMode,
@@ -97,6 +101,8 @@ impl Default for IndexSettings {
         Self {
             number_of_shards: 1,
             routing: RoutingPolicy::Hash,
+            routing_field: None,
+            time_bucket_secs: None,
             versioned: false,
             storage: StorageMode::Sqlite,
             embedders: BTreeMap::new(),
