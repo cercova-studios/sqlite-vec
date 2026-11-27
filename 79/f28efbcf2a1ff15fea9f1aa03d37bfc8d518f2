@@ -1,0 +1,19 @@
+engine/crates/vecsearch-query/src/snapshot.rs
+  s_43d46fa9c3d9cf::t_4167709afe988f 1,213-216,242,415,450,454-538,541-546,554,557-559,566-569,574,576-578,586-595,600-611,616-638,733,766,899,915,1085-1161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "79f28efbcf2a1ff15fea9f1aa03d37bfc8d518f2",
+  "prompts": {},
+  "sessions": {
+    "s_43d46fa9c3d9cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
