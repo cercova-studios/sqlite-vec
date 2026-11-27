@@ -1,0 +1,31 @@
+engine/crates/vecsearch-core/src/tiering.rs
+  s_43d46fa9c3d9cf::t_c83d28570cc0e9 78,83-112,161-164,206,301-306,313-318,460,474-481,518,521,525-526,528,538-548,550-551,553-588,605-609
+  s_f37af6206dc185::t_bb0b9be9e9e549 482,517,519-520,589-590
+  s_f37af6206dc185::t_952452a3dc1676 12,483,522-524,527,529-537,549,552
+  s_f37af6206dc185::t_4a761a732c786f 82,113-115,591
+  s_f37af6206dc185::t_6ac56a034c63eb 592
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "35cc49c815cba181ed1784e7955485cc63478306",
+  "prompts": {},
+  "sessions": {
+    "s_43d46fa9c3d9cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_f37af6206dc185": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
