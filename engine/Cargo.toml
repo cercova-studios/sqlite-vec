@@ -2,8 +2,10 @@
 resolver = "2"
 members = [
     "crates/vecsearch-dsl",
+    "crates/vecsearch-query",
     "crates/vecsearch-core",
     "crates/vecsearch-server",
+    "crates/vecsearch-wasm",
 ]
 
 [workspace.package]

@@ -273,4 +273,12 @@ impl Engine {
     pub fn optimize(&self, index: &str, dry_run: bool) -> Result<OptimizeResult, DslError> {
         self.router(index)?.optimize(dry_run)
     }
+
+    pub fn export_public_snapshot(
+        &self,
+        index: &str,
+        opts: &crate::shard::PublicSnapshotOptions,
+    ) -> Result<vecsearch_query::PublicSnapshot, DslError> {
+        self.router(index)?.export_public_snapshot(opts)
+    }
 }

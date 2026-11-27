@@ -147,6 +147,12 @@ pub struct KnnQuery {
     pub model_id: Option<String>,
     #[serde(default)]
     pub model_rev: Option<String>,
+    /// Maximum distance cutoff (inclusive); metric-specific (for cosine, distance = 1 - similarity).
+    #[serde(default)]
+    pub max_distance: Option<f64>,
+    /// Minimum cosine similarity cutoff (inclusive, in [-1.0, 1.0]); aligns with Orama JS similarity cutoff.
+    #[serde(default)]
+    pub min_similarity: Option<f64>,
 }
 
 impl KnnQuery {
@@ -162,6 +168,22 @@ impl KnnQuery {
                 "knn vector must be non-empty finite floats",
                 "pass finite float32 values matching the mapped field dimension",
             ));
+        }
+        if let Some(d) = self.max_distance {
+            if !d.is_finite() || d < 0.0 {
+                return Err(DslError::invalid(
+                    "knn max_distance must be a non-negative finite number",
+                    "set max_distance >= 0.0",
+                ));
+            }
+        }
+        if let Some(s) = self.min_similarity {
+            if !s.is_finite() || !(-1.0..=1.0).contains(&s) {
+                return Err(DslError::invalid(
+                    "knn min_similarity must be finite in [-1.0, 1.0]",
+                    "set min_similarity between -1.0 and 1.0 (e.g. 0.75)",
+                ));
+            }
         }
         if let Some(f) = &self.filter {
             f.validate()?;

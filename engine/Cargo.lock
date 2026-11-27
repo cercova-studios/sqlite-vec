@@ -1207,6 +1207,7 @@ dependencies = [
  "tonic-prost",
  "tower",
  "vecsearch-dsl",
+ "vecsearch-query",
 ]
 
 [[package]]
@@ -1216,6 +1217,15 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "vecsearch-query"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vecsearch-dsl",
 ]
 
 [[package]]
@@ -1234,6 +1244,15 @@ dependencies = [
  "tokio",
  "vecsearch-core",
  "vecsearch-dsl",
+]
+
+[[package]]
+name = "vecsearch-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "vecsearch-dsl",
+ "vecsearch-query",
 ]
 
 [[package]]

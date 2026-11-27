@@ -25,7 +25,8 @@ commands:
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
-  optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)";
+  optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
+  export-snapshot <index> --fields a,b --out FILE [--vector-field F] [--no-vectors]  Export immutable public .vsnap";
 
 fn read_arg_or_stdin(arg: Option<String>) -> Result<String, DslError> {
     match arg.as_deref() {
@@ -385,6 +386,95 @@ async fn run() -> Result<i32, DslError> {
                         res.sealed_docs
                     );
                 }
+            }
+            Ok(0)
+        }
+        "export-snapshot" => {
+            let index = args.next().ok_or_else(|| {
+                DslError::invalid(
+                    "export-snapshot requires <index>",
+                    "vecsearch export-snapshot <index> --fields kind,title,url,passage --out snapshot.vsnap",
+                )
+            })?;
+            let mut fields: Vec<String> = Vec::new();
+            let mut out_path: Option<PathBuf> = None;
+            let mut vector_field: Option<String> = None;
+            let mut include_vectors = true;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--fields" => {
+                        let raw = args.next().ok_or_else(|| {
+                            DslError::invalid(
+                                "--fields requires comma-separated public field names",
+                                "pass --fields kind,title,url,passage",
+                            )
+                        })?;
+                        fields = raw
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    "--out" => {
+                        let p = args.next().ok_or_else(|| {
+                            DslError::invalid("--out requires a file path", "pass --out site.vsnap")
+                        })?;
+                        out_path = Some(PathBuf::from(p));
+                    }
+                    "--vector-field" => {
+                        vector_field = Some(args.next().ok_or_else(|| {
+                            DslError::invalid(
+                                "--vector-field requires a field name",
+                                "pass --vector-field embedding",
+                            )
+                        })?);
+                    }
+                    "--no-vectors" => include_vectors = false,
+                    _ => {
+                        return Err(DslError::invalid(
+                            format!("unknown export-snapshot flag '{flag}'"),
+                            "supported flags: --fields, --out, --vector-field, --no-vectors",
+                        ));
+                    }
+                }
+            }
+            let out_path = out_path.ok_or_else(|| {
+                DslError::invalid(
+                    "export-snapshot requires --out <path>",
+                    "pass --out snapshot.vsnap",
+                )
+            })?;
+            let opts = vecsearch_core::PublicSnapshotOptions {
+                public_fields: fields,
+                vector_field,
+                include_vectors,
+            };
+            let snap = engine.export_public_snapshot(&index, &opts)?;
+            let bytes = snap.to_bytes()?;
+            std::fs::write(&out_path, &bytes).map_err(|e| DslError::Storage {
+                reason: format!("write snapshot {}: {e}", out_path.display()),
+            })?;
+            if format == OutputFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "index": index,
+                        "out": out_path,
+                        "docs": snap.docs.len(),
+                        "bytes": bytes.len(),
+                        "public_fields": snap.meta.public_fields,
+                        "vector_field": snap.meta.vector_field.as_ref().map(|v| &v.name),
+                    })
+                );
+            } else {
+                println!(
+                    "snapshot:\n  index: {}\n  out: {}\n  docs: {}\n  bytes: {}\n  public_fields: {}",
+                    index,
+                    out_path.display(),
+                    snap.docs.len(),
+                    bytes.len(),
+                    snap.meta.public_fields.join(",")
+                );
             }
             Ok(0)
         }

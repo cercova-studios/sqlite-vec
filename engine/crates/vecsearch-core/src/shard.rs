@@ -4,6 +4,10 @@ use crate::tiering::{
     ColdSegmentDoc, ColdSegmentStore, LocalColdStore, OptimizeResult,
 };
 use crate::transport::{BinaryDocOp, ShardTransport};
+use vecsearch_query::{
+    PublicSnapshot, SnapshotDoc, SnapshotMeta, SnapshotVectorMeta, build_fts5_expr,
+    distance_to_score, exact_distance, expand_query_tokens, fuse_rrf_i64, passes_vector_cutoff,
+};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::session::{ConflictAction, Session, invert_strm};
 use rusqlite::{
@@ -31,6 +35,18 @@ const SCHEMA_VERSION: i64 = 2;
 pub struct UndoPlan {
     pub affected_ids: Vec<String>,
     pub revision: Option<i64>,
+}
+
+/// Configuration for exporting an immutable single-shard public snapshot (`.vsnap`).
+/// Only fields listed in `public_fields` are projected into `_source`; private fields,
+/// deleted rows, and `_requests`/`_changes` Session write history are always excluded.
+#[derive(Debug, Clone)]
+pub struct PublicSnapshotOptions {
+    pub public_fields: Vec<String>,
+    /// Optional `knn_vector` field name to embed; defaults to the first mapped vector
+    /// field when `include_vectors` is true.
+    pub vector_field: Option<String>,
+    pub include_vectors: bool,
 }
 
 #[derive(Clone)]
@@ -325,38 +341,6 @@ fn decode_kw_term(kind: FieldKind, term: String) -> Value {
         }
     } else {
         Value::String(term)
-    }
-}
-
-fn exact_distance(a: &[f32], b_bytes: &[u8], metric: VectorMetric) -> f32 {
-    debug_assert_eq!(a.len() * 4, b_bytes.len());
-    match metric {
-        VectorMetric::Cosine => {
-            let mut dot = 0.0f32;
-            let mut na = 0.0f32;
-            let mut nb = 0.0f32;
-            for (i, &av) in a.iter().enumerate() {
-                let bv = f32::from_le_bytes(b_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-                dot += av * bv;
-                na += av * av;
-                nb += bv * bv;
-            }
-            let denom = (na * nb).sqrt();
-            if denom == 0.0 {
-                1.0
-            } else {
-                (1.0 - dot / denom).max(0.0)
-            }
-        }
-        VectorMetric::L2 | VectorMetric::InnerProduct => {
-            let mut sum = 0.0f32;
-            for (i, &av) in a.iter().enumerate() {
-                let bv = f32::from_le_bytes(b_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-                let diff = av - bv;
-                sum += diff * diff;
-            }
-            sum.sqrt()
-        }
     }
 }
 
@@ -1353,6 +1337,8 @@ impl LocalShard {
             filter,
             model_id: Some(model_id.to_string()),
             model_rev: n.model_rev.clone().or_else(|| meta.model_rev.clone()),
+            max_distance: None,
+            min_similarity: None,
         })
     }
 
@@ -1386,68 +1372,16 @@ impl LocalShard {
         fields: Option<&[String]>,
         fuzziness: Option<&Fuzziness>,
     ) -> Result<String, DslError> {
-        let tokens: Vec<String> = raw_text
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_lowercase())
-            .collect();
-        if tokens.is_empty() {
-            return Ok(String::new());
-        }
-
         if fuzziness.is_some() {
             self.ensure_lexicon(conn)?;
         }
-
-        let mut parts = Vec::with_capacity(tokens.len());
-        for tok in tokens {
-            let max_dist = match fuzziness {
-                None => 0,
-                Some(Fuzziness::Distance(d)) => *d as usize,
-                Some(Fuzziness::Auto(_)) => {
-                    let len = tok.chars().count();
-                    if len <= 2 {
-                        0
-                    } else if len <= 5 {
-                        1
-                    } else {
-                        2
-                    }
-                }
-            };
-
-            let mut alts = vec![format!("\"{tok}\"*")];
-            if max_dist > 0 {
-                let lex = self.lexicon.lock().expect("lexicon lock");
-                for term in lex.expand(&tok, max_dist, 10) {
-                    alts.push(format!("\"{term}\""));
-                }
-            }
-            let group = if alts.len() == 1 {
-                alts.pop().unwrap()
-            } else {
-                format!("({})", alts.join(" OR "))
-            };
-            parts.push(group);
-        }
-
-        let expr = parts.join(" ");
-        if let Some(cols) = fields {
-            let valid: Vec<String> = cols
-                .iter()
-                .filter(|c| self.schema.text_fields.contains(*c))
-                .map(|c| format!("\"{c}\""))
-                .collect();
-            if valid.is_empty() {
-                return Err(DslError::invalid(
-                    "none of the requested match fields are mapped as type 'text'",
-                    "map text fields as type \"text\" in PUT /{index}",
-                ));
-            }
-            Ok(format!("{{{}}} : ({expr})", valid.join(" ")))
+        let expanded = if fuzziness.is_some() {
+            let lex = self.lexicon.lock().expect("lexicon lock");
+            expand_query_tokens(raw_text, fuzziness, Some(&lex), 10)
         } else {
-            Ok(expr)
-        }
+            expand_query_tokens(raw_text, None, None, 10)
+        };
+        build_fts5_expr(&expanded, fields, &self.schema.text_fields)
     }
 
     fn eval_query(
@@ -1665,26 +1599,17 @@ impl LocalShard {
                 Ok((out, "bool".to_string(), approx, total_eval))
             }
             Query::Hybrid(h) => {
-                let mut fused: HashMap<i64, f64> = HashMap::new();
+                let mut branches = Vec::with_capacity(h.queries.len());
                 let mut approx = false;
                 let mut total_eval = 0u64;
-                for (branch_idx, sub) in h.queries.iter().enumerate() {
-                    let weight = h
-                        .weights
-                        .as_ref()
-                        .and_then(|w| w.get(branch_idx).copied())
-                        .unwrap_or(1.0);
+                for sub in &h.queries {
                     let (rows, _, a, ev) =
                         self.eval_query(conn, sub, candidate_filter, cap, live_docs)?;
                     approx |= a;
                     total_eval += ev;
-                    for (rank, (rid, _)) in rows.into_iter().enumerate() {
-                        *fused.entry(rid).or_insert(0.0) +=
-                            weight / (h.rrf_k + (rank as f64 + 1.0));
-                    }
+                    branches.push(rows);
                 }
-                let mut out: Vec<(i64, f64)> = fused.into_iter().collect();
-                out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let out = fuse_rrf_i64(&branches, h.rrf_k, h.weights.as_deref());
                 Ok((out, "hybrid_rrf".to_string(), approx, total_eval))
             }
         }
@@ -1973,6 +1898,8 @@ impl LocalShard {
         query_vec: &[f32],
         sorted_ids: &[i64],
         k: usize,
+        max_distance: Option<f64>,
+        min_similarity: Option<f64>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         let json_ids = rowids_to_json_array(sorted_ids);
         let mut stmt = conn
@@ -1988,19 +1915,22 @@ impl LocalShard {
             .map_err(map_sqlite_err)?;
 
         let mut scored: Vec<(i64, f32)> = Vec::with_capacity(sorted_ids.len());
+        let mut evaluated = 0u64;
         for row in rows {
             let (rid, blob) = row.map_err(map_sqlite_err)?;
             if blob.len() == meta.dim * 4 {
+                evaluated += 1;
                 let d = exact_distance(query_vec, &blob, meta.metric);
-                scored.push((rid, d));
+                if passes_vector_cutoff(d as f64, meta.metric, max_distance, min_similarity) {
+                    scored.push((rid, d));
+                }
             }
         }
-        let evaluated = scored.len() as u64;
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         scored.truncate(k);
         let out: Vec<(i64, f64)> = scored
             .into_iter()
-            .map(|(rid, d)| (rid, 1.0 / (1.0 + (d as f64).max(0.0))))
+            .map(|(rid, d)| (rid, distance_to_score(d as f64)))
             .collect();
         Ok((out, "exact_filtered_fallback".to_string(), false, evaluated))
     }
@@ -2136,7 +2066,15 @@ impl LocalShard {
             let highly_selective = sorted_ids.len() <= 256
                 || (live_docs > 0 && sorted_ids.len() * 50 <= live_docs && sorted_ids.len() <= 2048);
             if approx && highly_selective {
-                return self.eval_exact_subset(conn, meta, &knn.vector, &sorted_ids, knn.k);
+                return self.eval_exact_subset(
+                    conn,
+                    meta,
+                    &knn.vector,
+                    &sorted_ids,
+                    knn.k,
+                    knn.max_distance,
+                    knn.min_similarity,
+                );
             }
 
             // Medium/broad selectivity: use single-bind `json_each` subquery (no 32k param cap!)
@@ -2165,14 +2103,25 @@ impl LocalShard {
             // fall back to exact scoring over surviving rows when within budget.
             let expected_min = knn.k.min(sorted_ids.len());
             if approx && rows.len() < expected_min && sorted_ids.len() <= 8192 {
-                return self.eval_exact_subset(conn, meta, &knn.vector, &sorted_ids, knn.k);
+                return self.eval_exact_subset(
+                    conn,
+                    meta,
+                    &knn.vector,
+                    &sorted_ids,
+                    knn.k,
+                    knn.max_distance,
+                    knn.min_similarity,
+                );
             }
 
             let eval = rows.len() as u64;
             let scored: Vec<(i64, f64)> = rows
                 .into_iter()
+                .filter(|(_, d)| {
+                    passes_vector_cutoff(*d, meta.metric, knn.max_distance, knn.min_similarity)
+                })
                 .take(knn.k)
-                .map(|(rid, d)| (rid, 1.0 / (1.0 + d.max(0.0))))
+                .map(|(rid, d)| (rid, distance_to_score(d)))
                 .collect();
             return Ok((scored, format!("{mode}_filtered"), approx, eval));
         }
@@ -2191,11 +2140,14 @@ impl LocalShard {
             .collect::<Result<Vec<_>, _>>()
             .map_err(map_sqlite_err)?;
 
+        let eval = rows.len() as u64;
         let scored: Vec<(i64, f64)> = rows
             .into_iter()
-            .map(|(rid, d)| (rid, 1.0 / (1.0 + d.max(0.0))))
+            .filter(|(_, d)| {
+                passes_vector_cutoff(*d, meta.metric, knn.max_distance, knn.min_similarity)
+            })
+            .map(|(rid, d)| (rid, distance_to_score(d)))
             .collect();
-        let eval = scored.len() as u64;
         Ok((scored, mode, approx, eval))
     }
 
@@ -3081,7 +3033,18 @@ impl LocalShard {
                 } else {
                     req.from + req.size
                 };
-                let page = scored.into_iter().take(take_count).collect::<Vec<_>>();
+                // Extend fetch across any equal-score ties at the cutoff boundary so
+                // canonical `(score DESC, doc_id ASC)` tie-breaking is exact even across rowid order.
+                let mut fetch_n = take_count.min(scored.len());
+                if req.sort.is_empty() && fetch_n > 0 && fetch_n < scored.len() {
+                    let cutoff_score = scored[fetch_n - 1].1;
+                    while fetch_n < scored.len()
+                        && (scored[fetch_n].1 - cutoff_score).abs() <= 1e-12
+                    {
+                        fetch_n += 1;
+                    }
+                }
+                let page = scored.into_iter().take(fetch_n).collect::<Vec<_>>();
 
                 let mut fetched = Vec::with_capacity(page.len());
                 let mut stmt = tx
@@ -3096,6 +3059,9 @@ impl LocalShard {
                     fetched.push((doc_id, score, full_source));
                 }
                 drop(stmt);
+                if req.sort.is_empty() {
+                    fetched.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                }
                 tx.rollback().map_err(map_sqlite_err)?;
 
                 Ok((
@@ -3215,6 +3181,128 @@ impl LocalShard {
                 approximate,
                 candidates_evaluated,
             },
+        })
+    }
+
+    /// Export an immutable public single-shard snapshot (`.vsnap`) strictly projecting
+    /// `opts.public_fields`, omitting deleted documents, private fields, and all
+    /// `_requests`/`_changes` Session write history.
+    pub fn export_public_snapshot(
+        &self,
+        opts: &PublicSnapshotOptions,
+    ) -> Result<PublicSnapshot, DslError> {
+        if opts.public_fields.is_empty() {
+            return Err(DslError::invalid(
+                "export_public_snapshot requires a non-empty public_fields allowlist",
+                "specify explicit public fields such as [\"kind\",\"title\",\"url\",\"passage\"] so private fields cannot leak",
+            ));
+        }
+
+        let vector_meta = if opts.include_vectors {
+            let chosen = match &opts.vector_field {
+                Some(name) => Some(self.schema.dense_field(name).ok_or_else(|| {
+                    DslError::invalid(
+                        format!("vector_field '{name}' is not mapped as knn_vector"),
+                        "pass a mapped knn_vector field name or set include_vectors=false",
+                    )
+                })?),
+                None => self.schema.dense_fields.first(),
+            };
+            chosen.map(|m| SnapshotVectorMeta {
+                name: m.name.clone(),
+                dim: m.dim,
+                metric: m.metric,
+                model_id: m.model_id.clone(),
+                model_rev: m.model_rev.clone(),
+            })
+        } else {
+            None
+        };
+
+        let public_set: HashSet<&str> = opts.public_fields.iter().map(String::as_str).collect();
+        let text_fields: Vec<String> = self
+            .schema
+            .text_fields
+            .iter()
+            .filter(|f| public_set.contains(f.as_str()))
+            .cloned()
+            .collect();
+        let keyword_fields: Vec<String> = self
+            .schema
+            .kw_fields
+            .iter()
+            .filter(|(f, _)| public_set.contains(f.as_str()))
+            .map(|(f, _)| f.clone())
+            .collect();
+
+        let conn = self.reader.lock().expect("reader lock");
+        let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
+
+        let mut vec_map: HashMap<i64, Vec<f32>> = HashMap::new();
+        if let Some(ref vm) = vector_meta {
+            let mut vstmt = tx
+                .prepare("SELECT rowid, vector FROM _source_vectors WHERE field=?1")
+                .map_err(map_sqlite_err)?;
+            let vrows = vstmt
+                .query_map([&vm.name], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .map_err(map_sqlite_err)?;
+            for row in vrows {
+                let (rid, blob) = row.map_err(map_sqlite_err)?;
+                if blob.len() == vm.dim * 4 {
+                    let mut v = Vec::with_capacity(vm.dim);
+                    for chunk in blob.chunks_exact(4) {
+                        v.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                    }
+                    vec_map.insert(rid, v);
+                }
+            }
+        }
+
+        let mut stmt = tx
+            .prepare("SELECT rowid, doc_id, json(_source) FROM _docs WHERE deleted=0 ORDER BY doc_id ASC")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(map_sqlite_err)?;
+
+        let mut docs = Vec::new();
+        for row in rows {
+            let (rid, doc_id, src_text) = row.map_err(map_sqlite_err)?;
+            let full: Value = serde_json::from_str(&src_text).map_err(|e| DslError::Storage {
+                reason: format!("parse source for '{doc_id}': {e}"),
+            })?;
+            let mut projected = Map::new();
+            if let Some(obj) = full.as_object() {
+                for f in &opts.public_fields {
+                    if let Some(v) = obj.get(f) {
+                        projected.insert(f.clone(), v.clone());
+                    }
+                }
+            }
+            docs.push(SnapshotDoc {
+                doc_id,
+                source: Value::Object(projected),
+                vector: vec_map.remove(&rid),
+            });
+        }
+        drop(stmt);
+        tx.rollback().map_err(map_sqlite_err)?;
+
+        Ok(PublicSnapshot {
+            meta: SnapshotMeta {
+                index: self.index.clone(),
+                public_fields: opts.public_fields.clone(),
+                text_fields,
+                keyword_fields,
+                vector_field: vector_meta,
+            },
+            docs,
         })
     }
 }
@@ -4056,5 +4144,117 @@ mod tests {
             .find(|i| i.index == "archive")
             .unwrap();
         assert_eq!(idx_info.docs_count, 29);
+    }
+
+    #[test]
+    fn public_snapshot_excludes_private_fields_history_and_matches_native_queries() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+
+        let mapping = CreateIndexRequest::parse_json(
+            r#"{
+                "settings": { "versioned": true },
+                "mappings": {
+                    "properties": {
+                        "kind": { "type": "keyword" },
+                        "title": { "type": "text" },
+                        "url": { "type": "keyword" },
+                        "passage": { "type": "text" },
+                        "private_notes": { "type": "text" },
+                        "emb": { "type": "knn_vector", "dimension": 4, "space_type": "cosine", "index_kind": "flat" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        engine.create_index("pubsite", &mapping).unwrap();
+
+        let ndjson = concat!(
+            "{\"index\":{\"_id\":\"doc-run\"}}\n",
+            "{\"kind\":\"essays\",\"title\":\"Running Locally\",\"url\":\"/essays/run\",\"passage\":\"running distributed queries\",\"private_notes\":\"PRIVATE_SECRET_1\",\"emb\":[1.0,0.0,0.0,0.0]}\n",
+            "{\"index\":{\"_id\":\"doc-tie-b\"}}\n",
+            "{\"kind\":\"books\",\"title\":\"Tie B\",\"url\":\"/books/tie-b\",\"passage\":\"exact tie\",\"private_notes\":\"PRIVATE_SECRET_2\",\"emb\":[0.0,1.0,0.0,0.0]}\n",
+            "{\"index\":{\"_id\":\"doc-tie-a\"}}\n",
+            "{\"kind\":\"books\",\"title\":\"Tie A\",\"url\":\"/books/tie-a\",\"passage\":\"exact tie\",\"private_notes\":\"PRIVATE_SECRET_3\",\"emb\":[0.0,1.0,0.0,0.0]}\n",
+            "{\"index\":{\"_id\":\"doc-del\"}}\n",
+            "{\"kind\":\"bookmarks\",\"title\":\"Deleted\",\"url\":\"/del\",\"passage\":\"DELETED_CONTENT\",\"private_notes\":\"PRIVATE_DEL\",\"emb\":[1.0,0.0,0.0,0.0]}\n"
+        );
+        let ops = parse_bulk_ndjson(ndjson, Some("pubsite")).unwrap();
+        engine.bulk("pubsite", &ops, Some("hist-req-secret"), false).unwrap();
+        let del = parse_bulk_ndjson("{\"delete\":{\"_id\":\"doc-del\"}}\n", Some("pubsite")).unwrap();
+        engine.bulk("pubsite", &del, Some("hist-del-secret"), false).unwrap();
+
+        // Empty public_fields allowlist must fail fast.
+        assert!(
+            engine
+                .export_public_snapshot(
+                    "pubsite",
+                    &PublicSnapshotOptions {
+                        public_fields: vec![],
+                        vector_field: None,
+                        include_vectors: true,
+                    }
+                )
+                .is_err()
+        );
+
+        let snap = engine
+            .export_public_snapshot(
+                "pubsite",
+                &PublicSnapshotOptions {
+                    public_fields: vec!["kind".into(), "title".into(), "url".into(), "passage".into()],
+                    vector_field: Some("emb".into()),
+                    include_vectors: true,
+                },
+            )
+            .unwrap();
+        let bytes = snap.to_bytes().unwrap();
+        let raw_str = String::from_utf8_lossy(&bytes);
+        for forbidden in [
+            "PRIVATE_SECRET_1",
+            "PRIVATE_SECRET_2",
+            "PRIVATE_SECRET_3",
+            "PRIVATE_DEL",
+            "DELETED_CONTENT",
+            "hist-req-secret",
+            "hist-del-secret",
+            "private_notes",
+        ] {
+            assert!(!raw_str.contains(forbidden), "leaked '{forbidden}' into public snapshot");
+        }
+
+        let mut reader = vecsearch_query::SnapshotReader::from_bytes(&bytes).unwrap();
+        assert_eq!(reader.doc_count(), 3);
+        assert!(!reader.lexicon_built());
+
+        // Fuzzy `runing` parity + lazy lexicon build flag.
+        let dsl_fuzzy = SearchRequest::parse_json(
+            r#"{"size":5,"query":{"match":{"passage":{"query":"runing","fuzziness":"AUTO"}}}}"#,
+        )
+        .unwrap();
+        let native_f = engine.search("pubsite", &dsl_fuzzy, None).unwrap();
+        let snap_f = reader.search_dsl(&dsl_fuzzy).unwrap();
+        assert!(reader.lexicon_built());
+        assert_eq!(
+            native_f.hits.hits.iter().map(|h| &h.id).collect::<Vec<_>>(),
+            snap_f.hits.hits.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+        assert_eq!(snap_f.hits.hits[0].id, "doc-run");
+
+        // Vector-only cosine cutoff + deterministic tie-breaking (`doc-tie-a` before `doc-tie-b`).
+        let dsl_tie = SearchRequest::parse_json(
+            r#"{"size":5,"query":{"knn":{"field":"emb","vector":[0.0,1.0,0.0,0.0],"k":5,"min_similarity":0.95}}}"#,
+        )
+        .unwrap();
+        let native_t = engine.search("pubsite", &dsl_tie, None).unwrap();
+        let snap_t = reader.search_dsl(&dsl_tie).unwrap();
+        assert_eq!(
+            native_t.hits.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-tie-a", "doc-tie-b"]
+        );
+        assert_eq!(
+            snap_t.hits.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(),
+            vec!["doc-tie-a", "doc-tie-b"]
+        );
     }
 }

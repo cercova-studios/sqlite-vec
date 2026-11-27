@@ -23,6 +23,7 @@ tonic = { workspace = true, optional = true }
 tonic-prost = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 vecsearch-dsl = { path = "../vecsearch-dsl" }
+vecsearch-query = { path = "../vecsearch-query" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

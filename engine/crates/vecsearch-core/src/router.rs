@@ -704,6 +704,36 @@ impl ShardRouter {
         }
     }
 
+    pub fn export_public_snapshot(
+        &self,
+        opts: &crate::shard::PublicSnapshotOptions,
+    ) -> Result<vecsearch_query::PublicSnapshot, DslError> {
+        match &self.backend {
+            ShardBackend::Single(s) => s.export_public_snapshot(opts),
+            ShardBackend::Sharded { local_shards, .. } => {
+                let locals: Vec<Arc<LocalShard>> = local_shards
+                    .read()
+                    .expect("local shards lock")
+                    .values()
+                    .cloned()
+                    .collect();
+                let Some(first) = locals.first() else {
+                    return Err(DslError::invalid(
+                        "cannot export public snapshot from empty sharded index",
+                        "ingest documents into at least one local shard first",
+                    ));
+                };
+                let mut merged = first.export_public_snapshot(opts)?;
+                for shard in locals.iter().skip(1) {
+                    let part = shard.export_public_snapshot(opts)?;
+                    merged.docs.extend(part.docs);
+                }
+                merged.docs.sort_by(|a, b| a.doc_id.cmp(&b.doc_id));
+                Ok(merged)
+            }
+        }
+    }
+
     pub fn search(
         &self,
         req: &SearchRequest,
