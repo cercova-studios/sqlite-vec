@@ -1,4 +1,4 @@
-use crate::fuzzy::{FuzzyLexicon, expand_query_tokens, tokenize_text};
+use crate::fuzzy::{FuzzyLexicon, damerau_levenshtein, expand_query_tokens, tokenize_text};
 use crate::ranking::{
     distance_to_score, exact_distance_f32, fuse_rrf, passes_vector_cutoff, sort_scored_ids,
 };
@@ -210,6 +210,10 @@ pub struct PaletteQuery {
     pub rrf_k: f64,
     #[serde(default)]
     pub weights: Option<Vec<f64>>,
+    /// When `true`, require every query token to match (strict AND). Defaults to
+    /// `false` (coordinated disjunctive BM25 with statistical fuzzy-noise quorum).
+    #[serde(default)]
+    pub match_all_terms: bool,
 }
 
 fn default_palette_size() -> usize {
@@ -235,6 +239,7 @@ impl Default for PaletteQuery {
             min_similarity: None,
             rrf_k: default_palette_rrf_k(),
             weights: None,
+            match_all_terms: false,
         }
     }
 }
@@ -407,6 +412,7 @@ impl SnapshotReader {
         fuzziness: Option<&Fuzziness>,
         allowed: Option<&HashSet<usize>>,
         cap: usize,
+        conjunctive: bool,
     ) -> Result<(Vec<(String, f64)>, bool), DslError> {
         if let Some(f) = fuzziness {
             f.validate()?;
@@ -441,15 +447,103 @@ impl SnapshotReader {
         }
 
         let n_docs = self.docs.len() as f64;
+        let stopword_df_cap = (self.docs.len() / 2).max(2);
         const K1: f64 = 1.2;
         const B: f64 = 0.75;
 
-        // Evaluate each query token group independently (OR of prefix + fuzzy terms across active fields),
-        // then intersect across query tokens (AND semantics matching FTS5).
-        let mut combined_scores: Option<HashMap<usize, f64>> = None;
+        if conjunctive {
+            // Strict AND intersection across query tokens (exact parity with SQLite FTS5 MATCH).
+            let mut combined_scores: Option<HashMap<usize, f64>> = None;
+            for tok in &expanded {
+                let mut group_scores: HashMap<usize, f64> = HashMap::new();
+                for field in &active_fields {
+                    let Some(field_postings) = self.postings.get(field) else {
+                        continue;
+                    };
+                    let lens = &self.doc_lens[field];
+                    let avgdl = self.avg_doc_len[field];
+
+                    let mut matched_terms: Vec<&String> = Vec::new();
+                    for (term, _) in field_postings.range(tok.raw.clone()..) {
+                        if term.starts_with(&tok.raw) {
+                            matched_terms.push(term);
+                        } else {
+                            break;
+                        }
+                    }
+                    for ft in &tok.fuzzy_terms {
+                        if let Some((term, _)) = field_postings.get_key_value(ft) {
+                            if !matched_terms.iter().any(|t| *t == term) {
+                                matched_terms.push(term);
+                            }
+                        }
+                    }
+
+                    for term in matched_terms {
+                        let plist = &field_postings[term];
+                        let df = plist.len() as f64;
+                        let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0001);
+                        for &(doc_idx, tf) in plist {
+                            if allowed.is_some_and(|a| !a.contains(&doc_idx)) {
+                                continue;
+                            }
+                            let tf_f = tf as f64;
+                            let dl = lens[doc_idx] as f64;
+                            let score = idf * (tf_f * (K1 + 1.0))
+                                / (tf_f + K1 * (1.0 - B + B * (dl / avgdl)));
+                            *group_scores.entry(doc_idx).or_insert(0.0) += score.max(0.0001);
+                        }
+                    }
+                }
+
+                combined_scores = Some(match combined_scores {
+                    None => group_scores,
+                    Some(prev) => {
+                        let mut next = HashMap::new();
+                        for (doc_idx, prev_s) in prev {
+                            if let Some(&cur_s) = group_scores.get(&doc_idx) {
+                                next.insert(doc_idx, prev_s + cur_s);
+                            }
+                        }
+                        next
+                    }
+                });
+                if combined_scores.as_ref().is_some_and(HashMap::is_empty) {
+                    return Ok((Vec::new(), built_now));
+                }
+            }
+
+            let mut scored: Vec<(String, f64)> = combined_scores
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(idx, s)| (self.docs[idx].doc_id.clone(), s))
+                .collect();
+            sort_scored_ids(&mut scored);
+            scored.truncate(cap);
+            return Ok((scored, built_now));
+        }
+
+        // Coordinated disjunctive BM25 (OR with exact/prefix > edit-1 > edit-2 weighting,
+        // coverage bonus, and statistical fuzzy-noise quorum so misses stay clean).
+        #[derive(Default)]
+        struct DocAcc {
+            score: f64,
+            matched_tokens: usize,
+            exact_tokens: usize,
+            informative_matched: usize,
+            informative_exact: usize,
+        }
+
+        let total_tokens = expanded.len();
+        let mut docs_acc: HashMap<usize, DocAcc> = HashMap::new();
 
         for tok in &expanded {
-            let mut group_scores: HashMap<usize, f64> = HashMap::new();
+            let tok_chars: Vec<char> = tok.raw.chars().collect();
+            let long_token = tok_chars.len() >= 3;
+            // Per-doc aggregation within this single query token:
+            // (score, any_exact_or_prefix, any_informative, any_informative_exact)
+            let mut per_doc: HashMap<usize, (f64, bool, bool, bool)> = HashMap::new();
+
             for field in &active_fields {
                 let Some(field_postings) = self.postings.get(field) else {
                     continue;
@@ -457,26 +551,31 @@ impl SnapshotReader {
                 let lens = &self.doc_lens[field];
                 let avgdl = self.avg_doc_len[field];
 
-                // Collect matching postings: prefix match on `tok.raw` ("tok"*) + exact match on each fuzzy term.
-                let mut matched_terms: Vec<&String> = Vec::new();
+                let mut matched_terms: Vec<(&String, f64, bool)> = Vec::new();
                 for (term, _) in field_postings.range(tok.raw.clone()..) {
                     if term.starts_with(&tok.raw) {
-                        matched_terms.push(term);
+                        let exact_whole = term == &tok.raw;
+                        let w = if exact_whole { 1.0 } else { 0.85 };
+                        matched_terms.push((term, w, exact_whole));
                     } else {
                         break;
                     }
                 }
                 for ft in &tok.fuzzy_terms {
                     if let Some((term, _)) = field_postings.get_key_value(ft) {
-                        if !matched_terms.iter().any(|t| *t == term) {
-                            matched_terms.push(term);
+                        if !matched_terms.iter().any(|(t, _, _)| *t == term) {
+                            let dist = damerau_levenshtein(&tok_chars, term, 2);
+                            let w = if dist <= 1 { 0.60 } else { 0.35 };
+                            matched_terms.push((term, w, false));
                         }
                     }
                 }
 
-                for term in matched_terms {
+                for (term, match_weight, is_exact) in matched_terms {
                     let plist = &field_postings[term];
-                    let df = plist.len() as f64;
+                    let df_u = plist.len();
+                    let df = df_u as f64;
+                    let informative = long_token && df_u <= stopword_df_cap;
                     let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.0001);
                     for &(doc_idx, tf) in plist {
                         if allowed.is_some_and(|a| !a.contains(&doc_idx)) {
@@ -484,35 +583,59 @@ impl SnapshotReader {
                         }
                         let tf_f = tf as f64;
                         let dl = lens[doc_idx] as f64;
-                        let score =
-                            idf * (tf_f * (K1 + 1.0)) / (tf_f + K1 * (1.0 - B + B * (dl / avgdl)));
-                        *group_scores.entry(doc_idx).or_insert(0.0) += score.max(0.0001);
+                        let bm25 = idf * (tf_f * (K1 + 1.0))
+                            / (tf_f + K1 * (1.0 - B + B * (dl / avgdl)));
+                        let weighted = (bm25 * match_weight).max(0.0001);
+                        let entry = per_doc
+                            .entry(doc_idx)
+                            .or_insert((0.0, false, false, false));
+                        entry.0 += weighted;
+                        entry.1 |= is_exact;
+                        entry.2 |= informative;
+                        entry.3 |= is_exact && informative;
                     }
                 }
             }
 
-            combined_scores = Some(match combined_scores {
-                None => group_scores,
-                Some(prev) => {
-                    let mut next = HashMap::new();
-                    for (doc_idx, prev_s) in prev {
-                        if let Some(&cur_s) = group_scores.get(&doc_idx) {
-                            next.insert(doc_idx, prev_s + cur_s);
-                        }
-                    }
-                    next
+            for (doc_idx, (tok_score, is_exact, informative, inf_exact)) in per_doc {
+                let acc = docs_acc.entry(doc_idx).or_default();
+                acc.score += tok_score;
+                acc.matched_tokens += 1;
+                if is_exact {
+                    acc.exact_tokens += 1;
                 }
-            });
-            if combined_scores.as_ref().is_some_and(HashMap::is_empty) {
-                return Ok((Vec::new(), built_now));
+                if informative {
+                    acc.informative_matched += 1;
+                }
+                if inf_exact {
+                    acc.informative_exact += 1;
+                }
             }
         }
 
-        let mut scored: Vec<(String, f64)> = combined_scores
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(idx, s)| (self.docs[idx].doc_id.clone(), s))
-            .collect();
+        let mut scored: Vec<(String, f64)> = Vec::new();
+        for (doc_idx, acc) in docs_acc {
+            let passes_quorum = match total_tokens {
+                1 => true,
+                2 | 3 => {
+                    // Require >= 2 matched tokens (with >= 1 non-stopword) OR an informative exact whole-word match.
+                    (acc.matched_tokens >= 2 && acc.informative_matched >= 1)
+                        || (acc.exact_tokens >= 1 && acc.informative_exact >= 1)
+                }
+                _ => {
+                    // For longer queries (>= 4 tokens), require >= 2 matched tokens (with >= 1 non-stopword),
+                    // preventing single-word prefix/fuzzy coincidences from polluting miss queries.
+                    acc.matched_tokens >= 2 && acc.informative_matched >= 1
+                }
+            };
+            if !passes_quorum {
+                continue;
+            }
+            let coord = (acc.matched_tokens as f64) / (total_tokens as f64);
+            let final_score = acc.score * (0.5 + 0.5 * coord);
+            scored.push((self.docs[doc_idx].doc_id.clone(), final_score));
+        }
+
         sort_scored_ids(&mut scored);
         scored.truncate(cap);
         Ok((scored, built_now))
@@ -607,6 +730,7 @@ impl SnapshotReader {
                     q.fuzziness.as_ref(),
                     allowed.as_ref(),
                     cap,
+                    q.match_all_terms,
                 )?;
                 lexicon_built_on_call = built;
                 let mode = if q.fuzziness.is_some() {
@@ -639,6 +763,7 @@ impl SnapshotReader {
                     q.fuzziness.as_ref(),
                     allowed.as_ref(),
                     cap,
+                    q.match_all_terms,
                 )?;
                 lexicon_built_on_call = built;
                 let vrows = self.eval_vector_knn(
@@ -771,6 +896,7 @@ impl SnapshotReader {
                     mq.fuzziness(),
                     allowed,
                     cap,
+                    true,
                 )?;
                 let mode = if mq.fuzziness().is_some() {
                     "snapshot_symspell_bm25"
@@ -786,6 +912,7 @@ impl SnapshotReader {
                     mm.fuzziness.as_ref(),
                     allowed,
                     cap,
+                    true,
                 )?;
                 Ok((rows, "snapshot_multi_match".to_string()))
             }
@@ -953,5 +1080,82 @@ fn filter_source(src: &Value, filter: Option<&SourceFilter>) -> Option<Value> {
             }
             Some(Value::Object(out))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn disjunctive_bm25_ranks_multi_term_coverage_and_blocks_single_fuzzy_miss_noise() {
+        let snap = PublicSnapshot {
+            meta: SnapshotMeta {
+                index: "site".into(),
+                public_fields: vec!["title".into(), "passage".into()],
+                text_fields: vec!["title".into(), "passage".into()],
+                keyword_fields: vec![],
+                vector_field: None,
+            },
+            docs: vec![
+                SnapshotDoc {
+                    doc_id: "full".into(),
+                    source: json!({"title": "SQLite WAL", "passage": "database write ahead logging durability"}),
+                    vector: None,
+                },
+                SnapshotDoc {
+                    doc_id: "partial".into(),
+                    source: json!({"title": "Storage", "passage": "write ahead recovery without full name"}),
+                    vector: None,
+                },
+                SnapshotDoc {
+                    doc_id: "noise".into(),
+                    source: json!({"title": "Kernel", "passage": "epoll scheduler ring buffer interrupts"}),
+                    vector: None,
+                },
+                SnapshotDoc {
+                    doc_id: "run".into(),
+                    source: json!({"title": "Workers", "passage": "running queries locally"}),
+                    vector: None,
+                },
+            ],
+        };
+        let mut reader = SnapshotReader::from_snapshot(snap);
+
+        // Multi-token typo query matches BOTH full and partial docs, ranking full #1.
+        let r1 = reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("databse write ahead loging".into()),
+                fuzziness: Some(Fuzziness::Auto("AUTO".into())),
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        let ids1: Vec<&str> = r1.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids1, vec!["full", "partial"]);
+
+        // Single-token typo query `runing` still resolves `running`.
+        let r2 = reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("runing".into()),
+                fuzziness: Some(Fuzziness::Auto("AUTO".into())),
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!r2.hits.is_empty());
+        assert_eq!(r2.hits[0].id, "run");
+
+        // Out-of-domain 5-word miss must NOT match `noise` via single edit-1 coincidence (`schedule` -> `scheduler`).
+        let r3 = reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("sourdough starter hydration feeding schedule".into()),
+                fuzziness: Some(Fuzziness::Auto("AUTO".into())),
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(r3.hits.is_empty(), "expected clean miss, got {:?}", r3.hits);
     }
 }
