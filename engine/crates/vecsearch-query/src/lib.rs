@@ -11,10 +11,10 @@ pub use fuzzy::{
     resolve_max_dist, tokenize_text,
 };
 pub use ranking::{
-    distance_to_score, exact_distance, exact_distance_f32, fuse_rrf, fuse_rrf_i64,
-    passes_vector_cutoff, sort_scored_ids,
+    distance_to_score, exact_distance, exact_distance_f32, exact_distance_int8, fuse_rrf,
+    fuse_rrf_i64, passes_vector_cutoff, quantize_vec_int8, sort_scored_ids,
 };
 pub use snapshot::{
     PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot, SnapshotDoc, SnapshotMeta,
-    SnapshotReader, SnapshotVectorMeta,
+    SnapshotReader, SnapshotVectorMeta, VectorQuantization,
 };

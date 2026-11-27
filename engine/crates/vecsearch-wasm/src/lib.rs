@@ -90,6 +90,34 @@ pub unsafe extern "C" fn vs_load_snapshot(ptr: *const u8, len: usize) -> u32 {
     })
 }
 
+/// Attach a split `VVEC\x01` vector sidecar (`Float32` or `Int8`) to the loaded snapshot
+/// without rebuilding postings or `FuzzyLexicon`. Returns `1` on success, `0` on error.
+///
+/// # Safety
+/// `ptr` must point to `len` valid bytes in WASM linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vs_attach_vectors(ptr: *const u8, len: usize) -> u32 {
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let Some(ref mut reader) = st.reader else {
+            let err = DslError::invalid("no snapshot loaded", "call vs_load_snapshot first");
+            st.set_error(&err);
+            return 0;
+        };
+        match reader.attach_vectors_bytes(bytes) {
+            Ok(_) => {
+                st.last_error.clear();
+                1
+            }
+            Err(e) => {
+                st.set_error(&e);
+                0
+            }
+        }
+    })
+}
+
 /// Explicitly build the SymSpell `FuzzyLexicon` in the worker and return the
 /// vocabulary term count (`0` if no snapshot loaded).
 #[unsafe(no_mangle)]

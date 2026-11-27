@@ -75,6 +75,19 @@ async function handleMessage(msg) {
       return { id, ok: true, vocabTerms, buildMs: t1 - t0 };
     }
 
+    if (type === "attach_vectors") {
+      const t0 = performance.now();
+      const vectorBytes = msg.vectorBytes instanceof Uint8Array
+        ? msg.vectorBytes
+        : new Uint8Array(msg.vectorBytes);
+      const ok = callWithBytes(wasm.vs_attach_vectors, vectorBytes);
+      const t1 = performance.now();
+      if (ok !== 1) {
+        return { id, ok: false, error: lastError(), attachMs: t1 - t0 };
+      }
+      return { id, ok: true, attachMs: t1 - t0 };
+    }
+
     if (type === "search_palette" || type === "search_dsl") {
       const t0 = performance.now();
       const payload = encoder.encode(JSON.stringify(msg.query));

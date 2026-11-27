@@ -195,3 +195,68 @@ if (fs.existsSync(benchSnapPath)) {
     await bw.close();
   }
 }
+
+// 3. Verify two-stage split snapshot + int8 vector sidecar hydration in a real Worker.
+const splitTextPath = path.join(fixtureDir, "site2500-text.vsnap");
+const splitVecPath = path.join(fixtureDir, "site2500-vec-int8.vvec");
+if (fs.existsSync(splitTextPath) && fs.existsSync(splitVecPath)) {
+  const textBytes = fs.readFileSync(splitTextPath);
+  const vecBytes = fs.readFileSync(splitVecPath);
+  const textGzip = zlib.gzipSync(textBytes, { level: 9 }).length;
+  const vecGzip = zlib.gzipSync(vecBytes, { level: 9 }).length;
+  const sw = startWorker();
+  try {
+    const sInit = await sw.call({
+      type: "init",
+      wasmBytes,
+      snapshotBytes: textBytes,
+    });
+    assert.equal(sInit.ok, true);
+
+    const qVec = Array.from({ length: 64 }, (_, i) => (i === 0 ? 1.0 : 0.0));
+    // Stage 1 (vectors pending): hybrid query degrades seamlessly to fuzzy BM25!
+    const pre = await sw.call({
+      type: "search_palette",
+      query: { query_text: "runing", query_vector: qVec, fuzziness: "AUTO", size: 5 },
+    });
+    assert.equal(pre.ok, true);
+    assert.equal(pre.response.vectors_loaded, false);
+    assert.equal(pre.response.mode, "snapshot_symspell_bm25_vectors_pending");
+    assert.ok(pre.response.hits.length > 0);
+
+    // Stage 2: attach int8 vector sidecar in place without rebuilding lexicon.
+    const att = await sw.call({ type: "attach_vectors", vectorBytes: vecBytes });
+    assert.equal(att.ok, true);
+
+    const post = await sw.call({
+      type: "search_palette",
+      query: { query_text: "runing", query_vector: qVec, fuzziness: "AUTO", min_similarity: 0.2, size: 5 },
+    });
+    assert.equal(post.ok, true);
+    assert.equal(post.response.vectors_loaded, true);
+    assert.equal(post.response.lexicon_built_on_call, false);
+    assert.equal(post.response.mode, "snapshot_hybrid_rrf");
+    assert.ok(post.response.hits.length > 0);
+
+    const times = [];
+    for (let i = 0; i < 50; i++) {
+      const r = await sw.call({
+        type: "search_palette",
+        query: { query_text: "runing", query_vector: qVec, fuzziness: "AUTO", min_similarity: 0.2, size: 10 },
+      });
+      assert.equal(r.ok, true);
+      times.push(r.elapsedMs);
+    }
+    times.sort((a, b) => a - b);
+
+    console.log(
+      `SPLIT+INT8 WORKER PASS (2,500 docs × 64-dim int8): ` +
+        `text=${(textBytes.length / 1024).toFixed(1)} KiB (${(textGzip / 1024).toFixed(1)} KiB gzip) + ` +
+        `vecInt8=${(vecBytes.length / 1024).toFixed(1)} KiB (${(vecGzip / 1024).toFixed(1)} KiB gzip) | ` +
+        `stage1Init=${sInit.totalInitMs.toFixed(2)}ms | stage2Attach=${att.attachMs.toFixed(2)}ms | ` +
+        `warmInt8Hybrid p50=${percentile(times, 0.5).toFixed(3)}ms p95=${percentile(times, 0.95).toFixed(3)}ms`,
+    );
+  } finally {
+    await sw.close();
+  }
+}

@@ -303,6 +303,11 @@ fn main() {
         )
         .unwrap();
     std::fs::write(out_dir.join("site2500.vsnap"), snap2500.to_bytes().unwrap()).unwrap();
+    let (split_text, split_int8) = snap2500
+        .to_split_bytes(vecsearch_core::VectorQuantization::Int8)
+        .unwrap();
+    std::fs::write(out_dir.join("site2500-text.vsnap"), &split_text).unwrap();
+    std::fs::write(out_dir.join("site2500-vec-int8.vvec"), &split_int8).unwrap();
 
     let _ = std::fs::remove_dir_all(&db_dir);
     println!("Exported worker fixtures to {}", out_dir.display());

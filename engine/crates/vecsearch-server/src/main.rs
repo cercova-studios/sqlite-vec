@@ -26,7 +26,7 @@ commands:
   search <index> [query-json|-] [--full] [--fields a,b]
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
-  export-snapshot <index> --fields a,b --out FILE [--vector-field F] [--no-vectors]  Export immutable public .vsnap";
+  export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
 
 fn read_arg_or_stdin(arg: Option<String>) -> Result<String, DslError> {
     match arg.as_deref() {
@@ -398,6 +398,8 @@ async fn run() -> Result<i32, DslError> {
             })?;
             let mut fields: Vec<String> = Vec::new();
             let mut out_path: Option<PathBuf> = None;
+            let mut vectors_out: Option<PathBuf> = None;
+            let mut quantize = vecsearch_core::VectorQuantization::Float32;
             let mut vector_field: Option<String> = None;
             let mut include_vectors = true;
             while let Some(flag) = args.next() {
@@ -421,6 +423,33 @@ async fn run() -> Result<i32, DslError> {
                         })?;
                         out_path = Some(PathBuf::from(p));
                     }
+                    "--vectors-out" => {
+                        let p = args.next().ok_or_else(|| {
+                            DslError::invalid(
+                                "--vectors-out requires a file path",
+                                "pass --vectors-out site-vec.vvec",
+                            )
+                        })?;
+                        vectors_out = Some(PathBuf::from(p));
+                    }
+                    "--quantize" => {
+                        let q = args.next().ok_or_else(|| {
+                            DslError::invalid(
+                                "--quantize requires f32 or int8",
+                                "pass --quantize int8 or --quantize f32",
+                            )
+                        })?;
+                        quantize = match q.as_str() {
+                            "f32" | "float32" => vecsearch_core::VectorQuantization::Float32,
+                            "int8" | "i8" => vecsearch_core::VectorQuantization::Int8,
+                            _ => {
+                                return Err(DslError::invalid(
+                                    format!("invalid --quantize '{q}'"),
+                                    "use --quantize f32 or --quantize int8",
+                                ));
+                            }
+                        };
+                    }
                     "--vector-field" => {
                         vector_field = Some(args.next().ok_or_else(|| {
                             DslError::invalid(
@@ -433,7 +462,7 @@ async fn run() -> Result<i32, DslError> {
                     _ => {
                         return Err(DslError::invalid(
                             format!("unknown export-snapshot flag '{flag}'"),
-                            "supported flags: --fields, --out, --vector-field, --no-vectors",
+                            "supported flags: --fields, --out, --vectors-out, --quantize, --vector-field, --no-vectors",
                         ));
                     }
                 }
@@ -450,31 +479,68 @@ async fn run() -> Result<i32, DslError> {
                 include_vectors,
             };
             let snap = engine.export_public_snapshot(&index, &opts)?;
-            let bytes = snap.to_bytes()?;
-            std::fs::write(&out_path, &bytes).map_err(|e| DslError::Storage {
-                reason: format!("write snapshot {}: {e}", out_path.display()),
-            })?;
-            if format == OutputFormat::Json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "index": index,
-                        "out": out_path,
-                        "docs": snap.docs.len(),
-                        "bytes": bytes.len(),
-                        "public_fields": snap.meta.public_fields,
-                        "vector_field": snap.meta.vector_field.as_ref().map(|v| &v.name),
-                    })
-                );
+            if let Some(vec_path) = vectors_out {
+                let (text_bytes, vec_bytes) = snap.to_split_bytes(quantize)?;
+                std::fs::write(&out_path, &text_bytes).map_err(|e| DslError::Storage {
+                    reason: format!("write text snapshot {}: {e}", out_path.display()),
+                })?;
+                std::fs::write(&vec_path, &vec_bytes).map_err(|e| DslError::Storage {
+                    reason: format!("write vector sidecar {}: {e}", vec_path.display()),
+                })?;
+                if format == OutputFormat::Json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "index": index,
+                            "out": out_path,
+                            "vectors_out": vec_path,
+                            "quantize": quantize,
+                            "docs": snap.docs.len(),
+                            "text_bytes": text_bytes.len(),
+                            "vector_bytes": vec_bytes.len(),
+                            "public_fields": snap.meta.public_fields,
+                        })
+                    );
+                } else {
+                    println!(
+                        "snapshot:\n  index: {}\n  out: {}\n  vectors_out: {}\n  quantize: {:?}\n  docs: {}\n  text_bytes: {}\n  vector_bytes: {}\n  public_fields: {}",
+                        index,
+                        out_path.display(),
+                        vec_path.display(),
+                        quantize,
+                        snap.docs.len(),
+                        text_bytes.len(),
+                        vec_bytes.len(),
+                        snap.meta.public_fields.join(",")
+                    );
+                }
             } else {
-                println!(
-                    "snapshot:\n  index: {}\n  out: {}\n  docs: {}\n  bytes: {}\n  public_fields: {}",
-                    index,
-                    out_path.display(),
-                    snap.docs.len(),
-                    bytes.len(),
-                    snap.meta.public_fields.join(",")
-                );
+                let bytes = snap.to_bytes()?;
+                std::fs::write(&out_path, &bytes).map_err(|e| DslError::Storage {
+                    reason: format!("write snapshot {}: {e}", out_path.display()),
+                })?;
+                if format == OutputFormat::Json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "index": index,
+                            "out": out_path,
+                            "docs": snap.docs.len(),
+                            "bytes": bytes.len(),
+                            "public_fields": snap.meta.public_fields,
+                            "vector_field": snap.meta.vector_field.as_ref().map(|v| &v.name),
+                        })
+                    );
+                } else {
+                    println!(
+                        "snapshot:\n  index: {}\n  out: {}\n  docs: {}\n  bytes: {}\n  public_fields: {}",
+                        index,
+                        out_path.display(),
+                        snap.docs.len(),
+                        bytes.len(),
+                        snap.meta.public_fields.join(",")
+                    );
+                }
             }
             Ok(0)
         }

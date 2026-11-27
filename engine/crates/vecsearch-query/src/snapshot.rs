@@ -1,6 +1,7 @@
 use crate::fuzzy::{FuzzyLexicon, damerau_levenshtein, expand_query_tokens, tokenize_text};
 use crate::ranking::{
-    distance_to_score, exact_distance_f32, fuse_rrf, passes_vector_cutoff, sort_scored_ids,
+    distance_to_score, exact_distance_f32, exact_distance_int8, fuse_rrf, passes_vector_cutoff,
+    quantize_vec_int8, sort_scored_ids,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,6 +12,14 @@ use vecsearch_dsl::{
 };
 
 const MAGIC: &[u8; 5] = b"VSNP\x01";
+const VEC_MAGIC: &[u8; 5] = b"VVEC\x01";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VectorQuantization {
+    Float32,
+    Int8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnapshotVectorMeta {
@@ -98,6 +107,83 @@ impl PublicSnapshot {
             }
         }
         Ok(buf)
+    }
+
+    /// Two-stage split serialization for mobile-first progressive loading:
+    /// - `text_vsnap`: standard `VSNP\x01` snapshot with inline vectors stripped (~30-80 KiB gzip
+    ///   for 1,000 docs) so exact and fuzzy search work immediately.
+    /// - `vec_vvec`: compact `VVEC\x01` sidecar storing vectors as `Float32` or symmetric `Int8`
+    ///   (~4x smaller) to stream in the background and attach via `SnapshotReader::attach_vectors_bytes`.
+    pub fn to_split_bytes(&self, quant: VectorQuantization) -> Result<(Vec<u8>, Vec<u8>), DslError> {
+        let Some(ref vmeta) = self.meta.vector_field else {
+            return Err(DslError::invalid(
+                "cannot split snapshot without a vector_field",
+                "export with a mapped knn_vector field or use single-file to_bytes()",
+            ));
+        };
+        let text_only = PublicSnapshot {
+            meta: self.meta.clone(),
+            docs: self
+                .docs
+                .iter()
+                .map(|d| SnapshotDoc {
+                    doc_id: d.doc_id.clone(),
+                    source: d.source.clone(),
+                    vector: None,
+                })
+                .collect(),
+        };
+        let text_bytes = text_only.to_bytes()?;
+
+        let dim = vmeta.dim;
+        let q_tag: u8 = match quant {
+            VectorQuantization::Float32 => 0,
+            VectorQuantization::Int8 => 1,
+        };
+        let per_doc = match quant {
+            VectorQuantization::Float32 => 1 + dim * 4,
+            VectorQuantization::Int8 => 1 + 4 + dim,
+        };
+        let mut vbuf = Vec::with_capacity(VEC_MAGIC.len() + 9 + self.docs.len() * per_doc);
+        vbuf.extend_from_slice(VEC_MAGIC);
+        vbuf.push(q_tag);
+        vbuf.extend_from_slice(&(dim as u32).to_le_bytes());
+        vbuf.extend_from_slice(&(self.docs.len() as u32).to_le_bytes());
+        for d in &self.docs {
+            match &d.vector {
+                None => vbuf.push(0u8),
+                Some(v) => {
+                    if v.len() != dim {
+                        return Err(DslError::SpaceMismatch {
+                            reason: format!(
+                                "snapshot doc '{}' vector has {} dims, expected {}",
+                                d.doc_id,
+                                v.len(),
+                                dim
+                            ),
+                            hint: "ensure all exported vectors match the snapshot vector dimension"
+                                .into(),
+                        });
+                    }
+                    vbuf.push(1u8);
+                    match quant {
+                        VectorQuantization::Float32 => {
+                            for &f in v {
+                                vbuf.extend_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                        VectorQuantization::Int8 => {
+                            let (scale, q) = quantize_vec_int8(v);
+                            vbuf.extend_from_slice(&scale.to_le_bytes());
+                            for b in q {
+                                vbuf.push(b as u8);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok((text_bytes, vbuf))
     }
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self, DslError> {
@@ -258,8 +344,39 @@ pub struct PaletteResponse {
     pub total: usize,
     pub mode: String,
     pub lexicon_built_on_call: bool,
+    pub vectors_loaded: bool,
     pub vocab_terms: usize,
     pub hits: Vec<PaletteHit>,
+}
+
+enum VectorStorage {
+    Empty,
+    Float32(Vec<Option<Vec<f32>>>),
+    Int8(Vec<Option<(f32, Vec<i8>)>>),
+}
+
+impl VectorStorage {
+    fn has_any(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Float32(v) => v.iter().any(Option::is_some),
+            Self::Int8(v) => v.iter().any(Option::is_some),
+        }
+    }
+
+    fn distance_at(&self, idx: usize, query: &[f32], metric: VectorMetric) -> Option<f64> {
+        match self {
+            Self::Empty => None,
+            Self::Float32(v) => v
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|dv| exact_distance_f32(query, dv, metric) as f64),
+            Self::Int8(v) => v
+                .get(idx)
+                .and_then(Option::as_ref)
+                .map(|(scale, q)| exact_distance_int8(query, q, *scale, metric) as f64),
+        }
+    }
 }
 
 /// Pure-Rust read-only query engine over an immutable `PublicSnapshot`.
@@ -267,6 +384,7 @@ pub struct PaletteResponse {
 pub struct SnapshotReader {
     meta: SnapshotMeta,
     docs: Vec<SnapshotDoc>,
+    vectors: VectorStorage,
     id_to_idx: HashMap<String, usize>,
     /// Per-text-field inverted index: field -> term -> Vec<(doc_idx, term_freq)>.
     postings: BTreeMap<String, BTreeMap<String, Vec<(usize, u32)>>>,
@@ -280,7 +398,7 @@ pub struct SnapshotReader {
 }
 
 impl SnapshotReader {
-    pub fn from_snapshot(snapshot: PublicSnapshot) -> Self {
+    pub fn from_snapshot(mut snapshot: PublicSnapshot) -> Self {
         let mut id_to_idx = HashMap::with_capacity(snapshot.docs.len());
         let mut postings: BTreeMap<String, BTreeMap<String, Vec<(usize, u32)>>> = BTreeMap::new();
         let mut doc_lens: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -291,8 +409,16 @@ impl SnapshotReader {
             doc_lens.insert(tf.clone(), vec![0u32; snapshot.docs.len()]);
         }
 
-        for (idx, doc) in snapshot.docs.iter().enumerate() {
+        let mut f32_vecs: Vec<Option<Vec<f32>>> = Vec::with_capacity(snapshot.docs.len());
+        let mut any_vec = false;
+
+        for (idx, doc) in snapshot.docs.iter_mut().enumerate() {
             id_to_idx.insert(doc.doc_id.clone(), idx);
+            let taken_vec = doc.vector.take();
+            if taken_vec.is_some() {
+                any_vec = true;
+            }
+            f32_vecs.push(taken_vec);
             let mut doc_seen_terms: HashSet<String> = HashSet::new();
             if let Some(obj) = doc.source.as_object() {
                 for tf in &snapshot.meta.text_fields {
@@ -325,9 +451,15 @@ impl SnapshotReader {
         }
 
         let vocab: Vec<(String, u64)> = global_df.into_iter().collect();
+        let vectors = if any_vec {
+            VectorStorage::Float32(f32_vecs)
+        } else {
+            VectorStorage::Empty
+        };
         Self {
             meta: snapshot.meta,
             docs: snapshot.docs,
+            vectors,
             id_to_idx,
             postings,
             doc_lens,
@@ -339,6 +471,90 @@ impl SnapshotReader {
 
     pub fn from_bytes(raw: &[u8]) -> Result<Self, DslError> {
         Ok(Self::from_snapshot(PublicSnapshot::from_bytes(raw)?))
+    }
+
+    /// Attach a split `VVEC\x01` sidecar (`Float32` or `Int8`) in place without
+    /// rebuilding postings or `FuzzyLexicon`. Returns the count of loaded vectors.
+    pub fn attach_vectors_bytes(&mut self, raw: &[u8]) -> Result<usize, DslError> {
+        let Some(ref vmeta) = self.meta.vector_field else {
+            return Err(DslError::invalid(
+                "snapshot metadata has no vector_field",
+                "export the text snapshot with a mapped knn_vector field before attaching vectors",
+            ));
+        };
+        if raw.len() < VEC_MAGIC.len() + 9 || &raw[..VEC_MAGIC.len()] != VEC_MAGIC {
+            return Err(DslError::Storage {
+                reason: "invalid vector sidecar magic header (expected VVEC\\x01)".into(),
+            });
+        }
+        let mut pos = VEC_MAGIC.len();
+        let q_tag = raw[pos];
+        pos += 1;
+        let dim = read_u32(raw, &mut pos)? as usize;
+        let doc_count = read_u32(raw, &mut pos)? as usize;
+        if dim != vmeta.dim {
+            return Err(DslError::SpaceMismatch {
+                reason: format!("vector sidecar dim {dim} != snapshot dim {}", vmeta.dim),
+                hint: "attach the vector sidecar exported alongside this snapshot".into(),
+            });
+        }
+        if doc_count != self.docs.len() {
+            return Err(DslError::Storage {
+                reason: format!(
+                    "vector sidecar doc_count {doc_count} != snapshot doc_count {}",
+                    self.docs.len()
+                ),
+            });
+        }
+
+        let mut loaded = 0usize;
+        match q_tag {
+            0 => {
+                let mut entries = Vec::with_capacity(doc_count);
+                for _ in 0..doc_count {
+                    let present = *read_slice(raw, &mut pos, 1)?.first().unwrap();
+                    if present == 0 {
+                        entries.push(None);
+                    } else {
+                        let slice = read_slice(raw, &mut pos, dim * 4)?;
+                        let mut v = Vec::with_capacity(dim);
+                        for chunk in slice.chunks_exact(4) {
+                            v.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+                        }
+                        loaded += 1;
+                        entries.push(Some(v));
+                    }
+                }
+                self.vectors = VectorStorage::Float32(entries);
+            }
+            1 => {
+                let mut entries = Vec::with_capacity(doc_count);
+                for _ in 0..doc_count {
+                    let present = *read_slice(raw, &mut pos, 1)?.first().unwrap();
+                    if present == 0 {
+                        entries.push(None);
+                    } else {
+                        let scale_b = read_slice(raw, &mut pos, 4)?;
+                        let scale = f32::from_le_bytes(scale_b.try_into().unwrap());
+                        let qslice = read_slice(raw, &mut pos, dim)?;
+                        let q: Vec<i8> = qslice.iter().map(|&b| b as i8).collect();
+                        loaded += 1;
+                        entries.push(Some((scale, q)));
+                    }
+                }
+                self.vectors = VectorStorage::Int8(entries);
+            }
+            other => {
+                return Err(DslError::Storage {
+                    reason: format!("unsupported vector sidecar quantization tag {other}"),
+                });
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub fn has_vectors(&self) -> bool {
+        self.vectors.has_any()
     }
 
     pub fn meta(&self) -> &SnapshotMeta {
@@ -682,10 +898,9 @@ impl SnapshotReader {
             if allowed.is_some_and(|a| !a.contains(&idx)) {
                 continue;
             }
-            let Some(ref dv) = doc.vector else {
+            let Some(dist) = self.vectors.distance_at(idx, query_vec, vmeta.metric) else {
                 continue;
             };
-            let dist = exact_distance_f32(query_vec, dv, vmeta.metric) as f64;
             if passes_vector_cutoff(dist, vmeta.metric, max_distance, min_similarity) {
                 scored.push((doc.doc_id.clone(), dist));
             }
@@ -714,16 +929,18 @@ impl SnapshotReader {
                 total: 0,
                 mode: "empty".to_string(),
                 lexicon_built_on_call: false,
+                vectors_loaded: self.has_vectors(),
                 vocab_terms: self.vocab.len(),
                 hits: Vec::new(),
             });
         }
 
+        let vectors_ready = self.has_vectors();
         let mut lexicon_built_on_call = false;
         let mut distances: HashMap<String, f64> = HashMap::new();
 
-        let (ranked, mode) = match (has_text, has_vec) {
-            (true, false) => {
+        let (ranked, mode) = match (has_text, has_vec, vectors_ready) {
+            (true, false, _) => {
                 let (rows, built) = self.eval_text_bm25(
                     q.query_text.as_deref().unwrap_or(""),
                     q.text_fields.as_deref(),
@@ -740,7 +957,34 @@ impl SnapshotReader {
                 };
                 (rows, mode.to_string())
             }
-            (false, true) => {
+            (true, true, false) => {
+                // Progressive split-snapshot fallback: serve lexical/fuzzy immediately while vectors stream.
+                let (rows, built) = self.eval_text_bm25(
+                    q.query_text.as_deref().unwrap_or(""),
+                    q.text_fields.as_deref(),
+                    q.fuzziness.as_ref(),
+                    allowed.as_ref(),
+                    cap,
+                    q.match_all_terms,
+                )?;
+                lexicon_built_on_call = built;
+                let mode = if q.fuzziness.is_some() {
+                    "snapshot_symspell_bm25_vectors_pending"
+                } else {
+                    "snapshot_bm25_vectors_pending"
+                };
+                (rows, mode.to_string())
+            }
+            (false, true, false) => {
+                if self.meta.vector_field.is_none() {
+                    return Err(DslError::invalid(
+                        "snapshot has no vector field",
+                        "export the snapshot with a mapped knn_vector field",
+                    ));
+                }
+                (Vec::new(), "vectors_pending".to_string())
+            }
+            (false, true, true) => {
                 let vrows = self.eval_vector_knn(
                     q.vector_field.as_deref(),
                     q.query_vector.as_deref().unwrap_or(&[]),
@@ -756,7 +1000,7 @@ impl SnapshotReader {
                 }
                 (rows, "snapshot_vector_exact".to_string())
             }
-            (true, true) => {
+            (true, true, true) => {
                 let (lex_rows, built) = self.eval_text_bm25(
                     q.query_text.as_deref().unwrap_or(""),
                     q.text_fields.as_deref(),
@@ -782,7 +1026,7 @@ impl SnapshotReader {
                 let fused = fuse_rrf(&[lex_rows, vec_rows], q.rrf_k, q.weights.as_deref());
                 (fused, "snapshot_hybrid_rrf".to_string())
             }
-            (false, false) => unreachable!(),
+            (false, false, _) => unreachable!(),
         };
 
         let total = ranked.len();
@@ -804,6 +1048,7 @@ impl SnapshotReader {
             total,
             mode,
             lexicon_built_on_call,
+            vectors_loaded: vectors_ready,
             vocab_terms: self.vocab.len(),
             hits,
         })
@@ -1157,5 +1402,114 @@ mod tests {
             })
             .unwrap();
         assert!(r3.hits.is_empty(), "expected clean miss, got {:?}", r3.hits);
+    }
+
+    #[test]
+    fn split_int8_snapshot_progressive_hydration_and_cosine_accuracy() {
+        // Deterministic pseudo-random unit 384-dim vectors to verify int8 cosine drift < 0.005.
+        let make_unit_vec = |seed: u64| -> Vec<f32> {
+            let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut v = Vec::with_capacity(384);
+            let mut norm_sq = 0.0f64;
+            for _ in 0..384 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let f = (((x >> 33) as i32) as f32) / (i32::MAX as f32);
+                norm_sq += (f as f64) * (f as f64);
+                v.push(f);
+            }
+            let inv = 1.0 / norm_sq.sqrt();
+            v.into_iter().map(|c| (c as f64 * inv) as f32).collect()
+        };
+
+        let mut docs = Vec::with_capacity(32);
+        for i in 0..32usize {
+            docs.push(SnapshotDoc {
+                doc_id: format!("doc-{i:02}"),
+                source: json!({
+                    "title": format!("Document {i}"),
+                    "passage": if i == 5 { "running sqlite wasm worker" } else { "general archive notes" }
+                }),
+                vector: Some(make_unit_vec((i + 1) as u64)),
+            });
+        }
+        let query_vec = docs[5].vector.clone().unwrap();
+        let snap = PublicSnapshot {
+            meta: SnapshotMeta {
+                index: "split".into(),
+                public_fields: vec!["title".into(), "passage".into()],
+                text_fields: vec!["title".into(), "passage".into()],
+                keyword_fields: vec![],
+                vector_field: Some(SnapshotVectorMeta {
+                    name: "emb".into(),
+                    dim: 384,
+                    metric: VectorMetric::Cosine,
+                    model_id: None,
+                    model_rev: None,
+                }),
+            },
+            docs,
+        };
+
+        let f32_bytes = snap.to_bytes().unwrap();
+        let (text_bytes, int8_vec_bytes) = snap.to_split_bytes(VectorQuantization::Int8).unwrap();
+        assert!(
+            text_bytes.len() * 5 < f32_bytes.len(),
+            "text snapshot {} should be much smaller than f32 snapshot {}",
+            text_bytes.len(),
+            f32_bytes.len()
+        );
+        assert!(
+            int8_vec_bytes.len() * 3 < f32_bytes.len(),
+            "int8 sidecar {} should be >3x smaller than f32 snapshot {}",
+            int8_vec_bytes.len(),
+            f32_bytes.len()
+        );
+
+        let mut f32_reader = SnapshotReader::from_bytes(&f32_bytes).unwrap();
+        let mut split_reader = SnapshotReader::from_bytes(&text_bytes).unwrap();
+        assert!(!split_reader.has_vectors());
+
+        // Stage 1 (before vectors arrive): hybrid query degrades cleanly to fuzzy BM25!
+        let pre = split_reader
+            .search_palette(&PaletteQuery {
+                query_text: Some("runing".into()),
+                query_vector: Some(query_vec.clone()),
+                fuzziness: Some(Fuzziness::Auto("AUTO".into())),
+                size: 5,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!pre.vectors_loaded);
+        assert_eq!(pre.mode, "snapshot_symspell_bm25_vectors_pending");
+        assert_eq!(pre.hits[0].id, "doc-05");
+
+        // Stage 2: attach int8 sidecar without rebuilding lexicon.
+        let loaded = split_reader.attach_vectors_bytes(&int8_vec_bytes).unwrap();
+        assert_eq!(loaded, 32);
+        assert!(split_reader.has_vectors());
+        assert!(split_reader.lexicon_built());
+
+        let qv = PaletteQuery {
+            query_vector: Some(query_vec),
+            size: 10,
+            ..Default::default()
+        };
+        let f32_res = f32_reader.search_palette(&qv).unwrap();
+        let i8_res = split_reader.search_palette(&qv).unwrap();
+        assert!(i8_res.vectors_loaded);
+        assert_eq!(i8_res.hits[0].id, "doc-05");
+        assert_eq!(f32_res.hits[0].id, "doc-05");
+        // Verify cosine distance drift between f32 and int8 is tiny (< 0.005).
+        let f32_map: HashMap<&str, f64> = f32_res
+            .hits
+            .iter()
+            .map(|h| (h.id.as_str(), h.distance.unwrap()))
+            .collect();
+        for h in &i8_res.hits {
+            if let Some(&d_f32) = f32_map.get(h.id.as_str()) {
+                let drift = (h.distance.unwrap() - d_f32).abs();
+                assert!(drift < 0.005, "int8 cosine drift {drift} too large on {}", h.id);
+            }
+        }
     }
 }

@@ -91,6 +91,70 @@ pub fn exact_distance(a: &[f32], b_bytes: &[u8], metric: VectorMetric) -> f32 {
     }
 }
 
+/// Symmetric per-vector scalar int8 quantization (`scale = max(|v|) / 127.0`).
+/// Shrinks 384-dim float32 vectors ~4x (1,536 B -> 388 B) with tiny cosine drift.
+pub fn quantize_vec_int8(v: &[f32]) -> (f32, Vec<i8>) {
+    let max_abs = v.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return (0.0, vec![0i8; v.len()]);
+    }
+    let scale = max_abs / 127.0;
+    let inv = 127.0 / max_abs;
+    let q = v
+        .iter()
+        .map(|&x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .collect();
+    (scale, q)
+}
+
+/// Exact distance from a float32 query slice to a symmetric-int8 quantized vector
+/// `(scale, q_bytes)` without allocating a temporary float32 vector.
+pub fn exact_distance_int8(a: &[f32], q: &[i8], scale: f32, metric: VectorMetric) -> f32 {
+    if a.len() != q.len() {
+        return f32::MAX;
+    }
+    let sf = scale as f64;
+    match metric {
+        VectorMetric::Cosine => {
+            if sf == 0.0 {
+                return 1.0;
+            }
+            // Positive scalar `sf` cancels from dot / (||a|| * ||sf*q||).
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nq = 0.0f64;
+            for (&av, &qv) in a.iter().zip(q.iter()) {
+                let af = av as f64;
+                let qf = qv as f64;
+                dot += af * qf;
+                na += af * af;
+                nq += qf * qf;
+            }
+            let denom = (na * nq).sqrt();
+            if denom == 0.0 {
+                1.0
+            } else {
+                (1.0 - dot / denom).max(0.0) as f32
+            }
+        }
+        VectorMetric::L2 => {
+            let mut sum = 0.0f64;
+            for (&av, &qv) in a.iter().zip(q.iter()) {
+                let diff = (av as f64) - (qv as f64) * sf;
+                sum += diff * diff;
+            }
+            sum.sqrt() as f32
+        }
+        VectorMetric::InnerProduct => {
+            let mut dot = 0.0f64;
+            for (&av, &qv) in a.iter().zip(q.iter()) {
+                dot += (av as f64) * (qv as f64) * sf;
+            }
+            (-dot) as f32
+        }
+    }
+}
+
 /// Monotonic distance-to-score mapping shared across native `vec0` and WASM snapshots.
 pub fn distance_to_score(distance: f64) -> f64 {
     1.0 / (1.0 + distance.max(0.0))

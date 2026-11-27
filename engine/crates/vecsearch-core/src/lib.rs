@@ -18,5 +18,5 @@ pub use tiering::{ColdSegmentDoc, ColdSegmentStats, ColdSegmentStore, LocalColdS
 pub use transport::{BinaryDocOp, ShardTransport};
 pub use vecsearch_query::{
     PaletteHit, PaletteQuery, PaletteResponse, PublicSnapshot, SnapshotDoc, SnapshotMeta,
-    SnapshotReader, SnapshotVectorMeta,
+    SnapshotReader, SnapshotVectorMeta, VectorQuantization,
 };
