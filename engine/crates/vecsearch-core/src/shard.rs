@@ -1998,8 +1998,8 @@ impl LocalShard {
             let mut seg_stmt = conn
                 .prepare("SELECT segment_id FROM _cold_segments ORDER BY segment_id")
                 .map_err(map_sqlite_err)?;
-            let seg_ids: Vec<u64> = seg_stmt
-                .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))
+            let seg_ids: Vec<i64> = seg_stmt
+                .query_map([], |r| r.get(0))
                 .map_err(map_sqlite_err)?
                 .collect::<Result<_, _>>()
                 .map_err(map_sqlite_err)?;
@@ -2007,19 +2007,31 @@ impl LocalShard {
 
             if !seg_ids.is_empty() {
                 let mut tomb_stmt = conn
-                    .prepare("SELECT rowid FROM _cold_tombstones")
+                    .prepare(
+                        "SELECT t.rowid, d.segment_id FROM _cold_tombstones t
+                         LEFT JOIN _docs_tier d ON d.rowid = t.rowid",
+                    )
                     .map_err(map_sqlite_err)?;
-                let tombstones: HashSet<i64> = tomb_stmt
-                    .query_map([], |r| r.get::<_, i64>(0))
-                    .map_err(map_sqlite_err)?
-                    .collect::<Result<_, _>>()
-                    .map_err(map_sqlite_err)?;
-                drop(tomb_stmt);
+                let mut tombstones = HashSet::new();
+                let mut resealed = HashMap::<i64, Vec<i64>>::new();
+                let mut rows = tomb_stmt.query([]).map_err(map_sqlite_err)?;
+                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+                    let rowid = row.get(0).map_err(map_sqlite_err)?;
+                    tombstones.insert(rowid);
+                    if let Some(owner) = row.get(1).map_err(map_sqlite_err)? {
+                        resealed.entry(owner).or_default().push(rowid);
+                    }
+                }
 
                 let mut merged: HashMap<i64, f64> = hot_res.0.into_iter().collect();
                 for seg_id in seg_ids {
+                    // A resealed row is visible only in its current segment in this snapshot.
+                    let live_here = resealed.remove(&seg_id).unwrap_or_default();
+                    for rowid in &live_here {
+                        tombstones.remove(rowid);
+                    }
                     let cold_hits = cold_store.search_knn(
-                        seg_id,
+                        seg_id as u64,
                         &knn.field,
                         &knn.vector,
                         meta.metric,
@@ -2027,6 +2039,7 @@ impl LocalShard {
                         combined_filter.as_ref(),
                         &tombstones,
                     )?;
+                    tombstones.extend(live_here);
                     hot_res.3 += cold_hits.len() as u64;
                     for (rid, score) in cold_hits {
                         merged.entry(rid).or_insert(score);
@@ -4127,12 +4140,18 @@ mod tests {
         assert!(resp_hf.aggregations.contains_key("cats"));
         assert!(resp_hf.aggregations.contains_key("prices"));
 
+        // Re-seal the updated vector alongside the ten new documents.
+        assert_eq!(engine.optimize("archive", false).unwrap().sealed_docs, 11);
+
         // 5. Simulate an uncommitted crash-orphan cold segment file and reopen Engine.
         let orphan_path = dir.path().join("archive.db.cold").join("seg-00000099.vseg");
         std::fs::write(&orphan_path, b"CORRUPT_ORPHAN_CRASH_BYTES").unwrap();
         drop(engine);
 
         let reopened = Engine::open(dir.path()).unwrap();
+        let resealed = reopened.search("archive", &knn_updated, None).unwrap();
+        assert_eq!(resealed.hits.hits[0].id, "c0");
+        assert_eq!(resealed.hits.hits[0].score, Some(1.0));
         let resp_after = reopened.search("archive", &knn_cold, None).unwrap();
         assert_eq!(resp_after.hits.hits[0].id, "c2");
         assert!(resp_after.hits.hits.iter().all(|h| h.id != "c1"));
