@@ -1,0 +1,23 @@
+engine/crates/vecsearch-core/src/transport.rs
+  s_08444f4ea799a8::t_cf8f1cbb67017f 1-2,4,6-17,20,27-32
+engine/crates/vecsearch-dsl/src/mapping.rs
+  s_08444f4ea799a8::t_5712889d7b3c38 82-85,104-105
+engine/crates/vecsearch-dsl/src/query.rs
+  s_08444f4ea799a8::t_349fcaa7c220ed 496-497,515
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e3c1acc5d6e2c7e5db7e3424476c9a8554eb6ba3",
+  "prompts": {},
+  "sessions": {
+    "s_08444f4ea799a8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b11-496e-74d3-b6fa-a5a1ad0d7cd1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

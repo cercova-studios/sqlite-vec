@@ -1,0 +1,104 @@
+examples/wasm/README.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 7,9
+  s_08444f4ea799a8::t_52fd693675adb2 8
+docs/local-bundle.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 16
+engine/scripts/pre-commit
+  s_08444f4ea799a8::t_90965914f0e265 44-45,48
+.github/workflows/fuzz.yaml
+  s_08444f4ea799a8::t_90965914f0e265 30-32,39,83-85,92,133-135,144
+bindings/rust/README.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 14,64
+justfile
+  s_4be11b94229cdf::t_e4d27a4f60ee06 3,10,12-14,16,18-20,22-23,31,35,37-38,40-41,43,53,55-56,70
+  s_4be11b94229cdf::t_4b9499f0a4402b 44,46-47,49,63,67
+  s_4be11b94229cdf::t_8ac33b046d2f59 71
+  s_4be11b94229cdf::t_89cc2aae315fe5 1-2,4-9,11,15,17,21,24-30,32-34,36,39,42,45,48,50-52,54,57-62,64-66,68-69,72-133
+scripts/local_bundle.py
+  s_08444f4ea799a8::t_03b2831e251c89 66,104,113,130-136
+tests/packaging.py
+  s_4be11b94229cdf::t_545062c7b09a51 65,67,155-166
+  s_4be11b94229cdf::t_8ac33b046d2f59 53-57,66,81-90,93-102,105-113,126-128,131,136,141-149,170
+  s_4be11b94229cdf::t_0b6dbef6cb92cb 167
+scripts/build_wasm.py
+  s_08444f4ea799a8::t_03b2831e251c89 1-20,22-51
+  s_4be11b94229cdf::t_f32182b814daf7 21
+tests/test-bootstrap.py
+  s_4be11b94229cdf::t_8ac33b046d2f59 25,48,64,66-74,80,87,95,100,103,106,164,167
+scripts/test-minimum.sh
+  s_08444f4ea799a8::t_03b2831e251c89 1-18
+tests/test-hybrid.py
+  s_08444f4ea799a8::t_90965914f0e265 3,22
+examples/sqlite3-cli/README.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 5
+tests/bundle.py
+  s_4be11b94229cdf::t_8ac33b046d2f59 78-79,84-85
+lance/build.rs
+  s_08444f4ea799a8::t_90965914f0e265 24,48
+lance/README.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 139-140,143
+docs/agent-onboarding.md
+  s_08444f4ea799a8::t_34c06dfe5eb005 12,27,43,55,62-64,100-103,106-108,110-111,114,117-119,121-123,126-129,136-139
+  s_08444f4ea799a8::t_009b370a235615 140
+scripts/run-fuzz.sh
+  s_08444f4ea799a8::t_03b2831e251c89 1-20
+ARCHITECTURE.md
+  s_91efa7142fb0c8::t_65f29977015a19 71-84,191-192,210-222
+  s_08444f4ea799a8::t_34c06dfe5eb005 13-22,30,32,41-60
+  s_91efa7142fb0c8::t_1259d888c045b0 223
+.github/workflows/test.yaml
+  s_08444f4ea799a8::t_90965914f0e265 31-33,42,44-50,66-68,78,80-81,95-97,104-105,107,131-133,142,147,169-171,179,193-195,200-201,216-218,223,241-243,251,265-268
+engine/scripts/post-push-cleanup.sh
+  s_08444f4ea799a8::t_90965914f0e265 5,25-26
+.github/workflows/release.yaml
+  s_08444f4ea799a8::t_90965914f0e265 90-92,94,108-110,117-118,140-142,156,177-179,187,201-203,208-209,224-226,304-306,315
+  s_30cb2f4e9e910c::t_995ce85d095e34 234
+scripts/bootstrap.py
+  s_08444f4ea799a8::t_03b2831e251c89 25,40-41
+scripts/fuzz_build.py
+  s_08444f4ea799a8::t_03b2831e251c89 1-44
+flake.nix
+  s_08444f4ea799a8::t_90965914f0e265 2,14
+scripts/build_native.py
+  s_4be11b94229cdf::t_89cc2aae315fe5 1-174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d6edf814ef3e8ef7673ad5a7e88323d0297dec5d",
+  "prompts": {},
+  "sessions": {
+    "s_08444f4ea799a8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b11-496e-74d3-b6fa-a5a1ad0d7cd1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_30cb2f4e9e910c": {
+      "agent_id": {
+        "tool": "cursor",
+        "id": "545057a3-a359-47ac-99f4-963a763a0acc",
+        "model": "grok-4.7"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_4be11b94229cdf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b11-496e-74d3-b6fa-a5a1ad0d7cd1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

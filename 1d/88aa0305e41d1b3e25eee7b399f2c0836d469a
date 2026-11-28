@@ -1,0 +1,18 @@
+.agents/skills/experiment-hygiene/SKILL.md
+  h_f55e8856ec8c19 15,22-30,53-59,63-64
+.agents/skills/sqlite-vec-workflow/SKILL.md
+  h_f55e8856ec8c19 23-28,39-43
+AGENTS.md
+  h_f55e8856ec8c19 12-18,52-61,63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1d88aa0305e41d1b3e25eee7b399f2c0836d469a",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

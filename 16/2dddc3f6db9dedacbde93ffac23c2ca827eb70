@@ -1,0 +1,42 @@
+examples/search-lab/Cargo.toml
+  s_91efa7142fb0c8::t_65f29977015a19 14
+examples/search-lab/src/lib.rs
+  s_91efa7142fb0c8::t_65f29977015a19 12,16-17,160-161,289-291,324-330,407,410,414,430-433,435,451,501,504,534-536,554,564-568,634,644-645,661-686,780-804
+examples/search-lab/src/tool-arguments.json
+  s_91efa7142fb0c8::t_65f29977015a19 4-15
+examples/search-lab/README.md
+  s_91efa7142fb0c8::t_65f29977015a19 6-7,64-67,88,102-160
+  s_91efa7142fb0c8::t_86450b86bddb33 161
+examples/search-lab/Cargo.lock
+  s_ec875d0bc852d6::t_b1f3aedf9b92ef 131-140,153-158,368-373,549-561,699,735-747
+examples/search-lab/minilm_cascade.py
+  s_ec875d0bc852d6::t_47e98cddee5cc4 1-95
+examples/search-lab/src/cascade.rs
+  s_ec875d0bc852d6::t_c45e007cd1620e 1-317
+examples/search-lab/test_cascade.py
+  s_ec875d0bc852d6::t_a9c142d5f0deba 1-178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "162dddc3f6db9dedacbde93ffac23c2ca827eb70",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ec875d0bc852d6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a223fe-447a-7612-bf0b-72385fa971a5",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

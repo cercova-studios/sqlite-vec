@@ -1,0 +1,25 @@
+engine/crates/vecsearch-core/src/engine.rs
+  s_79a9d44d74f1a6::t_7469a3bbc930fc 187,190,192,197,200,205-215,223
+engine/crates/vecsearch-core/src/models.rs
+  s_79a9d44d74f1a6::t_0f6644736767b5 149,156-157,166-172,192-217,270,282,287-288
+engine/crates/vecsearch-core/src/tiering.rs
+  s_79a9d44d74f1a6::t_e9e51d68fd3c8e 243-248,250,253-259,263,267
+engine/crates/vecsearch-core/tests/sharding.rs
+  s_79a9d44d74f1a6::t_b823a4c91aba6b 1-215
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "91a410e6f2cca51caf7574ca28c696898f009797",
+  "prompts": {},
+  "sessions": {
+    "s_79a9d44d74f1a6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b17-d18b-7230-942d-bae8a6befca5",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

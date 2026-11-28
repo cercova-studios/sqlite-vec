@@ -1,0 +1,18 @@
+examples/search-lab/README.md
+  h_f55e8856ec8c19 256
+examples/search-lab/graph-semantics.md
+  h_f55e8856ec8c19 138
+examples/search-lab/src/tests.rs
+  h_f55e8856ec8c19 6,295-300,308-321,329,331-339,342-343,351-354
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "94531d7e90d34ebbec39adeddc069aeb35ca5d19",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

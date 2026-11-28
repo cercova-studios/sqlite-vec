@@ -1,0 +1,66 @@
+benchmarks-ann/experiments/2026-11-26-cross-file/EXPANSION-PROTOCOL.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-9
+benchmarks-ann/experiments/2026-11-26-cross-file/REPORT.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-66
+benchmarks-ann/cross-file/answer.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-68
+benchmarks-ann/cross-file/questions.json
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-20
+benchmarks-ann/cross-file/fingerprints.json
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-28
+benchmarks-ann/cross-file/targeted.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-204
+benchmarks-ann/experiments/2026-11-26-cross-file/README.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-12
+benchmarks-ann/cross-file/expand_two.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-195
+benchmarks-ann/experiments/2026-11-26-cross-file/REPLAY.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-2,4,16-22,25-26,28-29,32-35
+  s_91efa7142fb0c8::t_98f4499d360d73 3,5-15,23-24,27,30-31
+benchmarks-ann/cross-file/retrieve.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-188
+benchmarks-ann/cross-file/restore_trace.py
+  s_91efa7142fb0c8::t_868b5180e36ba7 1-37
+benchmarks-ann/cross-file/gold.json
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-20
+benchmarks-ann/experiments/2026-11-26-cross-file/EXPANSION.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-68
+benchmarks-ann/cross-file/packing_controls.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-334
+benchmarks-ann/cross-file/score.py
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-148
+benchmarks-ann/experiments/2026-11-26-cross-file/TARGETED-PROTOCOL.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-8
+benchmarks-ann/experiments/2026-11-26-cross-file/PACKING-CONTROLS.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-65
+benchmarks-ann/experiments/README.md
+  s_91efa7142fb0c8::t_98f4499d360d73 43-44
+benchmarks-ann/experiments/2026-11-26-cross-file/TARGETED.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-66
+benchmarks-ann/experiments/2026-11-26-cross-file/PACKING-CONTROLS-PROTOCOL.md
+  s_b447c12f87f4b9::t_11b452ee0cde13 1-10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e769f390deb54ea666654da7dead9e17566ca1e5",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b447c12f87f4b9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

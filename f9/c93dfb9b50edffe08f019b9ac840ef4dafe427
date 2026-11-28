@@ -1,0 +1,49 @@
+examples/search-lab/Cargo.toml
+  s_91efa7142fb0c8::t_acbd02e1d499ff 10
+examples/search-lab/src/source_span.rs
+  s_91efa7142fb0c8::t_6112b4264cd5a2 1,30,35-36,57,75-76,80,86,140
+  s_b447c12f87f4b9::t_a94bcdc607dda5 51-53,55-56,60-69,71-74,77-79,81-84,91-95,97-100,104-107,113-117,119-121,123-128,153-155
+  s_91efa7142fb0c8::t_06aac82283a5ff 39,45-46,102,109,138-139,141-143,148-151
+  s_b447c12f87f4b9::t_984d024e04d5ca 144-147
+  s_91efa7142fb0c8::t_d0dc87a573aa18 2-29,37-38,40-44,47-50,54,58-59,70,85,87-90,96,101,103,108,110-112,118,122,129-137,152,156-157
+  s_91efa7142fb0c8::t_8953ae276659f1 31-34
+ARCHITECTURE.md
+  s_91efa7142fb0c8::t_2354e5f9d32071 208-214
+examples/search-lab/src/tool-arguments.json
+  s_91efa7142fb0c8::t_fc9fe8f892a465 115-138
+examples/search-lab/src/lib.rs
+  s_91efa7142fb0c8::t_acbd02e1d499ff 6-7,157,229,231,233-236,268-270,275-276,484-487,493-494,499,504,507-511
+  s_b447c12f87f4b9::t_a94bcdc607dda5 271-274,495-498,500-503
+  s_b447c12f87f4b9::t_984d024e04d5ca 505-506
+examples/search-lab/test_source_spans.py
+  s_91efa7142fb0c8::t_6112b4264cd5a2 89-90,120-122
+  s_91efa7142fb0c8::t_2238a5b4912012 1-88,91-119,123-147
+examples/search-lab/README.md
+  s_91efa7142fb0c8::t_2354e5f9d32071 75,177-211,246-247
+examples/search-lab/Cargo.lock
+  s_b447c12f87f4b9::t_72ef65f04b6a2d 35-43,90-118,243-252,615-625,663,790-795,819-824
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f9c93dfb9b50edffe08f019b9ac840ef4dafe427",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b447c12f87f4b9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

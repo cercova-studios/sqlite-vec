@@ -1,0 +1,27 @@
+.github/workflows/test.yaml
+  s_ec875d0bc852d6::t_84312f493cd845 142
+  s_ec875d0bc852d6::t_f32e90d9b4654a 198
+examples/wasm/README.md
+  s_ec875d0bc852d6::t_f32e90d9b4654a 7-10
+.github/workflows/release.yaml
+  s_ec875d0bc852d6::t_84312f493cd845 8,16-17
+  s_ec875d0bc852d6::t_f32e90d9b4654a 209-210
+scripts/fuzz_build.py
+  s_ec875d0bc852d6::t_84312f493cd845 32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "91df4cf367b8d0520c921e6bc0afb13fa3ed114b",
+  "prompts": {},
+  "sessions": {
+    "s_ec875d0bc852d6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a223fe-447a-7612-bf0b-72385fa971a5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
