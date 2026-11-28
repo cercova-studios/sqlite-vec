@@ -1,0 +1,53 @@
+name: Bug or Fuzzing Finding
+description: Report a correctness bug, transaction/rollback defect, or sanitizer/fuzzing finding.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - C core (sqlite-vec.c / vec0 / indexes)
+        - Rust engine (engine/crates/vecsearch-*)
+        - WASM browser worker (vecsearch-wasm / vecsearch-query)
+        - Lance hybrid provider (lance/ / lance0)
+        - Build / packaging / bindings
+        - Fuzzing / Sanitizer (ASan / UBSan)
+    validations:
+      required: true
+
+  - type: input
+    id: revision
+    attributes:
+      label: Git Revision & Environment
+      placeholder: e.g. 5b0f2a5 on macOS arm64 (clang / rustc)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Exact SQL, CLI command, or test case that reproduces the issue.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: observed_expected
+    attributes:
+      label: Observed vs Expected Behavior
+      description: Include exact error output, sanitizer stack trace, or attach long logs via `gh issue artifact create`.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: boundaries
+    attributes:
+      label: Affected Invariants
+      options:
+        - label: SQLite transaction / savepoint rollback / read-your-writes
+        - label: SQLite-only C core boundary
+        - label: Native/WASM parity or read-only adapter contract
+        - label: Undefined behavior / memory safety (add `fuzzing` label)

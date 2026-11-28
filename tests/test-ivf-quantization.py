@@ -255,6 +255,32 @@ def test_ivf_quantized_delete(db):
     assert db.execute("SELECT count(*) FROM t_ivf_vectors00").fetchone()[0] == 9
 
 
+@pytest.mark.parametrize("quantizer", ["int8", "binary"])
+def test_ivf_quantized_vectors_read_back(db, quantizer):
+    """A quantized column returns the vectors it was given from a point
+    query, a full scan and a KNN query, before and after training."""
+    db.execute(
+        "CREATE VIRTUAL TABLE t USING vec0("
+        f"v float[16] indexed by ivf(nlist=2, quantizer={quantizer}))"
+    )
+    vecs = {
+        i: _f32([((i * 7 + j * 3) % 11) / 10 - 0.5 for j in range(16)])
+        for i in range(1, 11)
+    }
+    for rowid, v in vecs.items():
+        db.execute("INSERT INTO t(rowid, v) VALUES (?, ?)", [rowid, v])
+
+    for trained in [False, True]:
+        if trained:
+            db.execute("INSERT INTO t(t) VALUES ('compute-centroids')")
+        assert db.execute("SELECT v FROM t WHERE rowid = 3").fetchone()[0] == vecs[3]
+        assert {r[0]: r[1] for r in db.execute("SELECT rowid, v FROM t")} == vecs
+        knn = db.execute(
+            "SELECT rowid, v FROM t WHERE v MATCH ? AND k = 10", [vecs[3]]
+        ).fetchall()
+        assert {r[0]: r[1] for r in knn} == vecs
+
+
 def test_ivf_binary_rejects_non_multiple_of_8_dims(db):
     """Binary quantizer requires dimensions divisible by 8."""
     with pytest.raises(sqlite3.OperationalError):
@@ -270,3 +296,96 @@ def test_ivf_binary_rejects_non_multiple_of_8_dims(db):
         "  v float[16] indexed by ivf(quantizer=binary)"
         ")"
     )
+
+
+# ============================================================================
+# RaBitQ
+# ============================================================================
+
+
+def test_ivf_rabitq_rejects_l1_and_bad_dims(db):
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute(
+            "CREATE VIRTUAL TABLE t1 USING vec0("
+            "v float[8] distance_metric=l1 indexed by ivf(quantizer=rabitq))"
+        )
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute(
+            "CREATE VIRTUAL TABLE t2 USING vec0("
+            "v float[12] indexed by ivf(quantizer=rabitq))"
+        )
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_ivf_rabitq_recall(db, metric):
+    """RaBitQ estimate + oversample rerank should match brute force."""
+    import random
+
+    rng = random.Random(0)
+    D, N, K = 128, 1000, 10
+    # clustered data; isotropic gaussian has no real neighbors to find
+    centers = [[rng.gauss(0, 1) for _ in range(D)] for _ in range(30)]
+    point = lambda: [x + rng.gauss(0, 0.4) for x in rng.choice(centers)]
+    vecs = [point() for _ in range(N)]
+    ivf = "indexed by ivf(nlist=8, nprobe=8, quantizer=rabitq, oversample=4)"
+    for name, idx in [("t", ivf), ("ref", "")]:
+        db.execute(
+            f"CREATE VIRTUAL TABLE {name} USING vec0("
+            f"v float[{D}] distance_metric={metric} {idx})"
+        )
+        db.executemany(
+            f"INSERT INTO {name}(rowid, v) VALUES (?, ?)",
+            [(i, _f32(v)) for i, v in enumerate(vecs)],
+        )
+    db.execute("INSERT INTO t(t) VALUES ('compute-centroids')")
+    # rows inserted after training take the trained insert path
+    extra = point()
+    for name in ("t", "ref"):
+        db.execute(f"INSERT INTO {name}(rowid, v) VALUES (?, ?)", [N, _f32(extra)])
+
+    hits = 0
+    for _ in range(20):
+        q = _f32(point())
+        sql = "SELECT rowid FROM {} WHERE v MATCH ? AND k = ?"
+        got = {r[0] for r in db.execute(sql.format("t"), [q, K])}
+        want = {r[0] for r in db.execute(sql.format("ref"), [q, K])}
+        hits += len(got & want)
+    assert hits / (20 * K) >= 0.9
+
+    # Codes are D/8 bits + 2 floats per vector
+    cell = db.execute("SELECT n_vectors, length(vectors) FROM t_ivf_cells00 LIMIT 1").fetchone()
+    assert cell[1] % (D // 8 + 8) == 0
+
+
+@pytest.mark.parametrize("qz,metric", [
+    ("fp16", "l2"), ("bf16", "cosine"), ("int4", "l2"), ("int4", "dot"), ("fp16", "l1"),
+])
+def test_ivf_compact_quantizers(db, qz, metric):
+    """fp16/bf16/int4 cells + rerank match brute force; codes are compact."""
+    import random
+
+    rng = random.Random(2)
+    D, N, K = 32, 400, 5
+    vecs = [[rng.uniform(-1, 1) for _ in range(D)] for _ in range(N)]
+    ivf = f"indexed by ivf(nlist=4, nprobe=4, quantizer={qz}, oversample=4)"
+    for name, idx in [("t", ivf), ("ref", "")]:
+        db.execute(f"CREATE VIRTUAL TABLE {name} USING vec0(v float[{D}] distance_metric={metric} {idx})")
+        db.executemany(f"INSERT INTO {name}(rowid, v) VALUES (?, ?)",
+                       [(i, _f32(v)) for i, v in enumerate(vecs)])
+    db.execute("INSERT INTO t(t) VALUES ('compute-centroids')")
+    hits = 0
+    for _ in range(10):
+        q = _f32([rng.uniform(-1, 1) for _ in range(D)])
+        sql = "SELECT rowid FROM {} WHERE v MATCH ? AND k = ?"
+        hits += len({r[0] for r in db.execute(sql.format("t"), [q, K])} &
+                    {r[0] for r in db.execute(sql.format("ref"), [q, K])})
+    assert hits / (10 * K) >= 0.9
+    per_vec = {"fp16": 2 * D, "bf16": 2 * D, "int4": D // 2}[qz]
+    assert db.execute("SELECT length(vectors) FROM t_ivf_cells00 LIMIT 1").fetchone()[0] % per_vec == 0
+    # point reads return the original float32 vector
+    assert db.execute("SELECT v FROM t WHERE rowid = 3").fetchone()[0] == _f32(vecs[3])
+
+
+def test_ivf_int4_rejects_odd_dims(db):
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute("CREATE VIRTUAL TABLE t USING vec0(v float[7] indexed by ivf(quantizer=int4))")

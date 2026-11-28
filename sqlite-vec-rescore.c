@@ -156,13 +156,7 @@ static void rescore_quantize_float_to_bit(const float *src, uint8_t *dst,
 
 static void rescore_quantize_float_to_int8(const float *src, int8_t *dst,
                                            size_t dimensions) {
-  float step = 2.0f / 255.0f;
-  for (size_t i = 0; i < dimensions; i++) {
-    float v = (src[i] - (-1.0f)) / step - 128.0f;
-    if (!(v <= 127.0f)) v = 127.0f;
-    if (!(v >= -128.0f)) v = -128.0f;
-    dst[i] = (int8_t)v;
-  }
+  vec0_quantize_int8_unit(src, dst, dimensions);
 }
 
 // ============================================================================
@@ -393,12 +387,11 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
   f32 *chunk_distances = sqlite3_malloc(p->chunk_size * sizeof(f32));
   i32 *chunk_topk_idxs = sqlite3_malloc(k_oversample * sizeof(i32));
   u8 *b = sqlite3_malloc(p->chunk_size / CHAR_BIT);
-  u8 *bTaken = sqlite3_malloc(p->chunk_size / CHAR_BIT);
   u8 *bmRowids = NULL;
   void *baseVectors = sqlite3_malloc((i64)p->chunk_size * (i64)qsize);
 
   if (!cand_rowids || !cand_distances || !tmp_rowids || !tmp_distances ||
-      !chunk_distances || !chunk_topk_idxs || !b || !bTaken || !baseVectors) {
+      !chunk_distances || !chunk_topk_idxs || !b || !baseVectors) {
     rc = SQLITE_NOMEM;
     goto cleanup;
   }
@@ -450,10 +443,7 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
       for (int j = 0; j < p->chunk_size; j++) {
         if (!bitmap_get(chunkValidity, j))
           continue;
-        i64 rid = chunkRowids[j];
-        void *found = bsearch(&rid, arrayRowidsIn->z, arrayRowidsIn->length,
-                               sizeof(i64), _cmp);
-        bitmap_set(bmRowids, j, found ? 1 : 0);
+        bitmap_set(bmRowids, j, vec0_rowids_contains(arrayRowidsIn, chunkRowids[j]));
       }
       bitmap_and_inplace(b, bmRowids, p->chunk_size);
     }
@@ -484,17 +474,9 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
       }
       case VEC0_RESCORE_QUANTIZER_INT8: {
         const i8 *base_j = ((i8 *)baseVectors) + (j * qdim);
-        switch (vector_column->distance_metric) {
-        case VEC0_DISTANCE_METRIC_L2:
-          dist = distance_l2_sqr_int8(base_j, (i8 *)quantizedQuery, &qdim);
-          break;
-        case VEC0_DISTANCE_METRIC_COSINE:
-          dist = distance_cosine_int8(base_j, (i8 *)quantizedQuery, &qdim);
-          break;
-        case VEC0_DISTANCE_METRIC_L1:
-          dist = (f32)distance_l1_int8(base_j, (i8 *)quantizedQuery, &qdim);
-          break;
-        }
+        dist = vec0_distance_full(base_j, quantizedQuery, qdim,
+                                  SQLITE_VEC_ELEMENT_TYPE_INT8,
+                                  vector_column->distance_metric);
         break;
       }
       }
@@ -503,7 +485,7 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
 
     int used1;
     min_idx(chunk_distances, p->chunk_size, b, chunk_topk_idxs,
-            min(k_oversample, p->chunk_size), bTaken, &used1);
+            min(k_oversample, p->chunk_size), &used1);
 
     i64 merged_used;
     merge_sorted_lists(cand_distances, cand_rowids, cand_used, chunk_distances,
@@ -602,6 +584,36 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
       }
     }
 
+    // Apply any `distance` constraints from the WHERE clause. This must happen
+    // on the rescored float distances (the coarse quantized distances from
+    // phase 1 are not comparable to a user-supplied threshold), and before the
+    // top-k truncation below, so that a constraint like `distance > x` can
+    // still yield k rows instead of dropping the head of the result set.
+    i64 cand_kept = 0;
+    for (i64 j = 0; j < cand_used; j++) {
+      if (!vec0_distance_constraints_satisfied(float_distances[j], idxStr, argc,
+                                               argv)) {
+        continue;
+      }
+      cand_rowids[cand_kept] = cand_rowids[j];
+      float_distances[cand_kept] = float_distances[j];
+      cand_kept++;
+    }
+    cand_used = cand_kept;
+
+    // Every candidate was filtered out: return an empty result set. Falling
+    // through would sqlite3_malloc(0), which returns NULL and would be
+    // misreported as SQLITE_NOMEM below.
+    if (cand_used == 0) {
+      knn_data->current_idx = 0;
+      knn_data->k = 0;
+      knn_data->rowids = NULL;
+      knn_data->distances = NULL;
+      knn_data->k_used = 0;
+      sqlite3_free(float_distances);
+      goto cleanup;
+    }
+
     i64 result_k = min(k, cand_used);
     i64 *out_rowids = sqlite3_malloc(result_k * sizeof(i64));
     f32 *out_distances = sqlite3_malloc(result_k * sizeof(f32));
@@ -636,7 +648,6 @@ cleanup:
   sqlite3_free(chunk_distances);
   sqlite3_free(chunk_topk_idxs);
   sqlite3_free(b);
-  sqlite3_free(bTaken);
   sqlite3_free(bmRowids);
   sqlite3_free(baseVectors);
   return rc;

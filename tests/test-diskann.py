@@ -1,7 +1,59 @@
 import sqlite3
 import struct
+import subprocess
+import sys
+from pathlib import Path
 import pytest
-from helpers import _f32, exec
+from helpers import _f32, _int8, exec
+
+
+@pytest.mark.parametrize("beam", [8, 128])
+@pytest.mark.parametrize("first_rowid", [1, 0, -500])
+def test_diskann_search_remembers_visits_beyond_beam(beam, first_rowid, tmp_path):
+    """A full visited set must not let evicted candidates loop forever."""
+    # A child deadline can stop a C loop that never returns to SQLite/Python.
+    result = subprocess.run(
+        [sys.executable, "-c", r'''
+import math, random, sqlite3, struct, sys
+library, beam, first, path = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+rng = random.Random(42)
+for _ in range(64): rng.gauss(0, 1)
+vectors = [[rng.gauss(0, 1) for _ in range(8)] for _ in range(1000)]
+def connect(path):
+    db = sqlite3.connect(path)
+    db.enable_load_extension(True)
+    db.load_extension(library)
+    return db
+db = connect(path)
+db.execute(f"create virtual table t using vec0(v float[8] indexed by diskann(neighbor_quantizer=binary, search_list_size={beam}))")
+for i, vector in enumerate(vectors):
+    db.execute("insert into t(rowid,v) values (?,?)", (first+i, struct.pack("8f", *vector)))
+assert db.execute("select count(*) from t").fetchone()[0] == 1000
+db.commit()
+db.execute("savepoint extra")
+db.execute("insert into t(rowid,v) values (?,?)", (first+1000, struct.pack("8f", *vectors[0])))
+db.execute("rollback to extra")
+db.execute("release extra")
+db.close()
+db = connect(path)
+assert db.execute("select count(*) from t").fetchone()[0] == 1000
+query = struct.pack("8f", *vectors[50])
+rows = db.execute("select rowid, distance from t where v match ? and k=10", (query,)).fetchall()
+assert 1 <= len(rows) <= 10
+assert len({row[0] for row in rows}) == len(rows)
+assert [row[1] for row in rows] == sorted(row[1] for row in rows)
+q = struct.unpack("8f", query)
+for rowid, distance in rows:
+    vector = struct.unpack("8f", struct.pack("8f", *vectors[rowid-first]))
+    expected = math.sqrt(sum((a-b)**2 for a,b in zip(q, vector)))
+    assert math.isclose(distance, expected, rel_tol=2e-5, abs_tol=2e-5), (distance, expected)
+db.close()
+''', str(Path("dist/vec0").resolve()), str(beam), str(first_rowid), str(tmp_path / "vectors.db")],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_diskann_create_basic(db):
@@ -322,6 +374,26 @@ def test_diskann_delete_single(db):
 
     assert db.execute("SELECT count(*) FROM t_vectors00").fetchone()[0] == 2
     assert db.execute("SELECT count(*) FROM t_diskann_nodes00").fetchone()[0] == 2
+
+
+def test_diskann_point_query_missing_rowid(db):
+    """SELECT by a rowid the table does not hold returns no rows."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            emb float[8] INDEXED BY diskann(neighbor_quantizer=binary, n_neighbors=8)
+        )
+    """)
+    for i in range(1, 3):
+        db.execute(
+            "INSERT INTO t(rowid, emb) VALUES (?, ?)",
+            [i, _f32([float(i)] * 8)],
+        )
+    db.execute("DELETE FROM t WHERE rowid = 2")
+
+    rows = db.execute("SELECT rowid FROM t WHERE rowid = 1").fetchall()
+    assert [r[0] for r in rows] == [1]
+    assert db.execute("SELECT rowid FROM t WHERE rowid = 2").fetchall() == []
+    assert db.execute("SELECT rowid FROM t WHERE rowid = 999").fetchall() == []
 
 
 def test_diskann_delete_no_stale_references(db):
@@ -779,6 +851,68 @@ def test_diskann_insert_int8_quantizer_knn(db):
         assert distances[i] <= distances[i + 1]
 
 
+def test_diskann_int8_column_knn_matches_exact(db):
+    """An int8 column under the int8 quantizer: a search whose list holds every
+    row returns the exact nearest rows."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            emb int8[64] INDEXED BY diskann(neighbor_quantizer=int8, search_list_size=128)
+        )
+    """)
+    import random
+    random.seed(9)
+    for i in range(1, 101):
+        vec = [random.randint(-128, 127) for _ in range(64)]
+        db.execute("INSERT INTO t(rowid, emb) VALUES (?, vec_int8(?))", [i, _int8(vec)])
+
+    for _ in range(10):
+        query = _int8([random.randint(-128, 127) for _ in range(64)])
+        rows = db.execute(
+            "SELECT rowid FROM t WHERE emb MATCH vec_int8(?) AND k = 10", [query]
+        ).fetchall()
+        exact = db.execute(
+            "SELECT rowid FROM t ORDER BY vec_distance_l2(emb, vec_int8(?)) LIMIT 10",
+            [query],
+        ).fetchall()
+        assert [r[0] for r in rows] == [r[0] for r in exact]
+
+
+def test_diskann_int8_column_binary_neighbors_are_sign_bits(db):
+    """An int8 column under the binary quantizer keeps each neighbor's sign bits:
+    an element above 0 sets its bit."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            emb int8[16] INDEXED BY diskann(neighbor_quantizer=binary, n_neighbors=8)
+        )
+    """)
+    import random
+    random.seed(5)
+    vectors = {}
+    for i in range(1, 13):
+        vectors[i] = [random.randint(-128, 127) for _ in range(16)]
+        db.execute(
+            "INSERT INTO t(rowid, emb) VALUES (?, vec_int8(?))",
+            [i, _int8(vectors[i])],
+        )
+
+    checked = 0
+    for validity, ids, qvecs in db.execute(
+        "SELECT neighbors_validity, neighbor_ids, neighbor_quantized_vectors "
+        "FROM t_diskann_nodes00"
+    ):
+        for slot in range(8):
+            if not (validity[slot // 8] >> (slot % 8)) & 1:
+                continue
+            neighbor = struct.unpack_from("<q", ids, slot * 8)[0]
+            bits = bytearray(2)
+            for j, x in enumerate(vectors[neighbor]):
+                if x > 0:
+                    bits[j // 8] |= 1 << (j % 8)
+            assert qvecs[slot * 2 : slot * 2 + 2] == bytes(bits)
+            checked += 1
+    assert checked > 0
+
+
 # ======================================================================
 # Delete edge cases
 # ======================================================================
@@ -887,6 +1021,41 @@ def test_diskann_delete_preserves_graph_connectivity(db):
     # Most nodes should be reachable through the graph
     assert len(reachable) >= len(all_rowids) * 0.8, \
         f"Only {len(reachable)}/{len(all_rowids)} nodes reachable"
+
+
+def test_diskann_delete_medoid_with_rows_in_buffer(db):
+    """Deleting the medoid while rows wait in the buffer makes another node
+    of the graph the medoid, so every node is still found by its own vector."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            emb float[8] INDEXED BY diskann(
+                neighbor_quantizer=int8, n_neighbors=8, buffer_threshold=10
+            )
+        )
+    """)
+    import random
+    random.seed(11)
+    vectors = {}
+    for rowid in [*range(100, 110), 1, 2, 3]:
+        vectors[rowid] = _f32([random.uniform(-1, 1) for _ in range(8)])
+        db.execute("INSERT INTO t(rowid, emb) VALUES (?, ?)", [rowid, vectors[rowid]])
+    assert db.execute("SELECT count(*) FROM t_diskann_buffer00").fetchone()[0] == 3
+
+    medoid = db.execute(
+        "SELECT value FROM t_info WHERE key = 'diskann_medoid_00'"
+    ).fetchone()[0]
+    db.execute("DELETE FROM t WHERE rowid = ?", [medoid])
+
+    new_medoid = db.execute(
+        "SELECT value FROM t_info WHERE key = 'diskann_medoid_00'"
+    ).fetchone()[0]
+    nodes = [r[0] for r in db.execute("SELECT rowid FROM t_diskann_nodes00")]
+    assert new_medoid in nodes
+    for rowid in nodes:
+        rows = db.execute(
+            "SELECT rowid FROM t WHERE emb MATCH ? AND k = 1", [vectors[rowid]]
+        ).fetchall()
+        assert [r[0] for r in rows] == [rowid]
 
 
 # ======================================================================
@@ -1089,6 +1258,34 @@ def test_diskann_knn_wrong_query_dimensions(db):
 
     result = exec(db, "SELECT rowid FROM t WHERE emb MATCH ? AND k=1", [_f32([1.0] * 4)])
     assert "error" in result
+
+
+def test_diskann_result_distances_are_exact(db):
+    """Every result carries its exact distance, in order, including the rows
+    whose exact distance is larger than their quantized one."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            emb float[32] distance_metric=cosine INDEXED BY diskann(neighbor_quantizer=int8)
+        )
+    """)
+    import random
+    random.seed(3)
+    for i in range(1, 301):
+        vec = [random.gauss(0, 1) for _ in range(32)]
+        db.execute("INSERT INTO t(rowid, emb) VALUES (?, ?)", [i, _f32(vec)])
+
+    for _ in range(30):
+        query = _f32([random.gauss(0, 1) for _ in range(32)])
+        rows = db.execute(
+            "SELECT rowid, distance, vec_distance_cosine(emb, ?) "
+            "FROM t WHERE emb MATCH ? AND k = 10",
+            [query, query],
+        ).fetchall()
+        assert len(rows) == 10
+        for rowid, distance, exact in rows:
+            assert distance == pytest.approx(exact, abs=1e-6)
+        distances = [r[1] for r in rows]
+        assert distances == sorted(distances)
 
 
 def test_diskann_graph_connectivity_after_many_deletes(db):
@@ -1329,3 +1526,57 @@ def test_diskann_delete_scrubs_all_references(db):
                 f"Node {node_rowid} slot {j // 8} still references "
                 f"deleted rowid {target}"
             )
+
+
+# ======================================================================
+# KNN with a rowid filter
+# ======================================================================
+
+
+def _rowid_filter_rows(db, table_options):
+    db.execute(f"CREATE VIRTUAL TABLE t USING vec0(emb float[8]{table_options})")
+    db.execute("CREATE VIRTUAL TABLE flat USING vec0(emb float[8])")
+    for i in range(1, 21):
+        vec = _f32([((i * 7 + j * 3) % 11) / 10 - 0.5 for j in range(8)])
+        db.execute("INSERT INTO t(rowid, emb) VALUES (?, ?)", [i, vec])
+        db.execute("INSERT INTO flat(rowid, emb) VALUES (?, ?)", [i, vec])
+    return db.execute("SELECT emb FROM flat WHERE rowid = 3").fetchone()[0]
+
+
+@pytest.mark.parametrize(
+    "table_options",
+    [
+        " INDEXED BY diskann(neighbor_quantizer=binary, n_neighbors=8)",
+        " INDEXED BY diskann(neighbor_quantizer=binary, n_neighbors=8, buffer_threshold=16)",
+    ],
+    ids=["graph", "buffered"],
+)
+def test_diskann_knn_rowid_in(db, table_options):
+    """A rowid filter returns the k nearest of the rows it names, as a flat
+    column does, whether those rows are in the graph or the buffer."""
+    query = _rowid_filter_rows(db, table_options)
+    for rowids in ["1, 2", "2, 19, 20", "4, 5, 6, 7, 8, 9", "3, 3, 999"]:
+        sql = f"SELECT rowid, distance FROM {{}} WHERE emb MATCH ? AND k = 3 AND rowid IN ({rowids})"
+        got = [tuple(r) for r in db.execute(sql.format("t"), [query])]
+        want = [tuple(r) for r in db.execute(sql.format("flat"), [query])]
+        assert got == want
+
+
+def test_diskann_knn_id_in_text_primary_key(db):
+    """A filter on a text primary key returns the nearest of the rows it names
+    and skips an id the table does not have."""
+    db.execute("""
+        CREATE VIRTUAL TABLE t USING vec0(
+            id text primary key,
+            emb float[8] INDEXED BY diskann(neighbor_quantizer=binary, n_neighbors=8)
+        )
+    """)
+    for i in range(1, 21):
+        vec = _f32([((i * 7 + j * 3) % 11) / 10 - 0.5 for j in range(8)])
+        db.execute("INSERT INTO t(id, emb) VALUES (?, ?)", [f"row{i}", vec])
+    query = db.execute("SELECT emb FROM t WHERE id = 'row3'").fetchone()[0]
+    rows = db.execute(
+        "SELECT id FROM t WHERE emb MATCH ? AND k = 3 AND id IN ('row1', 'row2', 'missing')",
+        [query],
+    ).fetchall()
+    assert [r[0] for r in rows] == ["row1", "row2"]

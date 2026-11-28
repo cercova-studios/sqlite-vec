@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Project Wiki (Architecture, Decisions, Roadmap, Handoff Archive)
+    url: https://github.com/cercova-studios/sqlite-vec/wiki
+    about: Read technical decisions, the Roadmap, and the Development Handoff Archive before opening an issue.
+  - name: Reproducing Completed Experiments
+    url: https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments
+    about: Index of completed experiment issues, gh issue artifact commands, and pinned Git recovery SHAs.

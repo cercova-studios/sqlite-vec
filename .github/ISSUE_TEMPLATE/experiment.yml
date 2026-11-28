@@ -1,0 +1,87 @@
+name: Experiment Record
+description: Plan, run, and archive a benchmark or research experiment with gh issue artifact attachments.
+title: "[Experiment] YYYY-MM-DD-slug: "
+labels: ["experiment"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Keep experiment reports, protocols, and receipts out of the git tree—attach them to this issue via:
+        `gh issue artifact create <issue> REPORT.md#REPORT.md PROTOCOL.md#PROTOCOL.md`
+        (Artifact names must match `[A-Za-z0-9][A-Za-z0-9 ._-]*[A-Za-z0-9]`; no `/` or parentheses.)
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Question / Hypothesis
+      description: What concrete question or performance/quality claim is being tested?
+      placeholder: Does strategy X improve metric Y on fixed workload Z without breaking SQLite transaction guarantees?
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Outcome / Status
+      options:
+        - In progress
+        - Passed acceptance gates
+        - Negative result (rejected — preserve counterexample)
+        - Blocked / Failed verification
+    validations:
+      required: true
+
+  - type: textarea
+    id: provenance
+    attributes:
+      label: Provenance (Revisions, Profile, Environment)
+      description: Baseline & candidate Git SHAs, build profile/flags, hardware/OS, and pinned recovery SHA if scripts were retired.
+      placeholder: |
+        - Baseline SHA:
+        - Candidate SHA:
+        - Profile / flags:
+        - Host / OS:
+    validations:
+      required: true
+
+  - type: textarea
+    id: inputs_oracle
+    attributes:
+      label: Fixed Inputs, Oracle & Acceptance Gates
+      description: Dataset source/hashes, seed, independent oracle, and pass/fail gates.
+      placeholder: |
+        - Dataset & hash:
+        - Seed:
+        - Independent oracle:
+        - Acceptance gates:
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Observed Results & Limitations
+      description: Key measurements, counterexamples, and explicit scope limits (distinguish historical runs from fresh checks).
+    validations:
+      required: false
+
+  - type: textarea
+    id: artifacts
+    attributes:
+      label: Attached Issue Artifacts (`gh issue artifact`)
+      description: List every report, protocol, receipt, or JSON measurement attached to this issue.
+      placeholder: |
+        - `REPORT.md`
+        - `PROTOCOL.md`
+        - `measurements.json`
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Experiment Hygiene Checklist
+      options:
+        - label: Raw datasets, DBs, and build outputs kept in ignored scratch space (never committed)
+        - label: All written reports/protocols/receipts verified via `gh issue artifact list <N>`
+        - label: Linked in Wiki `Reproducing-Experiments` (once completed and closed with `--reason completed`)

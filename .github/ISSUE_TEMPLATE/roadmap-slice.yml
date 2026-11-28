@@ -1,0 +1,34 @@
+name: Roadmap / Feature Slice
+description: Track a bounded implementation slice, refactor, or roadmap item with explicit acceptance gates.
+title: "[Roadmap] "
+labels: ["roadmap"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal & Non-Goals
+      description: What this slice delivers and what is explicitly out of scope.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Gates & Verification Commands
+      description: Concrete tests, parity checks, or benchmarks required before closing.
+      placeholder: |
+        - [ ] C unit tests (`python3 scripts/build_native.py --prefix /tmp/vec-check test-unit`)
+        - [ ] Rust workspace (`cargo test --manifest-path engine/Cargo.toml --offline`)
+        - [ ] Loadable pytest / WASM parity (if applicable)
+        - [ ] `archgraph` `diff_architecture` shows 0 new Rust cycles and no unaddressed CC>=15/clone regressions
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: hygiene
+    attributes:
+      label: Architecture & Hygiene Guardrails
+      options:
+        - label: Preserves SQLite-only C core dependency boundary
+        - label: Keeps granular plans/decisions in Wiki and experiment receipts in GitHub Issues + `gh issue artifact`
+        - label: Updates `ARCHITECTURE.md` / contributor docs beside code if contracts change

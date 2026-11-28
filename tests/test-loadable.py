@@ -7,6 +7,7 @@ import unittest
 from random import random
 import struct
 import inspect
+from pathlib import Path
 import pytest
 import json
 import numpy as np
@@ -97,11 +98,16 @@ def spread_args(args):
 
 
 FUNCTIONS = [
+    "graph_cache_bytes",
+    "graph_witness",
     "vec_add",
     "vec_bit",
+    "vec_concat",
     "vec_debug",
     "vec_distance_cosine",
+    "vec_distance_dot",
     "vec_distance_hamming",
+    "vec_distance_jaccard",
     "vec_distance_l1",
     "vec_distance_l2",
     "vec_f32",
@@ -110,15 +116,32 @@ FUNCTIONS = [
     "vec_normalize",
     "vec_quantize_binary",
     "vec_quantize_int8",
+    "vec_rrf",
     "vec_slice",
+    "vec_sparse",
+    "vec_sparse_distance_cosine",
+    "vec_sparse_distance_dot",
+    "vec_sparse_to_json",
     "vec_sub",
     "vec_to_json",
     "vec_type",
     "vec_version",
 ]
+
+def test_graph_witness():
+    db = sqlite3.connect(":memory:")
+    db.enable_load_extension(True)
+    db.load_extension(EXT_PATH)
+    db.execute("create table e(id integer primary key, src, dst)")
+    db.execute("insert into e values (7,1,2)")
+    assert json.loads(db.execute("select graph_witness('e','src','dst','id',1,2,100,4096)").fetchone()[0]) == [[1,None],[2,7]]
 MODULES = [
+    "graph_bfs",
+    "graph_shortest_path",
     "vec0",
     "vec_each",
+    "vec_file_each",
+    "vec_sparse_each",
 ]
 
 
@@ -259,6 +282,29 @@ def npy_l2(a, b):
     return np.linalg.norm(a - b)
 
 
+def test_vec_distance_cosine_int8_overflow():
+    vec_distance_cosine = lambda a, b: db.execute(
+        "select vec_distance_cosine(vec_int8(?), vec_int8(?))", [a, b]
+    ).fetchone()[0]
+
+    def check(a, b):
+        a = np.array(a, dtype=np.int8)
+        b = np.array(b, dtype=np.int8)
+        # the reference in float64: numpy sums int8 products in int8
+        y = npy_cosine(a.astype(np.float64), b.astype(np.float64))
+        assert isclose(vec_distance_cosine(a, b), y, abs_tol=1e-6)
+
+    # check overflow of 32-bit sums. Squares of 128 (2^14) and 64 (2^12) keep
+    # every partial sum exact in f32, so the scalar build matches too.
+    # 131,072 squares of 128 sum to 2^31, past INT32_MAX:
+    check([-128] * 131072, [-128] * 131072)
+    # 2^32 in total, which wraps a 32-bit sum to 0:
+    check([64] * 1048576, [-64] * 1048576)
+    # 32-bit partial sums of every 8th square reach 2^31, so widening only the
+    # final sum to 64 bits is not enough:
+    check([-128] * 1048576, [-128] * 1048576)
+
+
 def test_vec_distance_cosine():
     vec_distance_cosine = lambda *args, a="?", b="?": db.execute(
         f"select vec_distance_cosine({a}, {b})", args
@@ -273,13 +319,48 @@ def test_vec_distance_cosine():
         b = np.array(b, dtype=dtype)
 
         x = vec_distance_cosine(a, b, a=transform, b=transform)
-        y = npy_cosine(a, b)
+        # the reference in float64: numpy sums int8 products in int8
+        y = npy_cosine(a.astype(np.float64), b.astype(np.float64))
         assert isclose(x, y, abs_tol=1e-6)
 
     check([1.2, 0.1], [0.4, -0.4])
     check([-1.2, -0.1], [-0.4, 0.4])
     check([1, 2, 3], [-9, -8, -7], dtype=np.int8)
-    assert vec_distance_cosine("[1.1, 1.0]", "[1.2, 1.2]") == 0.001131898257881403
+    assert vec_distance_cosine("[1.1, 1.0]", "[1.2, 1.2]") == 0.0011318627512082458
+
+    # lengths past the SIMD kernels' thresholds, with and without a remainder
+    # past their 16-element blocks
+    rng = np.random.default_rng(324)
+    for n in [17, 31, 32, 40, 127, 768]:
+        check(rng.uniform(-1, 1, n), rng.uniform(-1, 1, n))
+        check(rng.integers(-128, 128, n), rng.integers(-128, 128, n), dtype=np.int8)
+
+
+def test_vec_distance_cosine_extreme_magnitudes():
+    # squaring very small or very large f32 elements used to underflow or
+    # overflow the f32 magnitude accumulators, returning +-Inf, NaN or a wrong
+    # distance for nonzero finite vectors
+    # https://github.com/asg017/sqlite-vec/issues/324
+    vec_distance_cosine = lambda a, b: db.execute(
+        "select vec_distance_cosine(?, ?)", [_f32(a), _f32(b)]
+    ).fetchone()[0]
+
+    # the same 2-element vectors padded to 40 elements, past the SIMD kernels'
+    # threshold, with a remainder past their 16-element blocks
+    for pad in [0, 38]:
+        z = [0] * pad
+        for scale in [1e-45, 1e-30, 1e-25, 1e-20, 1.0, 1e20, 3e38]:
+            # cosine distance is invariant under positive scaling
+            assert vec_distance_cosine([1, 0] + z, [scale, 0] + z) == 0.0
+            assert vec_distance_cosine([scale, 0] + z, [1, 0] + z) == 0.0
+            assert vec_distance_cosine([scale, 0] + z, [scale, 0] + z) == 0.0
+            assert vec_distance_cosine([1, 0] + z, [-scale, 0] + z) == 2.0
+            assert vec_distance_cosine([1, 0] + z, [0, scale] + z) == 1.0
+            assert isclose(
+                vec_distance_cosine([1, 0] + z, [scale, scale] + z),
+                1 - 1 / np.sqrt(2),
+                abs_tol=1e-6,
+            )
 
 
 def test_vec_distance_hamming():
@@ -326,6 +407,10 @@ def test_vec_distance_l1():
     # check overflow
     check([127] * 20, [-128] * 20, dtype=np.int8)
     check([-128, 127], [127, -128], dtype=np.int8)
+    # Exercise NEON's 16- and 64-element loops, including scalar leftovers.
+    for n in (15, 16, 17, 63, 64, 65, 80, 81):
+        check([127] * n, [-128] * n, dtype=np.int8)
+        check([-128] * n, [127] * n, dtype=np.int8)
     check(
         [1, 2, 3, 4, 5, 6, 7, 8, 1, 1, 2, 3, 4, 5, 6, 7, 8, 1],
         [1, 20, 38, 23, 29, 4, 10, 9, 3, 1, 20, 38, 23, 29, 4, 10, 9, 3],
@@ -481,6 +566,18 @@ def test_vec_normalize():
         -0.3162277638912201,
         -0.6324555277824402,
     ]
+
+    # small and large nonzero vectors are normalized rather than treated as
+    # zero-magnitude or returned as a zero vector, the squared magnitude used
+    # to underflow/overflow f32
+    # https://github.com/asg017/sqlite-vec/issues/324
+    for scale in [1e-45, 1e-30, 1e-25, 1e-22, 1e-20, 1e20, 3e38]:
+        assert vec_normalize(_f32([scale, 0])) == _f32([1, 0])
+        assert vec_normalize(_f32([0, -scale])) == _f32([0, -1])
+        assert np.allclose(
+            np.frombuffer(vec_normalize(_f32([scale, scale])), dtype=np.float32),
+            [1 / np.sqrt(2)] * 2,
+        )
 
 
 def test_vec_slice():
@@ -929,6 +1026,31 @@ def test_vec0_drops():
     ] == []
 
 
+@pytest.mark.parametrize("index", ["", "indexed by hnsw()"])
+def test_vec0_failed_drop_preserves_live_vtab(index):
+    db = connect(EXT_PATH)
+    try:
+        db.execute(f"create virtual table t using vec0(v float[2] {index}, +doc blob)")
+        db.execute("insert into t(rowid,v,doc) values (1,'[1,0]',x'00ff')")
+        db.commit()
+        schema = execute_all(db, "select name,sql from sqlite_schema order by name")
+        db.set_authorizer(authorizer_deny_on(sqlite3.SQLITE_DROP_TABLE, "t_auxiliary"))
+        try:
+            with pytest.raises(sqlite3.Error):
+                db.execute("drop table t")
+        finally:
+            db.set_authorizer(None)
+        assert execute_all(db, "select name,sql from sqlite_schema order by name") == schema
+        assert execute_all(db, "select rowid,v,doc from t") == [dict(rowid=1,v=_f32([1,0]),doc=b"\x00\xff")]
+        db.execute("insert into t(rowid,v,doc) values (2,'[2,0]',NULL)")
+        db.commit()
+        assert db.execute("select count(*) from t").fetchone()[0] == 2
+        db.execute("drop table t")
+        assert not execute_all(db, "select name from sqlite_schema where name like 't%'")
+    finally:
+        db.close()
+
+
 def test_vec0_delete():
     db = connect(EXT_PATH)
     db.execute("create virtual table t1 using vec0(aaa float[4], chunk_size=8)")
@@ -989,6 +1111,7 @@ def test_vec0_delete():
             "validity": bitmap("00111111"),
         }
     ]
+    execute_all(db, "select rowid from t1")  # flush buffered vector bytes
     assert execute_all(db, "select * from t1_vector_chunks00") == [
         {
             "rowid": 1,
@@ -1097,6 +1220,14 @@ def test_vec0_delete_errors():
     db.commit()
     db.execute("begin")
     db.execute("UPDATE t1_chunks SET validity = zeroblob(1)")
+    with _raises(
+        "vec0 deletion error: validity bit is not set for main.t1_chunks.1 at 0"
+    ):
+        db.execute("delete from t1 where rowid = 1")
+    db.rollback()
+    # only the row's own bit counts, not a higher one in the same byte
+    db.execute("begin")
+    db.execute("UPDATE t1_chunks SET validity = x'02'")
     with _raises(
         "vec0 deletion error: validity bit is not set for main.t1_chunks.1 at 0"
     ):
@@ -1320,7 +1451,7 @@ def test_vec0_text_pk():
           create virtual table t using vec0(
             t_id text primary key,
             aaa float[1],
-            bbb float8[1],
+            bbb float[1],
             chunk_size=8
           );
         """
@@ -1437,7 +1568,7 @@ def test_vec0_best_index():
         """
           create virtual table t using vec0(
             aaa float[1],
-            bbb float8[1]
+            bbb float[1]
           );
         """
     )
@@ -1508,6 +1639,23 @@ def test_vec_each():
 
     with _raises("Input must have type BLOB (compact format) or TEXT (JSON), found NULL"):
       vec_each_f32(None)
+
+
+@pytest.mark.parametrize(
+    "vector, transform, expected",
+    [
+        (b"\x01\x80", "vec_bit(?)", [1] + [0] * 14 + [1]),
+        (
+            "[1,-1,0,2,-2,0,3,-3]",
+            "vec_quantize_binary(?)",
+            [1, 0, 0, 1, 0, 0, 1, 0],
+        ),
+    ],
+)
+def test_vec_each_bit(vector, transform, expected):
+    assert execute_all(
+        db, f"select rowid, value from vec_each({transform})", [vector]
+    ) == [{"rowid": i, "value": value} for i, value in enumerate(expected)]
 
 
 def test_vec0_constructor():
@@ -1713,6 +1861,39 @@ def test_vec0_create_errors():
     #    db.execute("insert into t1(a) values (X'AABBCCDD')")
     # db.set_authorizer(None)
     # db.rollback()
+
+
+@pytest.mark.skipif(
+    not SUPPORTS_VTAB_IN, reason="requires vtab `x in (...)` support in SQLite >=3.38"
+)
+def test_vec0_knn_rowid_in_far_apart():
+    # 2**32 + 1 and 1 differ by exactly 2**32, which narrows to 0 as an int,
+    # so a comparator that returns the difference reads them as equal.
+    db = connect(EXT_PATH)
+    db.execute("create virtual table v using vec0(a float[1], chunk_size=8)")
+    db.executemany(
+        "insert into v(rowid, a) values (?, ?)",
+        [(1, "[1]"), (2, "[2]"), (2**32 + 1, "[3]")],
+    )
+    rows = execute_all(
+        db, "select rowid from v where a match '[0]' and k = 10 and rowid in (1, 2)"
+    )
+    assert [row["rowid"] for row in rows] == [1, 2]
+
+    # Differences that overflow an int sort the list out of order, and the
+    # search then misses rowids that are in it.
+    ids = [(-1) ** i * (i + 1) * 3_000_000_000 + i for i in range(5)]
+    db.execute("delete from v")
+    db.executemany(
+        "insert into v(rowid, a) values (?, ?)",
+        [(rowid, f"[{i}]") for i, rowid in enumerate(ids)],
+    )
+    rows = execute_all(
+        db,
+        "select rowid from v where a match '[0]' and k = 10 and rowid in (select value from json_each(?))",
+        [json.dumps(ids)],
+    )
+    assert sorted(row["rowid"] for row in rows) == sorted(ids)
 
 
 def test_vec0_knn():
@@ -1985,6 +2166,7 @@ def test_smoke():
     assert chunk["rowids"] == b"\x01\x00\x00\x00\x00\x00\x00\x00" + bytearray(
         int(1024 * 8) - 8
     )
+    db.execute("select rowid from vec_xyz").fetchall()
     vchunk = db.execute("select * from vec_xyz_vector_chunks00").fetchone()
     assert vchunk["rowid"] == 1
     assert vchunk["vectors"] == b"\x00\x00\x00\x00\x00\x00\x80\x3f" + bytearray(
@@ -2001,6 +2183,7 @@ def test_smoke():
     )
     assert chunk["chunk_id"] == 1
     assert chunk["validity"] == b"\x03" + bytearray(int(1024 / 8) - 1)
+    db.execute("select rowid from vec_xyz").fetchall()
     vchunk = db.execute("select * from vec_xyz_vector_chunks00").fetchone()
     assert vchunk["rowid"] == 1
     assert (
@@ -2014,6 +2197,7 @@ def test_smoke():
     chunk = db.execute("select * from vec_xyz_chunks").fetchone()
     assert chunk["chunk_id"] == 1
     assert chunk["validity"] == b"\x07" + bytearray(int(1024 / 8) - 1)
+    db.execute("select rowid from vec_xyz").fetchall()
     assert (
         chunk["rowids"]
         == b"\x01\x00\x00\x00\x00\x00\x00\x00"
@@ -2183,6 +2367,56 @@ def test_vec0_distance_metric():
     ]
 
 
+def test_vec0_column_option_malformed_value():
+    # vec0_parse_vector_column's "option value" guard used to be:
+    #   if (rc != VEC0_TOKEN_RESULT_SOME && token.token_type != TOKEN_TYPE_IDENTIFIER)
+    # With && instead of ||, hitting EOF right after "distance_metric=" left
+    # `token` uninitialised and the guard could spuriously not fire, falling
+    # through to use token.start/token.end (uninitialised) as the option value.
+    # Fixed to || so any non-identifier token (including EOF, where rc !=
+    # VEC0_TOKEN_RESULT_SOME) deterministically rejects the column definition.
+    with pytest.raises(sqlite3.DatabaseError):
+        db.execute("create virtual table t using vec0(a float[2] distance_metric=)")
+
+
+def test_vec0_cosine_extreme_magnitudes():
+    # tiny or huge nonzero vectors used to get +-Inf, NaN or wrong cosine
+    # distances, which ranked them ahead of (or behind) the true nearest
+    # neighbors
+    # https://github.com/asg017/sqlite-vec/issues/324
+    db = connect(EXT_PATH)
+    db.execute("create virtual table v using vec0(a float[2] distance_metric=cosine)")
+    db.executemany(
+        "insert into v(rowid, a) values (?, ?)",
+        [
+            (1, _f32([0.9, 0.1])),
+            (2, _f32([1e-25, 0])),
+            (3, _f32([1e-25, 1e-25])),
+            (4, _f32([-1e-25, 0])),
+            (5, _f32([1e-30, 0])),
+            (6, _f32([3e38, 3e38])),
+        ],
+    )
+
+    expected = [
+        {"rowid": 2, "distance": 0.0},
+        {"rowid": 5, "distance": 0.0},
+        {"rowid": 1, "distance": 0.006116265896707773},
+        {"rowid": 3, "distance": 0.2928932309150696},
+        {"rowid": 6, "distance": 0.2928932309150696},
+        {"rowid": 4, "distance": 2.0},
+    ]
+    for query in ([1, 0], [1e-25, 0], [3e38, 0]):
+        rows = execute_all(
+            db,
+            "select rowid, distance from v where a match ? and k = 6",
+            [_f32(query)],
+        )
+        # the order of equidistant rows is unspecified
+        assert sorted(rows, key=lambda r: (r["distance"], r["rowid"])) == expected
+        assert [r["distance"] for r in rows] == [r["distance"] for r in expected]
+
+
 def test_vec0_vacuum():
     db = connect(EXT_PATH)
     db.execute("create virtual table vec_t using vec0(a float[1]);")
@@ -2283,10 +2517,281 @@ def test_coverage():
         for member in inspect.getmembers(current_module)
         if member[0].startswith("test_")
     ]
-    funcs_with_tests = set([x.replace("test_", "") for x in test_methods])
+    funcs_with_tests = set([x.replace("test_", "", 1) for x in test_methods])
     for func in [*FUNCTIONS, *MODULES]:
         assert func in funcs_with_tests, f"{func} is not tested"
 
 
+def _one(sql, *args):
+    return db.execute(sql, args).fetchone()[0]
+
+
+def _f32_pack(v):
+    return struct.pack("%sf" % len(v), *v)
+
+
+def test_vec_distance_dot():
+    assert _one("select vec_distance_dot('[1,2,3]', '[4,5,6]')") == -32.0
+    # NEON path (>=16 dims) plus scalar tail
+    import random as _random
+
+    rng = _random.Random(0)
+    a = [rng.uniform(-1, 1) for _ in range(37)]
+    b = [rng.uniform(-1, 1) for _ in range(37)]
+    got = _one("select vec_distance_dot(?, ?)", _f32_pack(a), _f32_pack(b))
+    assert got == pytest.approx(-sum(x * y for x, y in zip(a, b)), rel=1e-5)
+    assert _one("select vec_distance_dot(vec_int8('[1,2]'), vec_int8('[3,-4]'))") == 5.0
+    with pytest.raises(sqlite3.OperationalError, match="bitvectors"):
+        _one("select vec_distance_dot(vec_bit(X'FF'), vec_bit(X'0F'))")
+
+
+def test_vec_distance_jaccard():
+    # 0b11110000 vs 0b00110011: inter 2, union 6
+    assert _one("select vec_distance_jaccard(vec_bit(X'F0'), vec_bit(X'33'))") == pytest.approx(1 - 2 / 6)
+    assert _one("select vec_distance_jaccard(vec_bit(X'00'), vec_bit(X'00'))") == 0.0
+    with pytest.raises(sqlite3.OperationalError, match="bitvectors"):
+        _one("select vec_distance_jaccard('[1]', '[1]')")
+
+
+def test_vec_concat():
+    assert _one("select vec_to_json(vec_concat('[1,2]', '[3]'))") == "[1.000000,2.000000,3.000000]"
+    assert _one("select vec_type(vec_concat(vec_int8('[1]'), vec_int8('[2]')))") == "int8"
+    assert _one("select vec_length(vec_concat(vec_bit(X'FF'), vec_bit(X'00')))") == 16
+    with pytest.raises(sqlite3.OperationalError, match="different types"):
+        _one("select vec_concat('[1]', vec_int8('[1]'))")
+
+
+def test_vec_sparse():
+    assert _one("select vec_sparse_to_json(vec_sparse('{\"7\": 2, \"3\": 0.5, \"9\": 0}'))") == '{"3":0.5,"7":2.0}'
+    # dense input keeps nonzero elements with their positions
+    assert _one("select vec_sparse_to_json(vec_sparse('[0, 1.5, 0, -2]'))") == '{"1":1.5,"3":-2.0}'
+    assert _one("select length(vec_sparse('{}'))") == 0
+    for bad in ['{"-1": 1}', '{"a": 1}', '{"1": 1, "1": 2}', '{"1" 1}']:
+        with pytest.raises(sqlite3.OperationalError):
+            _one("select vec_sparse(?)", bad)
+
+
+def test_vec_sparse_to_json():
+    assert _one("select vec_sparse_to_json(vec_sparse('{\"4294967295\": 1}'))") == '{"4294967295":1.0}'
+    with pytest.raises(sqlite3.OperationalError, match="malformed"):
+        _one("select vec_sparse_to_json(X'0102')")
+
+
+def test_vec_sparse_distance_dot():
+    a = "vec_sparse('{\"1\": 2, \"5\": 3, \"9\": 1}')"
+    b = "vec_sparse('{\"5\": 4, \"9\": -1, \"12\": 7}')"
+    assert _one(f"select vec_sparse_distance_dot({a}, {b})") == -11.0
+    assert _one(f"select vec_sparse_distance_dot({a}, vec_sparse('{{}}'))") == 0.0
+
+
+def test_vec_sparse_distance_cosine():
+    a = "vec_sparse('{\"1\": 1, \"2\": 1}')"
+    assert _one(f"select vec_sparse_distance_cosine({a}, {a})") == pytest.approx(0.0)
+    assert _one(f"select vec_sparse_distance_cosine({a}, vec_sparse('{{\"3\": 1}}'))") == pytest.approx(1.0)
+    assert _one(f"select vec_sparse_distance_cosine({a}, vec_sparse('{{}}'))") is None
+
+
+def test_vec_file_each(tmp_path):
+    path = str(tmp_path / "data.fvecs")
+    with open(path, "wb") as f:
+        for v in ([1.0, 2.0], [3.0, 4.0]):
+            f.write(struct.pack("<i", len(v)))
+            f.write(struct.pack("<2f", *v))
+    rows = db.execute(
+        "select rowid, vec_to_json(vector) from vec_file_each(?)", [path]
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        (0, "[1.000000,2.000000]"),
+        (1, "[3.000000,4.000000]"),
+    ]
+
+
+def test_vec_sparse_each():
+    rows = db.execute(
+        "select idx, value from vec_sparse_each(vec_sparse('{\"10\": 0.25, \"2\": 4}'))"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [(2, 4.0), (10, 0.25)]
+    # an inverted index over sparse vectors is a plain SQLite table
+    d = connect(EXT_PATH)
+    d.execute("create table docs(id integer primary key, sv blob)")
+    d.executemany("insert into docs values (?, vec_sparse(?))",
+                  [(1, '{"1": 1, "2": 1}'), (2, '{"2": 3}'), (3, '{"7": 5}')])
+    d.execute("create table postings(term, doc, w, primary key (term, doc)) without rowid")
+    d.execute("insert into postings select e.idx, docs.id, e.value from docs, vec_sparse_each(docs.sv) e")
+    got = d.execute("""
+      select p.doc, sum(p.w * q.value) as score
+      from vec_sparse_each(vec_sparse('{"2": 1, "7": 0.1}')) q
+      join postings p on p.term = q.idx
+      group by p.doc order by score desc
+    """).fetchall()
+    assert [tuple(r) for r in got] == [(2, 3.0), (1, 1.0), (3, pytest.approx(0.5))]
+
+
+def test_vec_rrf():
+    assert _one("select vec_rrf(1, 1)") == pytest.approx(2 / 61)
+    assert _one("select vec_rrf(1, null)") == pytest.approx(1 / 61)
+    assert _one("select vec_rrf()") == 0.0
+    with pytest.raises(sqlite3.OperationalError, match="start at 1"):
+        _one("select vec_rrf(0)")
+
+
+def test_vec_rrf_fts5_hybrid():
+    # FTS5 supplies BM25 ranking; vec_rrf fuses it with a vec0 KNN query
+    d = connect(EXT_PATH)
+    d.execute("create virtual table fts_docs using fts5(body)")
+    d.execute("create virtual table vec_docs using vec0(embedding float[2])")
+    docs = {
+        1: ("apple pie recipe", "[1, 0]"),
+        2: ("apple apple orchard", "[0, 1]"),
+        3: ("banana bread", "[0.9, 0.1]"),
+        4: ("cherry tart", "[-1, 0]"),
+    }
+    for rowid, (body, emb) in docs.items():
+        d.execute("insert into fts_docs(rowid, body) values (?, ?)", [rowid, body])
+        d.execute("insert into vec_docs(rowid, embedding) values (?, ?)", [rowid, emb])
+    got = d.execute("""
+      with knn as (
+        select rowid, row_number() over (order by distance) as r
+        from vec_docs where embedding match '[1, 0]' and k = 3
+      ),
+      fts as (
+        select rowid, row_number() over (order by rank) as r
+        from fts_docs where fts_docs match 'apple' limit 3
+      )
+      select coalesce(knn.rowid, fts.rowid) as rowid, vec_rrf(knn.r, fts.r) as score
+      from knn full outer join fts on knn.rowid = fts.rowid
+      order by score desc, rowid
+    """).fetchall()
+    # knn ranks: 1, 3, 2; fts (bm25) ranks: 2, 1
+    assert [r[0] for r in got] == [1, 2, 3]
+    assert got[0][1] == pytest.approx(1 / 61 + 1 / 62)
+    assert got[1][1] == pytest.approx(1 / 63 + 1 / 61)
+    assert got[2][1] == pytest.approx(1 / 62)
+    # weighted RRF needs no new function: weight each term in SQL
+    w = d.execute("""
+      with knn as (select rowid, row_number() over (order by distance) as r
+                   from vec_docs where embedding match '[1, 0]' and k = 3)
+      select rowid, 0.3 / (60 + r) from knn where rowid = 1
+    """).fetchone()
+    assert w[1] == pytest.approx(0.3 / 61)
+
+
+def test_vec_rrf_scoped_hybrid_recipe():
+    d = connect(EXT_PATH)
+    d.executescript("""
+      create table doc_scope(id integer primary key, tenant text, valid_from integer,
+                             valid_to integer, invalidated_at integer, source_id text);
+      create virtual table vec_docs using vec0(embedding float[2]);
+      create virtual table fts_docs using fts5(body);
+    """)
+    rows = [
+        (1, "other", 0, None, None, "episode:other", "[0,0]"),
+        (2, "ours", 0, None, 90, "episode:invalidated", "[0.1,0]"),
+        (3, "ours", 0, 100, None, "episode:expired", "[0.2,0]"),
+        (4, "ours", 110, None, None, "episode:future", "[0.3,0]"),
+        (5, "ours", 0, 101, None, "episode:valid-a", "[2,0]"),
+        (6, "ours", 100, None, None, "episode:valid-b", "[3,0]"),
+    ]
+    for row in rows:
+        d.execute("insert into doc_scope values (?,?,?,?,?,?)", row[:6])
+        d.execute("insert into vec_docs(rowid,embedding) values (?,?)", [row[0], row[6]])
+        d.execute("insert into fts_docs(rowid,body) values (?, 'deploy procedure')", [row[0]])
+    # Scoped hybrid query (archived in Wiki Hybrid-Search-Guide) verified so
+    # eligibility and branch limits cannot drift.
+    sql = """
+with eligible as materialized (
+  select id from doc_scope
+  where tenant = :tenant and invalidated_at is null
+    and valid_from <= :as_of
+    and (valid_to is null or valid_to > :as_of)
+),
+knn as (
+  select rowid, distance, row_number() over (order by distance) as r
+  from vec_docs
+  where embedding match :q_vec and k = :branch_limit
+    and rowid in (select id from eligible)
+),
+fts as (
+  select rowid, row_number() over (order by rank, rowid) as r
+  from fts_docs
+  where fts_docs match :q_text
+    and exists (select 1 from eligible where eligible.id = fts_docs.rowid)
+  order by rank, rowid limit :branch_limit
+)
+select coalesce(knn.rowid, fts.rowid) as id,
+       vec_rrf(knn.r, fts.r) as score,
+       knn.r as vector_rank, fts.r as keyword_rank,
+       knn.distance as vector_distance, scope.source_id
+from knn full outer join fts on knn.rowid = fts.rowid
+join doc_scope scope on scope.id = coalesce(knn.rowid, fts.rowid)
+order by score desc, id
+limit 10;
+"""
+    params = dict(tenant="ours", as_of=100, q_vec="[0,0]", q_text="deploy", branch_limit=2)
+    result = d.execute(sql, params).fetchall()
+    assert [r[0] for r in result] == [5, 6]
+    assert [r[1] for r in result] == pytest.approx([2 / 61, 2 / 62])
+    assert [tuple(r[2:]) for r in result] == [
+        (1, 1, 2.0, "episode:valid-a"), (2, 2, 3.0, "episode:valid-b")]
+    assert [r[0] for r in d.execute(sql, dict(params, as_of=101))] == [6]
+    # Global top-2 is occupied by ineligible rows in both branches.
+    late = d.execute("""
+      with knn as materialized (
+        select rowid from vec_docs where embedding match :q_vec and k=:branch_limit
+      ), fts as materialized (
+        select rowid from fts_docs where fts_docs match :q_text
+        order by rank,rowid limit :branch_limit
+      ), candidates as (select rowid from knn union select rowid from fts)
+      select c.rowid from candidates c join doc_scope s on s.id=c.rowid
+      where s.tenant=:tenant and s.invalidated_at is null and s.valid_from<=:as_of
+        and (s.valid_to is null or s.valid_to>:as_of)
+    """, params).fetchall()
+    assert late == []
+    d.execute("savepoint invalidate")
+    d.execute("update doc_scope set invalidated_at=100 where id=5")
+    assert [r[0] for r in d.execute(sql, params)] == [6]
+    d.execute("rollback to invalidate")
+    d.execute("release invalidate")
+    assert [r[0] for r in d.execute(sql, params)] == [5, 6]
+    d.execute("update fts_docs set body='other text' where rowid=6")
+    vector_only = d.execute(sql, params).fetchall()[1]
+    assert tuple(vector_only[2:]) == (2, None, 3.0, "episode:valid-b")
+    assert vector_only[1] == pytest.approx(1 / 62)
+
+    # A keyword-only candidate keeps its rank, NULL distance and source provenance.
+    d.execute("insert into doc_scope values (7,'ours',0,null,null,'episode:keyword-only')")
+    d.execute("insert into vec_docs(rowid,embedding) values (7,'[99,0]')")
+    d.execute("insert into fts_docs(rowid,body) values (7,'deploy procedure')")
+    result = d.execute(sql, params).fetchall()
+    assert [r[0] for r in result] == [5, 6, 7]
+    assert tuple(result[2][2:]) == (None, 2, None, "episode:keyword-only")
+    assert result[2][1] == pytest.approx(1 / 62)
+    assert d.execute(sql, dict(params, tenant="absent")).fetchall() == []
+
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_graph_bfs():
+    db.execute("create temp table graph_smoke(src, dst)")
+    db.execute("insert into graph_smoke values (1, 2), (2, 3)")
+    rows = db.execute("select node, depth from graph_bfs('graph_smoke', 'src', 'dst', 1)").fetchall()
+    assert [tuple(r) for r in rows] == [(1, 0), (2, 1), (3, 2)]
+    db.execute("drop table graph_smoke")
+
+
+def test_graph_shortest_path():
+    db.execute("create temp table graph_smoke(src, dst)")
+    db.execute("insert into graph_smoke values (1, 2), (2, 3), (1, 3)")
+    rows = db.execute("select step, node from graph_shortest_path('graph_smoke', 'src', 'dst', 1, 3)").fetchall()
+    assert [tuple(r) for r in rows] == [(0, 1), (1, 3)]
+    db.execute("drop table graph_smoke")
+
+
+def test_graph_cache_bytes():
+    db = sqlite3.connect(":memory:")
+    db.enable_load_extension(True)
+    db.load_extension(EXT_PATH)
+    assert db.execute("select graph_cache_bytes()").fetchone() == (0,)

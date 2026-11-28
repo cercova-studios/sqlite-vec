@@ -28,7 +28,20 @@ endif
 
 ifdef CONFIG_LINUX
 LOADABLE_EXTENSION=so
-CFLAGS += -lm
+# Link-time libraries, kept OUT of CFLAGS so they land AFTER the object/archive
+# inputs on each link line. GNU ld with --as-needed (the Debian/Ubuntu default)
+# drops a library placed before the inputs that reference it, which otherwise
+# leaves sqrt/pow/ceil (libm) and pthread_* (libsqlite3, built threadsafe)
+# undefined. See asg017/sqlite-vec#84 and #93.
+#
+# The loadable extension is just sqlite-vec.c: it references libm (sqrt/pow/...)
+# but no raw pthread/dl symbols (SQLite is resolved by the host at load time),
+# so it links libm only. dl/pthread are needed solely by targets that embed the
+# threadsafe SQLite amalgamation (cli, static-into-exe, test-unit). Keeping
+# dl/pthread off the loadable also fixes Android/Bionic cross-builds, which run
+# on a Linux host (so CONFIG_LINUX) but have no standalone libpthread.
+LOADABLE_LIBS += -lm
+LINK_LIBS += -lm -ldl -lpthread
 endif
 
 ifdef CONFIG_WINDOWS
@@ -46,6 +59,14 @@ ifndef OMIT_SIMD
 	ifeq ($(findstring android,$(CC)),)
 	ifneq ($(filter avx,$(shell grep -o 'avx[^ ]*' /proc/cpuinfo 2>/dev/null | head -1)),)
 	CFLAGS += -mavx -mavx2 -DSQLITE_VEC_ENABLE_AVX
+	endif
+	# NEON is in the arm64 baseline (GCC and Clang define __ARM_NEON for
+	# aarch64 with no -m flag), so the build needs only the define. It follows
+	# the compiler's target, not uname: 32-bit Raspberry Pi OS runs a 64-bit
+	# kernel, so uname says aarch64 while gcc targets 32-bit ARM, which lacks
+	# the AArch64-only intrinsics the NEON kernels use.
+	ifneq ($(filter aarch64-%,$(shell $(CC) -dumpmachine)),)
+	CFLAGS += -DSQLITE_VEC_ENABLE_NEON
 	endif
 	endif
 	endif
@@ -68,85 +89,68 @@ $(prefix):
 	mkdir -p $(prefix)
 
 TARGET_LOADABLE=$(prefix)/vec0.$(LOADABLE_EXTENSION)
+# The hybrid extension: the C core plus lance0 (lance/), one library.
+# Needs Rust and protoc; the C targets never depend on it.
+TARGET_HYBRID=$(prefix)/vec0_lance.$(LOADABLE_EXTENSION)
+ifdef CONFIG_WINDOWS
+HYBRID_BUILT=lance/target/release/sqlite_vec_lance.dll
+else
+HYBRID_BUILT=lance/target/release/libsqlite_vec_lance.$(LOADABLE_EXTENSION)
+endif
 TARGET_STATIC=$(prefix)/libsqlite_vec0.a
 TARGET_STATIC_H=$(prefix)/sqlite-vec.h
 TARGET_CLI=$(prefix)/sqlite3
 
 loadable: $(TARGET_LOADABLE)
-static: $(TARGET_STATIC)
+hybrid: $(prefix)
+	cargo build --release --manifest-path lance/Cargo.toml
+	cp $(HYBRID_BUILT) $(TARGET_HYBRID)
+static: $(TARGET_STATIC) $(TARGET_STATIC_H)
+# Standalone SQLite CLI with vec0 registered on each opened connection.
 cli: $(TARGET_CLI)
 
 all: loadable static cli
 
 OBJS_DIR=$(prefix)/.objs
-LIBS_DIR=$(prefix)/.libs
 BUILD_DIR=$(prefix)/.build
 
-$(OBJS_DIR): $(prefix)
+$(OBJS_DIR): | $(prefix)
 	mkdir -p $@
 
-$(LIBS_DIR): $(prefix)
-	mkdir -p $@
-
-$(BUILD_DIR): $(prefix)
+$(BUILD_DIR): | $(prefix)
 	mkdir -p $@
 
 
-$(TARGET_LOADABLE): sqlite-vec.c sqlite-vec.h $(prefix)
+VEC_SOURCES=sqlite-vec.c $(wildcard sqlite-vec-*.c)
+
+$(TARGET_LOADABLE): $(VEC_SOURCES) sqlite-vec.h | $(prefix)
 	$(CC) \
 		-fPIC -shared \
 		-Wall -Wextra \
 		-Ivendor/ \
 		-O3 \
 		$(CFLAGS) \
-		$< -o $@
+		$< $(LOADABLE_LIBS) -o $@
 
-$(TARGET_STATIC): sqlite-vec.c sqlite-vec.h $(prefix) $(OBJS_DIR)
-	$(CC) -Ivendor/ $(CFLAGS) -DSQLITE_CORE -DSQLITE_VEC_STATIC \
-	-O3 -c  $< -o $(OBJS_DIR)/vec.o
+$(TARGET_STATIC): $(VEC_SOURCES) sqlite-vec.h | $(prefix) $(OBJS_DIR)
+	$(CC) -Ivendor/ -O3 $(CFLAGS) -DSQLITE_CORE -DSQLITE_VEC_STATIC \
+	-c  $< -o $(OBJS_DIR)/vec.o
 	$(AR) rcs $@ $(OBJS_DIR)/vec.o
 
-$(TARGET_STATIC_H): sqlite-vec.h $(prefix)
+$(TARGET_STATIC_H): sqlite-vec.h | $(prefix)
 	cp $< $@
 
 
-$(OBJS_DIR)/sqlite3.o: vendor/sqlite3.c $(OBJS_DIR)
-	$(CC) -c -g3 -O3 -DSQLITE_EXTRA_INIT=core_init -DSQLITE_CORE -DSQLITE_ENABLE_STMT_SCANSTATUS -DSQLITE_ENABLE_BYTECODE_VTAB -DSQLITE_ENABLE_EXPLAIN_COMMENTS -I./vendor $< -o $@
-
-$(LIBS_DIR)/sqlite3.a: $(OBJS_DIR)/sqlite3.o $(LIBS_DIR)
-	$(AR) rcs $@ $<
-
-$(BUILD_DIR)/shell-new.c: vendor/shell.c $(BUILD_DIR)
-	sed 's/\/\*extra-version-info\*\//EXTRA_TODO/g' $< > $@
-
-$(OBJS_DIR)/shell.o: $(BUILD_DIR)/shell-new.c $(OBJS_DIR)
-	$(CC) -c -g3 -O3 \
-		-I./vendor \
-		-DSQLITE_ENABLE_STMT_SCANSTATUS -DSQLITE_ENABLE_BYTECODE_VTAB -DSQLITE_ENABLE_EXPLAIN_COMMENTS \
-		-DEXTRA_TODO="\"CUSTOMBUILD:sqlite-vec\n\"" \
-		$< -o $@
-
-$(LIBS_DIR)/shell.a: $(OBJS_DIR)/shell.o $(LIBS_DIR)
-	$(AR) rcs $@ $<
-
-$(OBJS_DIR)/sqlite-vec.o: sqlite-vec.c $(OBJS_DIR)
-	$(CC) -c -g3 -Ivendor/ -I./ $(CFLAGS) $< -o $@
-
-$(LIBS_DIR)/sqlite-vec.a: $(OBJS_DIR)/sqlite-vec.o $(LIBS_DIR)
-	$(AR) rcs $@ $<
-
-
-$(TARGET_CLI): sqlite-vec.h $(LIBS_DIR)/sqlite-vec.a $(LIBS_DIR)/shell.a $(LIBS_DIR)/sqlite3.a examples/sqlite3-cli/core_init.c $(prefix)
-	$(CC) -g3  \
-	-Ivendor/ -I./ \
+$(TARGET_CLI): $(VEC_SOURCES) sqlite-vec.h vendor/sqlite3.c vendor/sqlite3.h \
+               vendor/sqlite3ext.h vendor/shell.c examples/sqlite3-cli/core_init.c | $(prefix)
+	$(CC) -O2 -g \
 	-DSQLITE_CORE \
-	-DSQLITE_VEC_STATIC \
-	-DSQLITE_THREADSAFE=0 -DSQLITE_ENABLE_FTS4 \
-	-DSQLITE_ENABLE_STMT_SCANSTATUS -DSQLITE_ENABLE_BYTECODE_VTAB -DSQLITE_ENABLE_EXPLAIN_COMMENTS \
 	-DSQLITE_EXTRA_INIT=core_init \
+	-DSQLITE_THREADSAFE=0 \
+	-Ivendor/ -I./ \
 	$(CFLAGS) \
-	-ldl -lm \
-	examples/sqlite3-cli/core_init.c $(LIBS_DIR)/shell.a $(LIBS_DIR)/sqlite3.a $(LIBS_DIR)/sqlite-vec.a -o $@
+	vendor/sqlite3.c vendor/shell.c sqlite-vec.c examples/sqlite3-cli/core_init.c \
+	$(LINK_LIBS) -o $@
 
 
 sqlite-vec.h: sqlite-vec.h.tmpl VERSION
@@ -166,7 +170,7 @@ TARGET_AMALGAMATION=$(prefix)/sqlite-vec.c
 
 amalgamation: $(TARGET_AMALGAMATION)
 
-$(TARGET_AMALGAMATION): sqlite-vec.c $(wildcard sqlite-vec-*.c) scripts/amalgamate.py $(prefix)
+$(TARGET_AMALGAMATION): $(VEC_SOURCES) scripts/amalgamate.py | $(prefix)
 	python3 scripts/amalgamate.py sqlite-vec.c > $@
 
 FORMAT_FILES=sqlite-vec.h sqlite-vec.c
@@ -188,12 +192,15 @@ evidence-of:
 test:
 	sqlite3 :memory: '.read test.sql'
 
-.PHONY: version loadable static test clean gh-release evidence-of install uninstall amalgamation
+.PHONY: version loadable hybrid test-hybrid test-unit static cli test clean gh-release evidence-of install uninstall amalgamation
 
 publish-release:
 	./scripts/publish-release.sh
 
 # -k test_vec0_update
+test-hybrid: hybrid
+	uv run --managed-python --project tests pytest -vv -s -x tests/test-hybrid.py
+
 test-loadable: loadable
 	uv run --managed-python --project tests pytest -vv -s -x . tests/test-*.py
 
@@ -203,23 +210,16 @@ test-loadable-snapshot-update: loadable
 test-loadable-watch:
 	watchexec --exts c,py,Makefile --clear -- make test-loadable
 
-test-unit:
-	$(CC) -DSQLITE_CORE -DSQLITE_VEC_TEST -DSQLITE_VEC_ENABLE_RESCORE -DSQLITE_VEC_ENABLE_DISKANN=1 tests/test-unit.c sqlite-vec.c vendor/sqlite3.c -I./ -Ivendor $(CFLAGS) -o $(prefix)/test-unit && $(prefix)/test-unit
+test-unit: sqlite-vec.h $(prefix)
+	$(CC) -DSQLITE_CORE -DSQLITE_VEC_TEST -DSQLITE_VEC_EXPERIMENTAL_IVF_ENABLE=1 tests/test-unit.c vendor/sqlite3.c -I./ -Ivendor $(CFLAGS) $(LINK_LIBS) -o $(prefix)/test-unit && $(prefix)/test-unit
 
-# Standalone sqlite3 CLI with vec0 compiled in. Useful for benchmarking,
-# profiling (has debug symbols), and scripting without .load_extension.
-#   make cli
-#   dist/sqlite3 :memory: "SELECT vec_version()"
-#   dist/sqlite3 < script.sql
-cli: sqlite-vec.h $(prefix)
-	$(CC) -O2 -g \
-	-DSQLITE_CORE \
-	-DSQLITE_EXTRA_INIT=core_init \
-	-DSQLITE_THREADSAFE=0 \
-	-Ivendor/ -I./ \
-	$(CFLAGS) \
-	vendor/sqlite3.c vendor/shell.c sqlite-vec.c examples/sqlite3-cli/core_init.c \
-	-ldl -lm -o $(prefix)/sqlite3
+.PHONY: test-packaging
+test-packaging: sqlite-vec.h
+	python3 tests/packaging.py
+
+.PHONY: test-rust-packaging
+test-rust-packaging:
+	python3 tests/rust-packaging.py -v
 
 fuzz-build:
 	$(MAKE) -C tests/fuzz all

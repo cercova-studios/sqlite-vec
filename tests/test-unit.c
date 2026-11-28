@@ -1,11 +1,13 @@
-#include "../sqlite-vec.h"
-#include "sqlite-vec-internal.h"
+// Include the core so tests use its actual internal types and definitions.
+#include "../sqlite-vec.c"
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
 #include <math.h>
 
-#define countof(x) (sizeof(x) / sizeof((x)[0]))
+#ifdef NDEBUG
+#error "Unit tests require assertions"
+#endif
 
 // Tests vec0_token_next(), the low-level tokenizer that extracts the next
 // token from a raw char range. Covers every token type (identifier, digit,
@@ -577,7 +579,7 @@ void test_vec0_parse_vector_column() {
     assert(rc == SQLITE_ERROR);
   }
 
-#if SQLITE_VEC_ENABLE_IVF
+#if SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE
   // IVF: indexed by ivf() — defaults
   {
     const char *input = "v float[4] indexed by ivf()";
@@ -649,9 +651,9 @@ void test_vec0_parse_vector_column() {
     assert(rc == SQLITE_ERROR);
   }
 
-  // IVF error: unknown index type (hnsw not supported)
+  // IVF error: unknown index type
   {
-    const char *input = "v float[4] indexed by hnsw()";
+    const char *input = "v float[4] indexed by unknown_index()";
     rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
     assert(rc == SQLITE_ERROR);
   }
@@ -751,7 +753,7 @@ void test_vec0_parse_vector_column() {
     rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
     assert(rc == SQLITE_ERROR);
   }
-#endif /* SQLITE_VEC_ENABLE_IVF */
+#endif /* SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE */
 
   printf("  All vec0_parse_vector_column tests passed.\n");
 }
@@ -936,7 +938,7 @@ void test_distance_hamming() {
   printf("  All distance_hamming tests passed.\n");
 }
 
-#ifdef SQLITE_VEC_ENABLE_RESCORE
+#if SQLITE_VEC_ENABLE_RESCORE
 
 void test_rescore_quantize_float_to_bit() {
   printf("Starting %s...\n", __func__);
@@ -992,12 +994,147 @@ void test_rescore_quantize_float_to_int8() {
   printf("Starting %s...\n", __func__);
   int8_t dst[256];
 
-  // Uniform vector -> all zeros (range=0)
+  // Uniform values above 1 clamp to the upper bound.
   {
     float src[8] = {5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f, 5.0f};
     _test_rescore_quantize_float_to_int8(src, dst, 8);
     for (int i = 0; i < 8; i++) {
-#if SQLITE_VEC_ENABLE_IVF
+      assert(dst[i] == 127);
+    }
+  }
+
+  // Zero maps to zero; the upper endpoint permits float rounding.
+  {
+    float src[2] = {0.0f, 1.0f};
+    _test_rescore_quantize_float_to_int8(src, dst, 2);
+    assert(dst[0] == 0);
+    assert(dst[1] >= 126 && dst[1] <= 127);
+  }
+
+  // The lower endpoint maps to -128, independently of the vector range.
+  {
+    float src[2] = {-1.0f, 0.0f};
+    _test_rescore_quantize_float_to_int8(src, dst, 2);
+    assert(dst[0] == -128);
+    assert(dst[1] == 0);
+  }
+
+  // A single value above 1 also clamps to the upper bound.
+  {
+    float src[1] = {42.0f};
+    _test_rescore_quantize_float_to_int8(src, dst, 1);
+    assert(dst[0] == 127);
+  }
+
+  // Verify range: all outputs in [-128, 127], min near -128, max near 127
+  {
+    float src[4] = {-100.0f, 0.0f, 100.0f, 50.0f};
+    _test_rescore_quantize_float_to_int8(src, dst, 4);
+    for (int i = 0; i < 4; i++) {
+      assert(dst[i] >= -128 && dst[i] <= 127);
+    }
+    // Values outside [-1, 1] clamp; zero keeps its fixed mapping.
+    assert(dst[0] == -128);
+    assert(dst[1] == 0);
+    assert(dst[2] == 127);
+    assert(dst[3] == 127);
+  }
+
+  printf("  All rescore_quantize_float_to_int8 tests passed.\n");
+}
+
+void test_rescore_quantized_byte_size() {
+  printf("Starting %s...\n", __func__);
+
+  // Bit quantizer: dims/8
+  assert(_test_rescore_quantized_byte_size_bit(128) == 16);
+  assert(_test_rescore_quantized_byte_size_bit(8) == 1);
+  assert(_test_rescore_quantized_byte_size_bit(1024) == 128);
+
+  // Int8 quantizer: dims
+  assert(_test_rescore_quantized_byte_size_int8(128) == 128);
+  assert(_test_rescore_quantized_byte_size_int8(8) == 8);
+  assert(_test_rescore_quantized_byte_size_int8(1024) == 1024);
+
+  printf("  All rescore_quantized_byte_size tests passed.\n");
+}
+
+void test_vec0_parse_vector_column_rescore() {
+  printf("Starting %s...\n", __func__);
+  struct VectorColumnDefinition col;
+  int rc;
+
+  // Basic bit quantizer
+  {
+    const char *input = "emb float[128] indexed by rescore(quantizer=bit)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
+    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_BIT);
+    assert(col.rescore.oversample == 8); // default
+    assert(col.dimensions == 128);
+    sqlite3_free(col.name);
+  }
+
+  // Int8 quantizer
+  {
+    const char *input = "emb float[128] indexed by rescore(quantizer=int8)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
+    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_INT8);
+    sqlite3_free(col.name);
+  }
+
+  // Bit quantizer with oversample
+  {
+    const char *input = "emb float[128] indexed by rescore(quantizer=bit, oversample=16)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
+    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_BIT);
+    assert(col.rescore.oversample == 16);
+    sqlite3_free(col.name);
+  }
+
+  // Error: non-float element type
+  {
+    const char *input = "emb int8[128] indexed by rescore(quantizer=bit)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_ERROR);
+  }
+
+  // Error: dims not divisible by 8 for bit quantizer
+  {
+    const char *input = "emb float[100] indexed by rescore(quantizer=bit)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_ERROR);
+  }
+
+  // Error: missing quantizer
+  {
+    const char *input = "emb float[128] indexed by rescore(oversample=8)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_ERROR);
+  }
+
+  // With distance_metric=cosine
+  {
+    const char *input = "emb float[128] distance_metric=cosine indexed by rescore(quantizer=int8)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
+    assert(col.distance_metric == VEC0_DISTANCE_METRIC_COSINE);
+    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_INT8);
+    sqlite3_free(col.name);
+  }
+
+  printf("  All vec0_parse_vector_column_rescore tests passed.\n");
+}
+
+#endif /* SQLITE_VEC_ENABLE_RESCORE */
+
+#if SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE
 void test_ivf_quantize_int8() {
   printf("Starting %s...\n", __func__);
 
@@ -1033,63 +1170,6 @@ void test_ivf_quantize_int8() {
     }
   }
 
-  // [0.0, 1.0] -> should map to [-128, 127]
-  {
-    float src[2] = {0.0f, 1.0f};
-    _test_rescore_quantize_float_to_int8(src, dst, 2);
-    assert(dst[0] == -128);
-    assert(dst[1] == 127);
-  }
-
-  // [-1.0, 0.0] -> should map to [-128, 127]
-  {
-    float src[2] = {-1.0f, 0.0f};
-    _test_rescore_quantize_float_to_int8(src, dst, 2);
-    assert(dst[0] == -128);
-    assert(dst[1] == 127);
-  }
-
-  // Single-element: range=0 -> 0
-  {
-    float src[1] = {42.0f};
-    _test_rescore_quantize_float_to_int8(src, dst, 1);
-    assert(dst[0] == 0);
-  }
-
-  // Verify range: all outputs in [-128, 127], min near -128, max near 127
-  {
-    float src[4] = {-100.0f, 0.0f, 100.0f, 50.0f};
-    _test_rescore_quantize_float_to_int8(src, dst, 4);
-    for (int i = 0; i < 4; i++) {
-      assert(dst[i] >= -128 && dst[i] <= 127);
-    }
-    // Min maps to -128 (exact), max maps to ~127 (may lose 1 to float rounding)
-    assert(dst[0] == -128);
-    assert(dst[2] >= 126 && dst[2] <= 127);
-    // Middle value (50) should be positive
-    assert(dst[3] > 0);
-  }
-
-  printf("  All rescore_quantize_float_to_int8 tests passed.\n");
-}
-
-void test_rescore_quantized_byte_size() {
-  printf("Starting %s...\n", __func__);
-
-  // Bit quantizer: dims/8
-  assert(_test_rescore_quantized_byte_size_bit(128) == 16);
-  assert(_test_rescore_quantized_byte_size_bit(8) == 1);
-  assert(_test_rescore_quantized_byte_size_bit(1024) == 128);
-
-  // Int8 quantizer: dims
-  assert(_test_rescore_quantized_byte_size_int8(128) == 128);
-  assert(_test_rescore_quantized_byte_size_int8(8) == 8);
-  assert(_test_rescore_quantized_byte_size_int8(1024) == 1024);
-
-  printf("  All rescore_quantized_byte_size tests passed.\n");
-}
-
-void test_vec0_parse_vector_column_rescore() {
   // Negative zero
   {
     float src[] = {-0.0f};
@@ -1187,108 +1267,10 @@ void test_ivf_quantize_binary() {
 }
 
 void test_ivf_config_parsing() {
-void test_vec0_parse_vector_column_diskann() {
   printf("Starting %s...\n", __func__);
   struct VectorColumnDefinition col;
   int rc;
 
-  // Basic bit quantizer
-  {
-    const char *input = "emb float[128] indexed by rescore(quantizer=bit)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
-    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_BIT);
-    assert(col.rescore.oversample == 8); // default
-  // Existing syntax (no INDEXED BY) should have diskann.enabled == 0
-  {
-    const char *input = "emb float[128]";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type != VEC0_INDEX_TYPE_DISKANN);
-    sqlite3_free(col.name);
-  }
-
-  // With distance_metric but no INDEXED BY
-  {
-    const char *input = "emb float[128] distance_metric=cosine";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type != VEC0_INDEX_TYPE_DISKANN);
-    assert(col.distance_metric == VEC0_DISTANCE_METRIC_COSINE);
-    sqlite3_free(col.name);
-  }
-
-  // Basic binary quantizer
-  {
-    const char *input = "emb float[128] INDEXED BY diskann(neighbor_quantizer=binary)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type == VEC0_INDEX_TYPE_DISKANN);
-    assert(col.diskann.quantizer_type == VEC0_DISKANN_QUANTIZER_BINARY);
-    assert(col.diskann.n_neighbors == 72);  // default
-    assert(col.diskann.search_list_size == 128);  // default
-    assert(col.dimensions == 128);
-    sqlite3_free(col.name);
-  }
-
-  // Int8 quantizer
-  {
-    const char *input = "emb float[128] indexed by rescore(quantizer=int8)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
-    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_INT8);
-    sqlite3_free(col.name);
-  }
-
-  // Bit quantizer with oversample
-  {
-    const char *input = "emb float[128] indexed by rescore(quantizer=bit, oversample=16)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
-    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_BIT);
-    assert(col.rescore.oversample == 16);
-    sqlite3_free(col.name);
-  }
-
-  // Error: non-float element type
-  {
-    const char *input = "emb int8[128] indexed by rescore(quantizer=bit)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_ERROR);
-  }
-
-  // Error: dims not divisible by 8 for bit quantizer
-  {
-    const char *input = "emb float[100] indexed by rescore(quantizer=bit)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_ERROR);
-  }
-
-  // Error: missing quantizer
-  {
-    const char *input = "emb float[128] indexed by rescore(oversample=8)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_ERROR);
-  }
-
-  // With distance_metric=cosine
-  {
-    const char *input = "emb float[128] distance_metric=cosine indexed by rescore(quantizer=int8)";
-    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
-    assert(rc == SQLITE_OK);
-    assert(col.index_type == VEC0_INDEX_TYPE_RESCORE);
-    assert(col.distance_metric == VEC0_DISTANCE_METRIC_COSINE);
-    assert(col.rescore.quantizer_type == VEC0_RESCORE_QUANTIZER_INT8);
-    sqlite3_free(col.name);
-  }
-
-  printf("  All vec0_parse_vector_column_rescore tests passed.\n");
-}
-
-#endif /* SQLITE_VEC_ENABLE_RESCORE */
   // Default IVF config
   {
     const char *s = "v float[4] indexed by ivf()";
@@ -1398,7 +1380,46 @@ void test_vec0_parse_vector_column_diskann() {
 
   printf("  All ivf_config_parsing tests passed.\n");
 }
-#endif /* SQLITE_VEC_ENABLE_IVF */
+#endif /* SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE */
+
+#if SQLITE_VEC_ENABLE_DISKANN
+void test_vec0_parse_vector_column_diskann() {
+  printf("Starting %s...\n", __func__);
+  struct VectorColumnDefinition col;
+  int rc;
+
+  // Existing syntax without INDEXED BY keeps the flat index.
+  {
+    const char *input = "emb float[128]";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type != VEC0_INDEX_TYPE_DISKANN);
+    sqlite3_free(col.name);
+  }
+
+  // With distance_metric but no INDEXED BY
+  {
+    const char *input = "emb float[128] distance_metric=cosine";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type != VEC0_INDEX_TYPE_DISKANN);
+    assert(col.distance_metric == VEC0_DISTANCE_METRIC_COSINE);
+    sqlite3_free(col.name);
+  }
+
+  // Basic binary quantizer
+  {
+    const char *input = "emb float[128] INDEXED BY diskann(neighbor_quantizer=binary)";
+    rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
+    assert(rc == SQLITE_OK);
+    assert(col.index_type == VEC0_INDEX_TYPE_DISKANN);
+    assert(col.diskann.quantizer_type == VEC0_DISKANN_QUANTIZER_BINARY);
+    assert(col.diskann.n_neighbors == 72);  // default
+    assert(col.diskann.search_list_size == 128);  // default
+    assert(col.dimensions == 128);
+    sqlite3_free(col.name);
+  }
+
   // INT8 quantizer
   {
     const char *input = "v float[64] INDEXED BY diskann(neighbor_quantizer=int8)";
@@ -1483,7 +1504,7 @@ void test_vec0_parse_vector_column_diskann() {
 
   // Error: unknown algorithm
   {
-    const char *input = "emb float[128] INDEXED BY hnsw(neighbor_quantizer=binary)";
+    const char *input = "emb float[128] INDEXED BY unknown_index(neighbor_quantizer=binary)";
     rc = vec0_parse_vector_column(input, (int)strlen(input), &col);
     assert(rc == SQLITE_ERROR);
   }
@@ -2005,14 +2026,48 @@ void test_diskann_visited_set_operations() {
   assert(_test_diskann_visited_set_contains(&set, 999) == 1);
   assert(_test_diskann_visited_set_contains(&set, 3) == 0);
 
-  // Sentinel value (rowid 0) should not be insertable
+  // SQLite rowid zero must be tracked like every other rowid.
   assert(_test_diskann_visited_set_contains(&set, 0) == 0);
   inserted = _test_diskann_visited_set_insert(&set, 0);
-  assert(inserted == 0);
+  assert(inserted == 1);
+  assert(_test_diskann_visited_set_contains(&set, 0) == 1);
+  assert(_test_diskann_visited_set_insert(&set, 0) == 0);
+
+  // Searches can visit more unique nodes than their beam size.
+  for (i64 i = -1000; i < 1000; i++) {
+    _test_diskann_visited_set_insert(&set, i);
+  }
+  for (i64 i = -1000; i < 1000; i++) {
+    assert(_test_diskann_visited_set_contains(&set, i) == 1);
+    assert(_test_diskann_visited_set_insert(&set, i) == 0);
+  }
+  assert(_test_diskann_visited_set_insert(&set, INT64_MIN) == 1);
+  assert(_test_diskann_visited_set_insert(&set, INT64_MAX) == 1);
+  assert(_test_diskann_visited_set_contains(&set, INT64_MIN) == 1);
+  assert(_test_diskann_visited_set_contains(&set, INT64_MAX) == 1);
 
   _test_diskann_visited_set_free(&set);
 
   printf("  All diskann_visited_set_operations tests passed.\n");
+}
+
+void test_diskann_visited_set_allocation_failure() {
+  printf("Starting %s...\n", __func__);
+  struct DiskannVisitedSet set;
+  assert(diskann_visited_set_init(&set, 16) == SQLITE_OK);
+  // Fill to the growth boundary, then deny the next allocation.
+  for (int i = 1; i <= 8; i++) assert(diskann_visited_set_insert(&set, i) == 1);
+  sqlite3_int64 oldLimit = sqlite3_hard_heap_limit64(sqlite3_memory_used());
+  int duplicate = diskann_visited_set_insert(&set, 1);
+  int inserted = diskann_visited_set_insert(&set, 9);
+  sqlite3_hard_heap_limit64(oldLimit);
+  assert(inserted < 0);
+  assert(duplicate == 0);
+  for (int i = 1; i <= 8; i++) assert(diskann_visited_set_contains(&set, i));
+  assert(!diskann_visited_set_contains(&set, 9));
+  assert(diskann_visited_set_insert(&set, 9) == 1);
+  diskann_visited_set_free(&set);
+  assert(diskann_visited_set_init(&set, INT_MAX) == SQLITE_NOMEM);
 }
 
 void test_diskann_prune_select_single_candidate() {
@@ -2075,6 +2130,346 @@ void test_diskann_prune_select_max_neighbors_1() {
   printf("  All diskann_prune_select_max_neighbors_1 tests passed.\n");
 }
 
+#endif /* SQLITE_VEC_ENABLE_DISKANN */
+
+// Runs a full scan of a 16-row, two-chunk vec0 table and, after `stopAt` rows,
+// rolls back a transaction that changed the schema on the same connection. That
+// rollback invalidates the scan's blob handle, which then answers
+// SQLITE_ABORT_ROLLBACK when the connection has extended result codes on; the
+// scan must replace the handle and return every row, as with them off.
+static void fullscan_across_schema_rollback(int extendedCodes, int stopAt) {
+  sqlite3 *db;
+  sqlite3_stmt *stmt;
+  int rc = sqlite3_open(":memory:", &db);
+  assert(rc == SQLITE_OK);
+  rc = sqlite3_vec_init(db, NULL, NULL);
+  assert(rc == SQLITE_OK);
+  sqlite3_extended_result_codes(db, extendedCodes);
+  rc = sqlite3_exec(
+      db, "create virtual table v using vec0(a float[2], chunk_size=8)", 0, 0,
+      0);
+  assert(rc == SQLITE_OK);
+  for (int i = 1; i <= 16; i++) {
+    char sql[64];
+    snprintf(sql, sizeof sql, "insert into v(rowid, a) values (%d, '[%d, 0]')",
+             i, i);
+    rc = sqlite3_exec(db, sql, 0, 0, 0);
+    assert(rc == SQLITE_OK);
+  }
+  rc = sqlite3_prepare_v2(db, "select rowid, a from v", -1, &stmt, 0);
+  assert(rc == SQLITE_OK);
+  int rows = 0;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    rows++;
+    assert(sqlite3_column_int64(stmt, 0) == rows);
+    assert(((const float *)sqlite3_column_blob(stmt, 1))[0] == rows);
+    if (rows == stopAt) {
+      int rrc =
+          sqlite3_exec(db, "begin; create table u(y); rollback;", 0, 0, 0);
+      assert(rrc == SQLITE_OK);
+    }
+  }
+  assert(rc == SQLITE_DONE);
+  assert(rows == 16);
+  sqlite3_finalize(stmt);
+  sqlite3_close(db);
+}
+
+void test_vec0_fullscan_schema_rollback() {
+  printf("Starting %s...\n", __func__);
+  for (int extendedCodes = 0; extendedCodes <= 1; extendedCodes++) {
+    // Mid-chunk the read fails; at a chunk's last row the next reopen does.
+    fullscan_across_schema_rollback(extendedCodes, 3);
+    fullscan_across_schema_rollback(extendedCodes, 8);
+  }
+}
+
+static void test_graph_cache_module_lifetime(void) {
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE TABLE e(src,dst); INSERT INTO e VALUES(1,2);"
+                         "SELECT * FROM graph_bfs('e','src','dst',1);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_drop_modules(db, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT graph_cache_bytes()", -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) > 0);
+  sqlite3_finalize(stmt);
+  assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void test_graph_witness_arena_boundaries(void) {
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE TABLE e(id,src,dst);"
+                         "INSERT INTO e VALUES(0,0,1),(1,1,2),(2,2,3);",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db,
+      "SELECT graph_witness('e','src','dst','id',0,3,1000,?)", -1, &stmt, NULL) == SQLITE_OK);
+  int failures = 0, successes = 0;
+  for (int bytes = 128; bytes < 1024; bytes++) {
+    sqlite3_reset(stmt);
+    sqlite3_bind_int(stmt, 1, bytes);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+      assert(strcmp((const char *)sqlite3_column_text(stmt, 0),
+                    "[[0,null],[1,0],[2,1],[3,2]]") == 0);
+      successes++;
+    } else {
+      assert(rc == SQLITE_TOOBIG);
+      failures++;
+    }
+  }
+  assert(failures && successes);
+  sqlite3_finalize(stmt);
+  assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void test_flat_selective_blob_reads(void) {
+  sqlite3 *db = NULL;
+  sqlite3_blob *blob = NULL;
+  const int count = 1024, stride = 512, bytes = count * stride;
+  u8 selected[128] = {0};
+  u8 *data = sqlite3_malloc(bytes);
+  assert(data);
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE TABLE blobs(data);"
+                         "INSERT INTO blobs VALUES(zeroblob(524288));",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_blob_open(db, "main", "blobs", "data", 1, 0, &blob) == SQLITE_OK);
+  bitmap_set(selected, 0, 1);
+  bitmap_set(selected, 3, 1);
+  bitmap_set(selected, 4, 1);
+  bitmap_set(selected, 1023, 1);
+  memset(data, 0xa5, bytes);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  for (int i = 0; i < bytes; i++)
+    assert(data[i] == (bitmap_get(selected, i / stride) ? 0 : 0xa5));
+  bitmap_fill(selected, count);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  for (int i = 0; i < bytes; i++) assert(data[i] == 0);
+  // An expired SQLite BLOB must fail the read, then allow a fresh-handle retry.
+  assert(sqlite3_exec(db, "UPDATE blobs SET data=zeroblob(524288)",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_ABORT);
+  bitmap_clear(selected, count);
+  bitmap_set(selected, 3, 1);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_ABORT);
+  sqlite3_blob_close(blob);
+  assert(sqlite3_blob_open(db, "main", "blobs", "data", 1, 0, &blob) == SQLITE_OK);
+  bitmap_clear(selected, count);
+  bitmap_set(selected, 1023, 1);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  sqlite3_blob_close(blob);
+  sqlite3_free(data);
+  assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static int deny_auxiliary_drop(void *context, int action, const char *name,
+                               const char *column, const char *schema,
+                               const char *source) {
+  (void)column;
+  (void)schema;
+  (void)source;
+  if (action == SQLITE_DROP_TABLE && strcmp(name, "t_auxiliary") == 0) {
+    (*(int *)context)++;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+static void test_vec0_failed_drop_preserves_vtab(void) {
+  const char *indexes[] = {"", "indexed by hnsw()"};
+  for (unsigned i = 0; i < sizeof(indexes) / sizeof(indexes[0]); i++) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    int denied = 0;
+    assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+    assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+    char *sql = sqlite3_mprintf("CREATE VIRTUAL TABLE t USING vec0(v float[2] %s,+doc blob);"
+                               "INSERT INTO t(rowid,v,doc) VALUES(1,'[1,0]',x'00ff');", indexes[i]);
+    assert(sql);
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    assert(sqlite3_set_authorizer(db, deny_auxiliary_drop, &denied) == SQLITE_OK);
+    assert(sqlite3_exec(db, "DROP TABLE t", NULL, NULL, NULL) != SQLITE_OK);
+    assert(denied == 1);
+    assert(sqlite3_set_authorizer(db, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(db, "SELECT rowid,hex(doc) FROM t", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) == 1);
+    assert(strcmp((const char *)sqlite3_column_text(stmt, 1), "00FF") == 0);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    assert(sqlite3_exec(db, "INSERT INTO t(rowid,v) VALUES(2,'[2,0]');DROP TABLE t;",
+                        NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_close(db) == SQLITE_OK);
+  }
+}
+
+typedef struct MockV3Store {
+  int search_calls;
+  int scan_calls;
+  int force_fallback;
+  float vecs[2][2];
+} MockV3Store;
+
+static MockV3Store g_mock_v3;
+
+static int mock_v3_open(sqlite3 *db, const char *zSchema, const char *zTable,
+                        const char *zUri, int bCreate, int nAux,
+                        const char *const *azAux, const int *aAuxType, int nVec,
+                        const char *const *azVec, const int *aVecBytes,
+                        const int *aVecDims, sqlite3_vec_storage **ppStore,
+                        char **pzErr) {
+  (void)db; (void)zSchema; (void)zTable; (void)zUri; (void)bCreate;
+  (void)nAux; (void)azAux; (void)aAuxType; (void)nVec; (void)azVec;
+  (void)aVecBytes; (void)aVecDims; (void)pzErr;
+  memset(&g_mock_v3, 0, sizeof(g_mock_v3));
+  g_mock_v3.vecs[0][0] = 1.0f; g_mock_v3.vecs[0][1] = 0.0f;
+  g_mock_v3.vecs[1][0] = 0.0f; g_mock_v3.vecs[1][1] = 1.0f;
+  *ppStore = (sqlite3_vec_storage *)&g_mock_v3;
+  return SQLITE_OK;
+}
+static void mock_v3_close(sqlite3_vec_storage *p) { (void)p; }
+static int mock_v3_destroy(sqlite3_vec_storage *p) { (void)p; return SQLITE_OK; }
+static int mock_v3_rename(sqlite3_vec_storage *p, const char *z) { (void)p; (void)z; return SQLITE_OK; }
+static int mock_v3_put(sqlite3_vec_storage *p, sqlite3_int64 rowid,
+                       sqlite3_value **apAux, const void *const *apVec) {
+  (void)p; (void)rowid; (void)apAux; (void)apVec; return SQLITE_OK;
+}
+static int mock_v3_set(sqlite3_vec_storage *p, sqlite3_int64 r, int c, sqlite3_value *v) {
+  (void)p; (void)r; (void)c; (void)v; return SQLITE_OK;
+}
+static int mock_v3_set_vec(sqlite3_vec_storage *p, sqlite3_int64 r, int i, const void *v) {
+  (void)p; (void)r; (void)i; (void)v; return SQLITE_OK;
+}
+static int mock_v3_delete(sqlite3_vec_storage *p, sqlite3_int64 r) { (void)p; (void)r; return SQLITE_OK; }
+static int mock_v3_column(sqlite3_vec_storage *p, sqlite3_int64 r, int c, sqlite3_context *ctx) {
+  (void)p; (void)r; (void)c; sqlite3_result_null(ctx); return SQLITE_OK;
+}
+static int mock_v3_read(sqlite3_vec_storage *p, sqlite3_int64 r, int c, const void **pp, int *pn) {
+  (void)p; (void)r; (void)c; *pp = NULL; *pn = 0; return SQLITE_OK;
+}
+static int mock_v3_scan(sqlite3_vec_storage *p, int c,
+                        int (*cb)(void *, sqlite3_int64, const void *, int), void *arg) {
+  MockV3Store *m = (MockV3Store *)p;
+  (void)c;
+  m->scan_calls++;
+  int rc = cb(arg, 1, m->vecs[0], (int)sizeof(m->vecs[0]));
+  if (rc != SQLITE_OK) return rc;
+  return cb(arg, 2, m->vecs[1], (int)sizeof(m->vecs[1]));
+}
+static int mock_v3_prefetch(sqlite3_vec_storage *p, const sqlite3_int64 *a, int n) {
+  (void)p; (void)a; (void)n; return SQLITE_OK;
+}
+static int mock_v3_tx0(sqlite3_vec_storage *p) { (void)p; return SQLITE_OK; }
+static int mock_v3_tx1(sqlite3_vec_storage *p, int i) { (void)p; (void)i; return SQLITE_OK; }
+static const char *mock_v3_errmsg(sqlite3_vec_storage *p) { (void)p; return ""; }
+static int mock_v3_command(sqlite3_vec_storage *p, const char *z) {
+  MockV3Store *m = (MockV3Store *)p;
+  if (strcmp(z, "fallback=1") == 0) { m->force_fallback = 1; return SQLITE_OK; }
+  if (strcmp(z, "fallback=0") == 0) { m->force_fallback = 0; return SQLITE_OK; }
+  return SQLITE_EMPTY;
+}
+static int mock_v3_search(sqlite3_vec_storage *p, int iVec, const void *pQuery, int nQueryBytes,
+                          int metric, sqlite3_int64 k, const sqlite3_int64 *aAllow, int nAllow,
+                          sqlite3_int64 *aOutRowids, float *aOutDistances, int *pnOut) {
+  MockV3Store *m = (MockV3Store *)p;
+  (void)iVec; (void)pQuery; (void)nQueryBytes; (void)metric;
+  m->search_calls++;
+  if (m->force_fallback) return SQLITE_EMPTY;
+  int out = 0;
+  sqlite3_int64 cand_ids[2] = {2, 1};
+  float cand_d[2] = {0.1f, 0.9f};
+  for (int i = 0; i < 2 && out < k; i++) {
+    if (aAllow && nAllow >= 0) {
+      int ok = 0;
+      for (int j = 0; j < nAllow; j++) {
+        if (aAllow[j] == cand_ids[i]) { ok = 1; break; }
+      }
+      if (!ok) continue;
+    }
+    aOutRowids[out] = cand_ids[i];
+    aOutDistances[out] = cand_d[i];
+    out++;
+  }
+  *pnOut = out;
+  return SQLITE_OK;
+}
+static int mock_v3_stats(sqlite3_vec_storage *p, int iCol, sqlite3_vec_storage_stats *pOut) {
+  (void)p;
+  pOut->nRows = 2;
+  pOut->nFragments = 1;
+  pOut->hasMinMax = (iCol >= 0) ? 1 : 0;
+  pOut->minVal = 10.0;
+  pOut->maxVal = 90.0;
+  return SQLITE_OK;
+}
+
+static const sqlite3_vec_storage_methods g_mock_v3_methods = {
+  SQLITE_VEC_STORAGE_VERSION,
+  mock_v3_open, mock_v3_close, mock_v3_destroy, mock_v3_rename,
+  mock_v3_put, mock_v3_set, mock_v3_set_vec, mock_v3_delete,
+  mock_v3_column, mock_v3_read, mock_v3_scan, mock_v3_prefetch,
+  mock_v3_tx0, mock_v3_tx0, mock_v3_tx0, mock_v3_tx1, mock_v3_tx1, mock_v3_tx1,
+  mock_v3_errmsg, mock_v3_command, mock_v3_search, mock_v3_stats
+};
+
+static void test_storage_abi_v3_search_and_stats(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_set_clientdata(db, SQLITE_VEC_STORAGE_KEY_PREFIX "mockv3",
+                                (void *)&g_mock_v3_methods, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tv3 USING vec0(v float[2], storage=mockv3);",
+                      NULL, NULL, NULL) == SQLITE_OK);
+
+  // 1. Pushdown xSearch handles unfiltered KNN without calling xScan.
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tv3 WHERE v MATCH '[0,1]' AND k = 1",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 2);
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 1);
+  assert(g_mock_v3.scan_calls == 0);
+
+  // 2. Pushdown xSearch receives rowid IN allowlist.
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tv3 WHERE v MATCH '[0,1]' AND k = 2 AND rowid IN (1)",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 1);
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 2);
+  assert(g_mock_v3.scan_calls == 0);
+
+  // 3. Returning SQLITE_EMPTY from xSearch transparently falls back to xScan.
+  assert(sqlite3_exec(db, "INSERT INTO tv3(tv3) VALUES('fallback=1');", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tv3 WHERE v MATCH '[1,0]' AND k = 1",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmt, 0) == 1);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3.search_calls == 3);
+  assert(g_mock_v3.scan_calls == 1);
+
+  // 4. Verify xStats contract directly.
+  sqlite3_vec_storage_stats st;
+  memset(&st, 0, sizeof(st));
+  assert(g_mock_v3_methods.xStats((sqlite3_vec_storage *)&g_mock_v3, 0, &st) == SQLITE_OK);
+  assert(st.nRows == 2 && st.nFragments == 1 && st.hasMinMax == 1 && st.minVal == 10.0 && st.maxVal == 90.0);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All storage ABI v3 tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -2083,7 +2478,7 @@ int main() {
 #ifdef SQLITE_VEC_ENABLE_NEON
   printf("SQLITE_VEC_ENABLE_NEON=1\n");
 #endif
-#ifdef SQLITE_VEC_ENABLE_RESCORE
+#if SQLITE_VEC_ENABLE_RESCORE
   printf("SQLITE_VEC_ENABLE_RESCORE=1\n");
 #endif
 #if !defined(SQLITE_VEC_ENABLE_AVX) && !defined(SQLITE_VEC_ENABLE_NEON)
@@ -2096,16 +2491,18 @@ int main() {
   test_distance_l2_sqr_float();
   test_distance_cosine_float();
   test_distance_hamming();
-#ifdef SQLITE_VEC_ENABLE_RESCORE
+#if SQLITE_VEC_ENABLE_RESCORE
   test_rescore_quantize_float_to_bit();
   test_rescore_quantize_float_to_int8();
   test_rescore_quantized_byte_size();
   test_vec0_parse_vector_column_rescore();
-#if SQLITE_VEC_ENABLE_IVF
+#endif
+#if SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE
   test_ivf_quantize_int8();
   test_ivf_quantize_binary();
   test_ivf_config_parsing();
 #endif
+#if SQLITE_VEC_ENABLE_DISKANN
   test_vec0_parse_vector_column_diskann();
   test_diskann_validity_bitmap();
   test_diskann_neighbor_ids();
@@ -2121,8 +2518,16 @@ int main() {
   test_diskann_quantize_binary_all_negative();
   test_diskann_candidate_list_operations();
   test_diskann_visited_set_operations();
+  test_diskann_visited_set_allocation_failure();
   test_diskann_prune_select_single_candidate();
   test_diskann_prune_select_all_identical_distances();
   test_diskann_prune_select_max_neighbors_1();
+#endif
+  test_vec0_fullscan_schema_rollback();
+  test_graph_cache_module_lifetime();
+  test_graph_witness_arena_boundaries();
+  test_flat_selective_blob_reads();
+  test_vec0_failed_drop_preserves_vtab();
+  test_storage_abi_v3_search_and_stats();
   printf("All unit tests passed.\n");
 }

@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vecsearch-dsl",
+    "crates/vecsearch-query",
+    "crates/vecsearch-core",
+    "crates/vecsearch-server",
+    "crates/vecsearch-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+prost = "0.14"
+rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
+rusqlite = { version = "=0.40.2", features = ["bundled", "session", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlite-vec = { path = "../bindings/rust" }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time"] }
+tonic = { version = "0.14", default-features = false, features = ["transport"] }
+tonic-prost = "0.14"
+tower = "0.5"
+
+[profile.release]
+strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

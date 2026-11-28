@@ -145,22 +145,49 @@ int diskann_quantize_vector(
     u8 *out) {
 
   switch (quantizer_type) {
-    case VEC0_DISKANN_QUANTIZER_BINARY: {
-      memset(out, 0, dimensions / CHAR_BIT);
-      for (size_t i = 0; i < dimensions; i++) {
-        if (src[i] > 0.0f) {
-          out[i / CHAR_BIT] |= (1 << (i % CHAR_BIT));
-        }
-      }
+    case VEC0_DISKANN_QUANTIZER_BINARY:
+      vec0_quantize_binary_f32(src, out, dimensions);
       return SQLITE_OK;
-    }
-    case VEC0_DISKANN_QUANTIZER_INT8: {
-      f32 step = (1.0f - (-1.0f)) / 255.0f;
-      for (size_t i = 0; i < dimensions; i++) {
-        ((i8 *)out)[i] = (i8)(((src[i] - (-1.0f)) / step) - 128.0f);
-      }
+    case VEC0_DISKANN_QUANTIZER_INT8:
+      vec0_quantize_int8_unit(src, (i8 *)out, dimensions);
       return SQLITE_OK;
+  }
+  return SQLITE_ERROR;
+}
+
+/**
+ * Quantize a vector of a DiskANN column's element type into the target
+ * quantizer format. A float32 vector goes through diskann_quantize_vector().
+ * An int8 vector is its own int8 quantized form, and under the binary
+ * quantizer each element above 0 sets its bit, as for a float32 vector.
+ * Output buffer must be pre-allocated with diskann_quantized_vector_byte_size() bytes.
+ */
+static int diskann_quantize_element_vector(
+    const void *src, enum VectorElementType element_type, size_t dimensions,
+    enum Vec0DiskannQuantizerType quantizer_type, u8 *out) {
+  switch (element_type) {
+    case SQLITE_VEC_ELEMENT_TYPE_FLOAT32:
+      return diskann_quantize_vector((const f32 *)src, dimensions,
+                                     quantizer_type, out);
+    case SQLITE_VEC_ELEMENT_TYPE_INT8: {
+      const i8 *v = (const i8 *)src;
+      switch (quantizer_type) {
+        case VEC0_DISKANN_QUANTIZER_BINARY:
+          memset(out, 0, dimensions / CHAR_BIT);
+          for (size_t i = 0; i < dimensions; i++) {
+            if (v[i] > 0) {
+              out[i / CHAR_BIT] |= (1 << (i % CHAR_BIT));
+            }
+          }
+          return SQLITE_OK;
+        case VEC0_DISKANN_QUANTIZER_INT8:
+          memcpy(out, v, dimensions);
+          return SQLITE_OK;
+      }
+      break;
     }
+    case SQLITE_VEC_ELEMENT_TYPE_BIT:
+      break;
   }
   return SQLITE_ERROR;
 }
@@ -183,49 +210,26 @@ static f32 diskann_distance_quantized_precomputed(
   switch (quantizer_type) {
     case VEC0_DISKANN_QUANTIZER_BINARY:
       return distance_hamming(query_quantized, quantized_neighbor, &dimensions);
-    case VEC0_DISKANN_QUANTIZER_INT8: {
-      switch (distance_metric) {
-        case VEC0_DISTANCE_METRIC_L2:
-          return distance_l2_sqr_int8(query_quantized, quantized_neighbor, &dimensions);
-        case VEC0_DISTANCE_METRIC_COSINE:
-          return distance_cosine_int8(query_quantized, quantized_neighbor, &dimensions);
-        case VEC0_DISTANCE_METRIC_L1:
-          return (f32)distance_l1_int8(query_quantized, quantized_neighbor, &dimensions);
-      }
-      break;
-    }
+    case VEC0_DISKANN_QUANTIZER_INT8:
+      return vec0_distance_full(query_quantized, quantized_neighbor, dimensions,
+                                SQLITE_VEC_ELEMENT_TYPE_INT8, distance_metric);
   }
   return FLT_MAX;
 }
 
 /**
- * Quantize a float query vector. Returns allocated buffer (caller must free).
+ * Quantize a query vector of the column's element type. Returns allocated
+ * buffer (caller must free), or NULL when out of memory.
  */
 static u8 *diskann_quantize_query(
-    const f32 *query_vector, size_t dimensions,
-    enum Vec0DiskannQuantizerType quantizer_type) {
+    const void *query_vector, enum VectorElementType element_type,
+    size_t dimensions, enum Vec0DiskannQuantizerType quantizer_type) {
   size_t qsize = diskann_quantized_vector_byte_size(quantizer_type, dimensions);
   u8 *buf = sqlite3_malloc(qsize);
   if (!buf) return NULL;
-  diskann_quantize_vector(query_vector, dimensions, quantizer_type, buf);
+  diskann_quantize_element_vector(query_vector, element_type, dimensions,
+                                  quantizer_type, buf);
   return buf;
-}
-
-/**
- * Legacy wrapper: quantizes on-the-fly (used by callers that don't pre-quantize).
- */
-f32 diskann_distance_quantized(
-    const void *query_vector, const u8 *quantized_neighbor,
-    size_t dimensions,
-    enum Vec0DiskannQuantizerType quantizer_type,
-    enum Vec0DistanceMetrics distance_metric) {
-
-  u8 *query_q = diskann_quantize_query((const f32 *)query_vector, dimensions, quantizer_type);
-  if (!query_q) return FLT_MAX;
-  f32 dist = diskann_distance_quantized_precomputed(
-      query_q, quantized_neighbor, dimensions, quantizer_type, distance_metric);
-  sqlite3_free(query_q);
-  return dist;
 }
 
 // ============================================================
@@ -314,7 +318,9 @@ static int diskann_medoid_set(vec0_vtab *p, int vec_col_idx,
 
 /**
  * Called when deleting a vector. If the deleted vector was the medoid,
- * pick a new one (the first available vector, or set to empty if none remain).
+ * pick a new one: the first remaining node of the graph, or set to empty if
+ * none remain. A vector still in the buffer has no node, so it cannot be the
+ * entry point of a search.
  */
 static int diskann_medoid_handle_delete(vec0_vtab *p, int vec_col_idx,
                                           i64 deletedRowid) {
@@ -326,7 +332,7 @@ static int diskann_medoid_handle_delete(vec0_vtab *p, int vec_col_idx,
   if (!isEmpty && currentMedoid == deletedRowid) {
     sqlite3_stmt *stmt = NULL;
     char *zSql = sqlite3_mprintf(
-        "SELECT rowid FROM " VEC0_SHADOW_VECTORS_N_NAME " WHERE rowid != ?1 LIMIT 1",
+        "SELECT rowid FROM " VEC0_SHADOW_DISKANN_NODES_N_NAME " WHERE rowid != ?1 LIMIT 1",
         p->schemaName, p->tableName, vec_col_idx);
     if (!zSql) return SQLITE_NOMEM;
 
@@ -340,10 +346,10 @@ static int diskann_medoid_handle_delete(vec0_vtab *p, int vec_col_idx,
       i64 newMedoid = sqlite3_column_int64(stmt, 0);
       sqlite3_finalize(stmt);
       return diskann_medoid_set(p, vec_col_idx, newMedoid, 0);
-    } else {
-      sqlite3_finalize(stmt);
-      return diskann_medoid_set(p, vec_col_idx, -1, 1);
     }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return rc;
+    return diskann_medoid_set(p, vec_col_idx, -1, 1);
   }
   return SQLITE_OK;
 }
@@ -379,7 +385,8 @@ static int diskann_node_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
 
   rc = sqlite3_step(stmt);
   if (rc != SQLITE_ROW) {
-    return SQLITE_ERROR;
+    rc = SQLITE_ERROR;
+    goto done;
   }
 
   int vs = sqlite3_column_bytes(stmt, 0);
@@ -396,7 +403,8 @@ static int diskann_node_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
     int expectedQs = (int)diskann_neighbor_qvecs_byte_size(
         cfg->n_neighbors, cfg->quantizer_type, col->dimensions);
     if (vs != expectedVs || is != expectedIs || qs != expectedQs) {
-      return SQLITE_CORRUPT;
+      rc = SQLITE_CORRUPT;
+      goto done;
     }
   }
 
@@ -407,7 +415,8 @@ static int diskann_node_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
     sqlite3_free(v);
     sqlite3_free(ids);
     sqlite3_free(qv);
-    return SQLITE_NOMEM;
+    rc = SQLITE_NOMEM;
+    goto done;
   }
 
   const void *blobV = sqlite3_column_blob(stmt, 0);
@@ -417,7 +426,8 @@ static int diskann_node_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
     sqlite3_free(v);
     sqlite3_free(ids);
     sqlite3_free(qv);
-    return SQLITE_ERROR;
+    rc = SQLITE_ERROR;
+    goto done;
   }
   memcpy(v, blobV, vs);
   memcpy(ids, blobIds, is);
@@ -426,7 +436,13 @@ static int diskann_node_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
   *outValidity = v;       *outValiditySize = vs;
   *outNeighborIds = ids;  *outNeighborIdsSize = is;
   *outQvecs = qv;         *outQvecsSize = qs;
-  return SQLITE_OK;
+  rc = SQLITE_OK;
+
+done:
+  // A cached statement left on a row stays in progress until the next
+  // commit, and a connection with a statement in progress refuses VACUUM.
+  sqlite3_reset(stmt);
+  return rc;
 }
 
 /**
@@ -485,19 +501,31 @@ static int diskann_vector_read(vec0_vtab *p, int vec_col_idx, i64 rowid,
 
   rc = sqlite3_step(stmt);
   if (rc != SQLITE_ROW) {
-    return SQLITE_ERROR;
+    rc = SQLITE_ERROR;
+    goto done;
   }
 
   int sz = sqlite3_column_bytes(stmt, 0);
   const void *blob = sqlite3_column_blob(stmt, 0);
-  if (!blob || sz == 0) return SQLITE_ERROR;
+  if (!blob || sz == 0) {
+    rc = SQLITE_ERROR;
+    goto done;
+  }
   void *vec = sqlite3_malloc(sz);
-  if (!vec) return SQLITE_NOMEM;
+  if (!vec) {
+    rc = SQLITE_NOMEM;
+    goto done;
+  }
   memcpy(vec, blob, sz);
 
   *outVector = vec;
   *outVectorSize = sz;
-  return SQLITE_OK;
+  rc = SQLITE_OK;
+
+done:
+  // As in diskann_node_read(): no cached statement stays on a row.
+  sqlite3_reset(stmt);
+  return rc;
 }
 
 /**
@@ -614,6 +642,38 @@ static int diskann_candidate_list_insert(
 }
 
 /**
+ * Give a visited candidate its exact distance and confirm it (its vector
+ * exists). The exact distance replaces the quantized one whether it is larger
+ * or smaller, and the candidate moves to its place in the order. A candidate
+ * the list dropped after it was visited comes back, still visited, when its
+ * exact distance ranks inside the list.
+ */
+static void diskann_candidate_list_confirm(
+    struct DiskannCandidateList *list, i64 rowid, f32 distance) {
+  int i = 0;
+  while (i < list->count && list->items[i].rowid != rowid) i++;
+  if (i == list->count) {
+    if (!diskann_candidate_list_insert(list, rowid, distance)) return;
+    i = 0;
+    while (list->items[i].rowid != rowid) i++;
+    list->items[i].visited = 1;
+  }
+
+  struct Vec0DiskannCandidate item = list->items[i];
+  item.distance = distance;
+  item.confirmed = 1;
+  while (i > 0 && list->items[i - 1].distance > distance) {
+    list->items[i] = list->items[i - 1];
+    i--;
+  }
+  while (i + 1 < list->count && list->items[i + 1].distance < distance) {
+    list->items[i] = list->items[i + 1];
+    i++;
+  }
+  list->items[i] = item;
+}
+
+/**
  * Find the closest unvisited candidate. Returns its index, or -1 if none.
  */
 static int diskann_candidate_list_next_unvisited(
@@ -634,13 +694,18 @@ struct DiskannVisitedSet {
   i64 *slots;
   int capacity;
   int count;
+  int has_zero;
 };
 
 static int diskann_visited_set_init(struct DiskannVisitedSet *set, int capacity) {
+  memset(set, 0, sizeof(*set));
   // Round up to power of 2
   int cap = 16;
-  while (cap < capacity) cap *= 2;
-  set->slots = sqlite3_malloc(cap * sizeof(i64));
+  while (cap < capacity) {
+    if (cap > INT_MAX / 2) return SQLITE_NOMEM;
+    cap *= 2;
+  }
+  set->slots = sqlite3_malloc64((sqlite3_uint64)cap * sizeof(i64));
   if (!set->slots) return SQLITE_NOMEM;
   memset(set->slots, 0, cap * sizeof(i64));
   set->capacity = cap;
@@ -653,10 +718,11 @@ static void diskann_visited_set_free(struct DiskannVisitedSet *set) {
   set->slots = NULL;
   set->capacity = 0;
   set->count = 0;
+  set->has_zero = 0;
 }
 
 static int diskann_visited_set_contains(const struct DiskannVisitedSet *set, i64 rowid) {
-  if (rowid == 0) return 0;  // 0 is our sentinel for empty
+  if (rowid == 0) return set->has_zero;
   int mask = set->capacity - 1;
   int idx = (int)(((u64)rowid * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
   for (int i = 0; i < set->capacity; i++) {
@@ -667,8 +733,32 @@ static int diskann_visited_set_contains(const struct DiskannVisitedSet *set, i64
   return 0;
 }
 
+// Returns 1 for a new visit, 0 for a duplicate, -1 on allocation failure.
 static int diskann_visited_set_insert(struct DiskannVisitedSet *set, i64 rowid) {
-  if (rowid == 0) return 0;
+  if (rowid == 0) {
+    if (set->has_zero) return 0;
+    set->has_zero = 1;
+    set->count++;
+    return 1;
+  }
+  if (diskann_visited_set_contains(set, rowid)) return 0;
+  if (set->count >= set->capacity / 2) {
+    if (set->capacity > INT_MAX / 2) return -1;
+    int capacity = set->capacity * 2;
+    i64 *slots = sqlite3_malloc64((sqlite3_uint64)capacity * sizeof(i64));
+    if (!slots) return -1;
+    memset(slots, 0, (size_t)capacity * sizeof(i64));
+    for (int i = 0; i < set->capacity; i++) {
+      i64 entry = set->slots[i];
+      if (entry == 0) continue;
+      int idx = (int)(((u64)entry * 0x9E3779B97F4A7C15ULL) >> 32) & (capacity - 1);
+      while (slots[idx] != 0) idx = (idx + 1) & (capacity - 1);
+      slots[idx] = entry;
+    }
+    sqlite3_free(set->slots);
+    set->slots = slots;
+    set->capacity = capacity;
+  }
   int mask = set->capacity - 1;
   int idx = (int)(((u64)rowid * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
   for (int i = 0; i < set->capacity; i++) {
@@ -680,7 +770,7 @@ static int diskann_visited_set_insert(struct DiskannVisitedSet *set, i64 rowid) 
     }
     if (set->slots[slot] == rowid) return 0;  // Already there
   }
-  return 0;  // Full (shouldn't happen with proper sizing)
+  return -1;
 }
 
 // ============================================================
@@ -690,12 +780,17 @@ static int diskann_visited_set_insert(struct DiskannVisitedSet *set, i64 rowid) 
 /**
  * Perform LM-Search: greedy beam search over the DiskANN graph.
  * Follows Algorithm 1 from the LM-DiskANN paper.
+ *
+ * With `allow` (a sorted rowid filter, NULL for none) the beam still walks
+ * every node, and the output is the k nearest allowed nodes it visited.
+ * ponytail: the beam is not widened for a selective filter, so it can return
+ * fewer than k rows; grow searchListSize by selectivity if that bites.
  */
 static int diskann_search(
     vec0_vtab *p, int vec_col_idx,
     const void *queryVector, size_t dimensions,
     enum VectorElementType elementType,
-    int k, int searchListSize,
+    int k, int searchListSize, const struct Array *allow,
     i64 *outRowids, f32 *outDistances, int *outCount) {
 
   struct VectorColumnDefinition *col = &p->vector_columns[vec_col_idx];
@@ -736,7 +831,7 @@ static int diskann_search(
   if (rc != SQLITE_OK) return rc;
 
   struct DiskannVisitedSet visited;
-  rc = diskann_visited_set_init(&visited, searchListSize * 4);
+  rc = diskann_visited_set_init(&visited, searchListSize);
   if (rc != SQLITE_OK) {
     diskann_candidate_list_free(&candidates);
     return rc;
@@ -745,12 +840,15 @@ static int diskann_search(
   // Seed with medoid (confirmed — we already read its vector above)
   diskann_candidate_list_insert(&candidates, medoid, medoidDist);
   candidates.items[0].confirmed = 1;
+  int nAllowed = 0;  // with `allow`: outRowids holds the nearest allowed visits
 
   // Pre-quantize query vector once for all quantized distance comparisons
-  u8 *queryQuantized = NULL;
-  if (elementType == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
-    queryQuantized = diskann_quantize_query(
-        (const f32 *)queryVector, dimensions, cfg->quantizer_type);
+  u8 *queryQuantized = diskann_quantize_query(queryVector, elementType,
+                                              dimensions, cfg->quantizer_type);
+  if (!queryQuantized) {
+    diskann_candidate_list_free(&candidates);
+    diskann_visited_set_free(&visited);
+    return SQLITE_NOMEM;
   }
 
   // 4. Greedy beam search loop (Algorithm 1 from LM-DiskANN paper)
@@ -761,6 +859,12 @@ static int diskann_search(
     struct Vec0DiskannCandidate *current = &candidates.items[nextIdx];
     current->visited = 1;
     i64 currentRowid = current->rowid;
+    int inserted = diskann_visited_set_insert(&visited, currentRowid);
+    if (inserted < 0) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
+    if (!inserted) continue;
 
     // Read the node's neighbor data
     u8 *validity = NULL, *neighborIds = NULL, *qvecs = NULL;
@@ -784,16 +888,9 @@ static int diskann_search(
       const u8 *neighborQvec = diskann_neighbor_qvec_get(
           qvecs, i, cfg->quantizer_type, dimensions);
 
-      f32 approxDist;
-      if (queryQuantized) {
-        approxDist = diskann_distance_quantized_precomputed(
-            queryQuantized, neighborQvec, dimensions,
-            cfg->quantizer_type, col->distance_metric);
-      } else {
-        approxDist = diskann_distance_quantized(
-            queryVector, neighborQvec, dimensions,
-            cfg->quantizer_type, col->distance_metric);
-      }
+      f32 approxDist = diskann_distance_quantized_precomputed(
+          queryQuantized, neighborQvec, dimensions,
+          cfg->quantizer_type, col->distance_metric);
 
       diskann_candidate_list_insert(&candidates, neighborRowid, approxDist);
     }
@@ -801,9 +898,6 @@ static int diskann_search(
     sqlite3_free(validity);
     sqlite3_free(neighborIds);
     sqlite3_free(qvecs);
-
-    // Add to visited set
-    diskann_visited_set_insert(&visited, currentRowid);
 
     // Paper line 13: Re-rank p* using full-precision distance
     // We already have exact distance for medoid; for others, update now
@@ -815,22 +909,25 @@ static int diskann_search(
                                              dimensions, elementType,
                                              col->distance_metric);
       sqlite3_free(fullVec);
-      // Update distance in candidate list and re-sort
-      diskann_candidate_list_insert(&candidates, currentRowid, exactDist);
-      // Mark as confirmed (vector exists, distance is exact)
-      for (int ci = 0; ci < candidates.count; ci++) {
-        if (candidates.items[ci].rowid == currentRowid) {
-          candidates.items[ci].confirmed = 1;
-          break;
+      diskann_candidate_list_confirm(&candidates, currentRowid, exactDist);
+      if (allow && vec0_rowids_contains(allow, currentRowid) &&
+          (nAllowed < k || exactDist < outDistances[nAllowed - 1])) {
+        int i = nAllowed < k ? nAllowed++ : nAllowed - 1;
+        while (i > 0 && outDistances[i - 1] > exactDist) {
+          outRowids[i] = outRowids[i - 1];
+          outDistances[i] = outDistances[i - 1];
+          i--;
         }
+        outRowids[i] = currentRowid;
+        outDistances[i] = exactDist;
       }
     }
     // If vector read failed, candidate stays unconfirmed (stale edge to deleted node)
   }
 
   // 5. Output results — only include confirmed candidates (whose vectors exist)
-  int resultCount = 0;
-  for (int i = 0; i < candidates.count && resultCount < k; i++) {
+  int resultCount = allow ? nAllowed : 0;
+  for (int i = 0; !allow && i < candidates.count && resultCount < k; i++) {
     if (candidates.items[i].confirmed) {
       outRowids[resultCount] = candidates.items[i].rowid;
       outDistances[resultCount] = candidates.items[i].distance;
@@ -839,10 +936,12 @@ static int diskann_search(
   }
   *outCount = resultCount;
 
+  rc = SQLITE_OK;
+cleanup:
   sqlite3_free(queryQuantized);
   diskann_candidate_list_free(&candidates);
   diskann_visited_set_free(&visited);
-  return SQLITE_OK;
+  return rc;
 }
 
 // ============================================================
@@ -1057,13 +1156,8 @@ static int diskann_write_pruned_neighbors(
                               &neighborVec, &neighborVecSize);
     if (rc != SQLITE_OK) continue;
 
-    if (col->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
-      diskann_quantize_vector((const f32 *)neighborVec, col->dimensions,
-                               cfg->quantizer_type, qvec);
-    } else {
-      memcpy(qvec, neighborVec,
-             qvecSize < (size_t)neighborVecSize ? qvecSize : (size_t)neighborVecSize);
-    }
+    diskann_quantize_element_vector(neighborVec, col->element_type,
+                                    col->dimensions, cfg->quantizer_type, qvec);
 
     diskann_node_set_neighbor(validity, neighborIds, qvecs, i,
                                neighborRowids[i], qvec,
@@ -1135,13 +1229,9 @@ static int diskann_add_reverse_edge(
           return SQLITE_NOMEM;
         }
 
-        if (col->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
-          diskann_quantize_vector((const f32 *)target_vector, col->dimensions,
-                                   cfg->quantizer_type, qvec);
-        } else {
-          size_t vbs = vector_column_byte_size(*col);
-          memcpy(qvec, target_vector, qvecSize < vbs ? qvecSize : vbs);
-        }
+        diskann_quantize_element_vector(target_vector, col->element_type,
+                                        col->dimensions, cfg->quantizer_type,
+                                        qvec);
 
         diskann_node_set_neighbor(validity, neighborIds, qvecs, i,
                                    target_rowid, qvec,
@@ -1187,15 +1277,11 @@ static int diskann_add_reverse_edge(
       return SQLITE_NOMEM;
     }
 
-    if (col->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
-      diskann_quantize_vector((const f32 *)target_vector, col->dimensions,
-                               cfg->quantizer_type, targetQ);
-      diskann_quantize_vector((const f32 *)nodeVector, col->dimensions,
-                               cfg->quantizer_type, nodeQ);
-    } else {
-      memcpy(targetQ, target_vector, qvecSize);
-      memcpy(nodeQ, nodeVector, qvecSize);
-    }
+    diskann_quantize_element_vector(target_vector, col->element_type,
+                                    col->dimensions, cfg->quantizer_type,
+                                    targetQ);
+    diskann_quantize_element_vector(nodeVector, col->element_type,
+                                    col->dimensions, cfg->quantizer_type, nodeQ);
 
     // Compute quantized distance from node to target
     f32 targetDist = diskann_distance_quantized_precomputed(
@@ -1425,7 +1511,7 @@ static int diskann_insert_graph(vec0_vtab *p, int vec_col_idx,
 
   int searchCount;
   rc = diskann_search(p, vec_col_idx, vector, col->dimensions,
-                       col->element_type, L, L,
+                       col->element_type, L, L, NULL,
                        searchRowids, searchDistances, &searchCount);
   if (rc != SQLITE_OK) {
     sqlite3_free(searchRowids);
@@ -1605,13 +1691,9 @@ static int diskann_repair_reverse_edges(
             cfg->quantizer_type, col->dimensions);
         u8 *qvec = sqlite3_malloc(qvecSize);
         if (qvec) {
-          if (col->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
-            diskann_quantize_vector((const f32 *)candidateVec, col->dimensions,
-                                     cfg->quantizer_type, qvec);
-          } else {
-            memcpy(qvec, candidateVec,
-                   qvecSize < (size_t)cvs ? qvecSize : (size_t)cvs);
-          }
+          diskann_quantize_element_vector(candidateVec, col->element_type,
+                                          col->dimensions, cfg->quantizer_type,
+                                          qvec);
           diskann_node_set_neighbor(validity, neighborIds, qvecs, clearedSlot,
                                      candidate, qvec,
                                      cfg->quantizer_type, col->dimensions);

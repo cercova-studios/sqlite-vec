@@ -1,0 +1,13 @@
+[package]
+name = "vecsearch-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = { workspace = true }
+vecsearch-dsl = { path = "../vecsearch-dsl" }
+vecsearch-query = { path = "../vecsearch-query" }

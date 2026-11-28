@@ -99,6 +99,14 @@ static int vec0_parse_ivf_options(struct Vec0Scanner *scanner,
         config->quantizer = VEC0_IVF_QUANTIZER_INT8;
       } else if (sqlite3_strnicmp(val, "binary", valLength) == 0) {
         config->quantizer = VEC0_IVF_QUANTIZER_BINARY;
+      } else if (sqlite3_strnicmp(val, "rabitq", valLength) == 0) {
+        config->quantizer = VEC0_IVF_QUANTIZER_RABITQ;
+      } else if (sqlite3_strnicmp(val, "fp16", valLength) == 0) {
+        config->quantizer = VEC0_IVF_QUANTIZER_FP16;
+      } else if (sqlite3_strnicmp(val, "bf16", valLength) == 0) {
+        config->quantizer = VEC0_IVF_QUANTIZER_BF16;
+      } else if (sqlite3_strnicmp(val, "int4", valLength) == 0) {
+        config->quantizer = VEC0_IVF_QUANTIZER_INT4;
       } else {
         return SQLITE_ERROR;
       }
@@ -144,6 +152,10 @@ static int ivf_vec_size(vec0_vtab *p, int col_idx) {
   switch (p->vector_columns[col_idx].ivf.quantizer) {
   case VEC0_IVF_QUANTIZER_INT8:    return D;
   case VEC0_IVF_QUANTIZER_BINARY:  return D / 8;
+  case VEC0_IVF_QUANTIZER_RABITQ:  return D / 8 + 2 * (int)sizeof(float);
+  case VEC0_IVF_QUANTIZER_FP16:
+  case VEC0_IVF_QUANTIZER_BF16:    return D * 2;
+  case VEC0_IVF_QUANTIZER_INT4:    return D / 2;
   default:                          return D * (int)sizeof(float);
   }
 }
@@ -173,11 +185,208 @@ IVF_STATIC void ivf_quantize_int8(const float *src, int8_t *dst, int D) {
  * Each bit = 1 if src[i] > 0, else 0.
  */
 IVF_STATIC void ivf_quantize_binary(const float *src, uint8_t *dst, int D) {
-  memset(dst, 0, D / 8);
-  for (int i = 0; i < D; i++) {
-    if (src[i] > 0.0f) {
-      dst[i / 8] |= (1 << (i % 8));
+  vec0_quantize_binary_f32(src, dst, (size_t)D);
+}
+
+/**
+ * Random orthogonal transform shared by RaBitQ data and query vectors:
+ * 3 rounds of seeded sign flips + Walsh-Hadamard butterflies. Every
+ * butterfly is an orthonormal 2x2, so norms and inner products survive.
+ * ponytail: fixed seed (all tables share one rotation), store a per-table
+ * seed if adversarial data ever matters.
+ */
+IVF_STATIC void ivf_rabitq_rotate(float *v, int D) {
+  const float h = 0.70710678118654752f;
+  for (int round = 0; round < 3; round++) {
+    uint32_t x = 0x9E3779B9u ^ (uint32_t)(round + 1) * 0x85EBCA6Bu;
+    for (int i = 0; i < D; i++) {
+      x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+      if (x & 1) v[i] = -v[i];
     }
+    for (int stride = 1; stride < D; stride <<= 1) {
+      for (int i = 0; i + stride < D; i++) {
+        if (i & stride) continue;
+        float a = v[i], b = v[i + stride];
+        v[i] = (a + b) * h;
+        v[i + stride] = (a - b) * h;
+      }
+    }
+  }
+}
+
+/**
+ * RaBitQ code (Gao & Long, SIGMOD'24), centered at the origin:
+ *   [D/8 sign bits of P*x][f32 ||x||][f32 x0 = <P*x/||x||, sign(P*x)/sqrt(D)>]
+ * x0 is the correction factor that makes the inner-product estimate unbiased.
+ * ponytail: origin-centered, not centroid-centered like PRISM; codes are
+ * centroid-independent so cells move freely. Center per-cell if recall needs it.
+ */
+IVF_STATIC void ivf_quantize_rabitq(const float *src, uint8_t *dst, int D) {
+  float *r = sqlite3_malloc(D * (int)sizeof(float));
+  float norm = 0.0f, abs_sum = 0.0f, x0 = 1.0f;
+  memset(dst, 0, D / 8);
+  if (r) {
+    memcpy(r, src, D * sizeof(float));
+    ivf_rabitq_rotate(r, D);
+    for (int i = 0; i < D; i++) {
+      norm += r[i] * r[i];
+      abs_sum += fabsf(r[i]);
+      if (r[i] > 0.0f) dst[i / 8] |= (1 << (i % 8));
+    }
+    sqlite3_free(r);
+  }
+  norm = sqrtf(norm);
+  if (norm > 0.0f) x0 = abs_sum / (sqrtf((float)D) * norm);
+  memcpy(dst + D / 8, &norm, sizeof(float));
+  memcpy(dst + D / 8 + sizeof(float), &x0, sizeof(float));
+}
+
+/**
+ * RaBitQ query side: [D f32 of P*q/||q||][f32 ||q||]. Size D*4+4.
+ */
+static int ivf_rabitq_query_size(int D) { return (D + 1) * (int)sizeof(float); }
+
+IVF_STATIC void ivf_rabitq_prepare_query(const float *src, float *dst, int D) {
+  memcpy(dst, src, D * sizeof(float));
+  ivf_rabitq_rotate(dst, D);
+  float norm = 0.0f;
+  for (int i = 0; i < D; i++) norm += dst[i] * dst[i];
+  norm = sqrtf(norm);
+  if (norm > 0.0f) for (int i = 0; i < D; i++) dst[i] /= norm;
+  dst[D] = norm;
+}
+
+/**
+ * Estimated distance between a prepared query and a RaBitQ code:
+ *   <o,q> ~= <sign(P*x)/sqrt(D), P*q/||q||> / x0
+ */
+IVF_STATIC float ivf_rabitq_distance(const float *q, const uint8_t *code,
+                                     int D, int metric) {
+  float dot = 0.0f;
+  for (int i = 0; i < D; i++) {
+    dot += (code[i / 8] & (1 << (i % 8))) ? q[i] : -q[i];
+  }
+  float norm, x0;
+  memcpy(&norm, code + D / 8, sizeof(float));
+  memcpy(&x0, code + D / 8 + sizeof(float), sizeof(float));
+  float est = dot / (sqrtf((float)D) * x0);
+  if (est > 1.0f) est = 1.0f;
+  if (est < -1.0f) est = -1.0f;
+  if (metric == VEC0_DISTANCE_METRIC_COSINE) return 1.0f - est;
+  float qn = q[D];
+  if (metric == VEC0_DISTANCE_METRIC_DOT) return -norm * qn * est;
+  return norm * norm + qn * qn - 2.0f * norm * qn * est;
+}
+
+/**
+ * IEEE half precision, round-to-nearest-even. Values past 65504 become inf.
+ */
+IVF_STATIC uint16_t ivf_f32_to_f16(float f) {
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  uint32_t sign = (x >> 16) & 0x8000;
+  uint32_t mag = x & 0x7FFFFFFF;
+  if (mag >= 0x7F800000) return (uint16_t)(sign | 0x7C00 | (mag > 0x7F800000 ? 0x200 : 0));
+  if (mag >= 0x477FF000) return (uint16_t)(sign | 0x7C00);  // overflow -> inf
+  if (mag < 0x38800000) {                                    // subnormal / zero
+    if (mag < 0x33000000) return (uint16_t)sign;
+    uint32_t m = (mag & 0x7FFFFF) | 0x800000;
+    int shift = 113 - (int)(mag >> 23);
+    uint32_t h = m >> (shift + 13);
+    uint32_t rem = m & ((1u << (shift + 13)) - 1), half = 1u << (shift + 12);
+    if (rem > half || (rem == half && (h & 1))) h++;
+    return (uint16_t)(sign | h);
+  }
+  uint32_t h = ((mag - 0x38000000) >> 13);
+  uint32_t rem = mag & 0x1FFF;
+  if (rem > 0x1000 || (rem == 0x1000 && (h & 1))) h++;
+  return (uint16_t)(sign | h);
+}
+
+IVF_STATIC float ivf_f16_to_f32(uint16_t h) {
+  uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+  uint32_t exp = (h >> 10) & 0x1F, man = h & 0x3FF, x;
+  if (exp == 0) {
+    float f = (float)man * (1.0f / 16777216.0f);  // man * 2^-24
+    return sign ? -f : f;
+  }
+  if (exp == 31) x = sign | 0x7F800000 | (man << 13);
+  else x = sign | ((exp + 112) << 23) | (man << 13);
+  float f;
+  memcpy(&f, &x, 4);
+  return f;
+}
+
+/** bfloat16: top 16 bits of float32, round-to-nearest-even. */
+IVF_STATIC uint16_t ivf_f32_to_bf16(float f) {
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  if ((x & 0x7FFFFFFF) > 0x7F800000) return (uint16_t)((x >> 16) | 0x40);  // NaN
+  x += 0x7FFF + ((x >> 16) & 1);
+  return (uint16_t)(x >> 16);
+}
+
+IVF_STATIC float ivf_bf16_to_f32(uint16_t h) {
+  uint32_t x = (uint32_t)h << 16;
+  float f;
+  memcpy(&f, &x, 4);
+  return f;
+}
+
+/**
+ * int4: clamp to [-1,1] like int8, scale to [-7,7], two per byte
+ * (low nibble = even index). Same unit-range assumption as int8.
+ */
+IVF_STATIC void ivf_quantize_int4(const float *src, uint8_t *dst, int D) {
+  for (int i = 0; i < D; i += 2) {
+    int q[2];
+    for (int j = 0; j < 2; j++) {
+      float v = src[i + j];
+      if (v > 1.0f) v = 1.0f;
+      if (v < -1.0f) v = -1.0f;
+      q[j] = (int)lrintf(v * 7.0f);
+    }
+    dst[i / 2] = (uint8_t)((q[0] & 0xF) | ((q[1] & 0xF) << 4));
+  }
+}
+
+static inline float ivf_int4_at(const uint8_t *code, int i) {
+  int nib = (code[i / 2] >> ((i & 1) * 4)) & 0xF;
+  return (float)(nib >= 8 ? nib - 16 : nib) * (1.0f / 7.0f);
+}
+
+/**
+ * Asymmetric distance between a float32 query and an fp16/bf16/int4 code:
+ * the code is decoded element by element, never materialized.
+ */
+static float ivf_decoded_distance(const float *q, const uint8_t *code, int D,
+                                  int quantizer, int metric) {
+  double dot = 0, qq = 0, xx = 0, l1 = 0, l2 = 0;
+  for (int i = 0; i < D; i++) {
+    float x;
+    if (quantizer == VEC0_IVF_QUANTIZER_INT4) {
+      x = ivf_int4_at(code, i);
+    } else {
+      uint16_t h;
+      memcpy(&h, code + 2 * i, 2);
+      x = quantizer == VEC0_IVF_QUANTIZER_FP16 ? ivf_f16_to_f32(h) : ivf_bf16_to_f32(h);
+    }
+    float d = q[i] - x;
+    dot += (double)q[i] * x;
+    qq += (double)q[i] * q[i];
+    xx += (double)x * x;
+    l1 += fabsf(d);
+    l2 += (double)d * d;
+  }
+  switch (metric) {
+  case VEC0_DISTANCE_METRIC_COSINE:
+    return (qq == 0 || xx == 0) ? 1.0f : (float)(1.0 - dot / (sqrt(qq) * sqrt(xx)));
+  case VEC0_DISTANCE_METRIC_L1:
+    return (float)l1;
+  case VEC0_DISTANCE_METRIC_DOT:
+    return (float)-dot;
+  default:
+    return (float)l2;
   }
 }
 
@@ -196,10 +405,51 @@ static void ivf_quantize(vec0_vtab *p, int col_idx,
   case VEC0_IVF_QUANTIZER_BINARY:
     ivf_quantize_binary(src, (uint8_t *)dst, D);
     break;
+  case VEC0_IVF_QUANTIZER_RABITQ:
+    ivf_quantize_rabitq(src, (uint8_t *)dst, D);
+    break;
+  case VEC0_IVF_QUANTIZER_FP16:
+  case VEC0_IVF_QUANTIZER_BF16: {
+    int fp16 = p->vector_columns[col_idx].ivf.quantizer == VEC0_IVF_QUANTIZER_FP16;
+    for (int i = 0; i < D; i++) {
+      uint16_t h = fp16 ? ivf_f32_to_f16(src[i]) : ivf_f32_to_bf16(src[i]);
+      memcpy((uint8_t *)dst + 2 * i, &h, 2);
+    }
+    break;
+  }
+  case VEC0_IVF_QUANTIZER_INT4:
+    ivf_quantize_int4(src, (uint8_t *)dst, D);
+    break;
   default:
     memcpy(dst, src, D * sizeof(float));
     break;
   }
+}
+
+/**
+ * Query-side representation passed as `a` to ivf_distance(). Same as the
+ * stored code for symmetric quantizers; RaBitQ is asymmetric (float query
+ * vs. bit code). Caller frees.
+ */
+static void *ivf_query_rep(vec0_vtab *p, int col_idx, const float *src) {
+  int D = (int)p->vector_columns[col_idx].dimensions;
+  if (p->vector_columns[col_idx].ivf.quantizer == VEC0_IVF_QUANTIZER_RABITQ) {
+    float *q = sqlite3_malloc(ivf_rabitq_query_size(D));
+    if (q) ivf_rabitq_prepare_query(src, q, D);
+    return q;
+  }
+  switch (p->vector_columns[col_idx].ivf.quantizer) {
+  case VEC0_IVF_QUANTIZER_FP16:
+  case VEC0_IVF_QUANTIZER_BF16:
+  case VEC0_IVF_QUANTIZER_INT4: {
+    float *q = sqlite3_malloc(D * (int)sizeof(float));
+    if (q) memcpy(q, src, D * sizeof(float));
+    return q;
+  }
+  }
+  void *q = sqlite3_malloc(ivf_vec_size(p, col_idx));
+  if (q) ivf_quantize(p, col_idx, src, q);
+  return q;
 }
 
 // Forward declaration
@@ -223,30 +473,12 @@ static int ivf_find_nearest_centroid(vec0_vtab *p, int col_idx,
   return best;
 }
 
-/**
- * Compute distance between two vectors using the column's distance_metric.
- * Dispatches to SIMD-optimized functions (NEON/AVX) via distance_*_float().
- * For float32 (non-quantized) vectors.
- */
-static float ivf_distance_float(vec0_vtab *p, int col_idx,
-                                 const float *a, const float *b) {
-  size_t dims = p->vector_columns[col_idx].dimensions;
-  switch (p->vector_columns[col_idx].distance_metric) {
-  case VEC0_DISTANCE_METRIC_COSINE:
-    return distance_cosine_float(a, b, &dims);
-  case VEC0_DISTANCE_METRIC_L1:
-    return (float)distance_l1_f32(a, b, &dims);
-  case VEC0_DISTANCE_METRIC_L2:
-  default:
-    return distance_l2_sqr_float(a, b, &dims);
-  }
-}
 
 /**
  * Compute distance between two quantized vectors.
  * For int8: uses L2 or cosine on int8.
  * For binary: uses hamming distance.
- * For none: delegates to ivf_distance_float.
+ * For none: the column's exact distance.
  */
 static float ivf_distance(vec0_vtab *p, int col_idx,
                            const void *a, const void *b) {
@@ -256,19 +488,18 @@ static float ivf_distance(vec0_vtab *p, int col_idx,
     return distance_l2_sqr_int8(a, b, &dims);
   case VEC0_IVF_QUANTIZER_BINARY:
     return distance_hamming(a, b, &dims);
+  case VEC0_IVF_QUANTIZER_RABITQ:
+    return ivf_rabitq_distance((const float *)a, (const uint8_t *)b, (int)dims,
+                               p->vector_columns[col_idx].distance_metric);
+  case VEC0_IVF_QUANTIZER_FP16:
+  case VEC0_IVF_QUANTIZER_BF16:
+  case VEC0_IVF_QUANTIZER_INT4:
+    return ivf_decoded_distance((const float *)a, (const uint8_t *)b, (int)dims,
+                                p->vector_columns[col_idx].ivf.quantizer,
+                                p->vector_columns[col_idx].distance_metric);
   default:
-    return ivf_distance_float(p, col_idx, (const float *)a, (const float *)b);
+    return vec0_compute_distance(&p->vector_columns[col_idx], a, b);
   }
-}
-
-static int ivf_ensure_stmt(vec0_vtab *p, sqlite3_stmt **pStmt, const char *fmt,
-                            int col_idx) {
-  if (*pStmt) return SQLITE_OK;
-  char *zSql = sqlite3_mprintf(fmt, p->schemaName, p->tableName, col_idx);
-  if (!zSql) return SQLITE_NOMEM;
-  int rc = sqlite3_prepare_v2(p->db, zSql, -1, pStmt, NULL);
-  sqlite3_free(zSql);
-  return rc;
 }
 
 static int ivf_exec(vec0_vtab *p, const char *fmt, int col_idx) {
@@ -277,31 +508,158 @@ static int ivf_exec(vec0_vtab *p, const char *fmt, int col_idx) {
   if (!zSql) return SQLITE_NOMEM;
   int rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL);
   sqlite3_free(zSql);
-  if (rc == SQLITE_OK) { sqlite3_step(stmt); sqlite3_finalize(stmt); }
-  return SQLITE_OK;
+  if (rc != SQLITE_OK) return rc;
+  rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  return rc == SQLITE_DONE ? SQLITE_OK : rc;
 }
 
-static int ivf_is_trained(vec0_vtab *p, int col_idx) {
-  if (p->ivfTrainedCache[col_idx] >= 0) return p->ivfTrainedCache[col_idx];
+static int ivf_is_trained(vec0_vtab *p, int col_idx, int *trained) {
   sqlite3_stmt *stmt = NULL;
-  int trained = 0;
+  *trained = 0;
   char *zSql = sqlite3_mprintf(
       "SELECT value FROM " VEC0_SHADOW_INFO_NAME " WHERE key = 'ivf_trained_%d'",
       p->schemaName, p->tableName, col_idx);
-  if (!zSql) return 0;
-  if (sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL) == SQLITE_OK) {
-    if (sqlite3_step(stmt) == SQLITE_ROW)
-      trained = (sqlite3_column_int(stmt, 0) == 1);
-  }
+  if (!zSql) return SQLITE_NOMEM;
+  int rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL);
   sqlite3_free(zSql);
+  if (rc != SQLITE_OK) return rc;
+  rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) *trained = (sqlite3_column_int(stmt, 0) == 1);
   sqlite3_finalize(stmt);
-  p->ivfTrainedCache[col_idx] = trained;
-  return trained;
+  return (rc == SQLITE_ROW || rc == SQLITE_DONE) ? SQLITE_OK : rc;
 }
 
 // ============================================================================
 // Cell operations — fixed-size cells, multiple rows per centroid
 // ============================================================================
+
+#define VEC0_IVF_BUFFER_CELLS 64
+#define VEC0_IVF_BUFFER_BYTES (8 * 1024 * 1024)
+
+struct IvfBufferedCell {
+  i64 id, centroid;
+  int col, n, vectorBytes;
+  unsigned char validity[VEC0_IVF_CELL_MAX_VECTORS / 8];
+  i64 rowids[VEC0_IVF_CELL_MAX_VECTORS];
+  unsigned char vectors[];
+};
+
+struct IvfWriteBuffer {
+  struct IvfBufferedCell *cells[VEC0_IVF_BUFFER_CELLS];
+  int n;
+  sqlite3_uint64 bytes;
+};
+
+static void ivf_buffer_free(struct IvfWriteBuffer *b) {
+  if (!b) return;
+  for (int i = 0; i < b->n; i++) sqlite3_free(b->cells[i]);
+  sqlite3_free(b);
+}
+
+static void ivf_buffer_clear(vec0_vtab *p) {
+  p->ivfBufferGeneration++;
+  ivf_buffer_free(p->ivfBuffer);
+  p->ivfBuffer = NULL;
+}
+
+static struct IvfBufferedCell *ivf_buffer_find(vec0_vtab *p, int col, i64 id) {
+  if (!p->ivfBuffer) return NULL;
+  for (int i = 0; i < p->ivfBuffer->n; i++) {
+    struct IvfBufferedCell *c = p->ivfBuffer->cells[i];
+    if (c->col == col && c->id == id) return c;
+  }
+  return NULL;
+}
+
+static int ivf_flush(vec0_vtab *p) {
+  struct IvfWriteBuffer *b = p->ivfBuffer;
+  if (!b) return SQLITE_OK;
+  // sqlite3_step can invoke rollback callbacks: the active flush owns its cells.
+  p->ivfBuffer = NULL;
+  p->ivfFlushing = 1;
+  unsigned generation = p->ivfBufferGeneration;
+  int rc = SQLITE_OK;
+  for (int i = 0; rc == SQLITE_OK && i < b->n; i++) {
+    struct IvfBufferedCell *c = b->cells[i];
+    rc = vec0_ensure_stmt(p, &p->stmtIvfCellWrite[c->col],
+        "UPDATE " VEC0_SHADOW_IVF_CELLS_NAME
+        " SET n_vectors=?, validity=?, rowids=?, vectors=? WHERE cell_id=?", c->col);
+    if (rc != SQLITE_OK) break;
+    sqlite3_stmt *s = p->stmtIvfCellWrite[c->col];
+    sqlite3_reset(s);
+    sqlite3_bind_int(s, 1, c->n);
+    sqlite3_bind_blob(s, 2, c->validity, sizeof(c->validity), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(s, 3, c->rowids, sizeof(c->rowids), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(s, 4, c->vectors, c->vectorBytes, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(s, 5, c->id);
+    rc = sqlite3_step(s);
+    if (rc == SQLITE_DONE) rc = sqlite3_changes(p->db) == 1 ? SQLITE_OK : SQLITE_CORRUPT;
+    if (rc != SQLITE_OK && rc != SQLITE_INTERRUPT)
+      vtab_set_error(&p->base, "Could not flush IVF cell %lld: %s", c->id, sqlite3_errmsg(p->db));
+    sqlite3_reset(s);
+    sqlite3_clear_bindings(s);
+  }
+  p->ivfFlushing = 0;
+  if (rc == SQLITE_OK || generation != p->ivfBufferGeneration) ivf_buffer_free(b);
+  else p->ivfBuffer = b;
+  return rc;
+}
+
+static int ivf_buffer_load(vec0_vtab *p, int col, i64 id, struct IvfBufferedCell **out) {
+  struct IvfBufferedCell *c = ivf_buffer_find(p, col, id);
+  if (c) { *out = c; return SQLITE_OK; }
+  int vectorBytes = VEC0_IVF_CELL_MAX_VECTORS * ivf_vec_size(p, col);
+  sqlite3_uint64 bytes = sizeof(*c) + (sqlite3_uint64)vectorBytes;
+  if (p->ivfBuffer && (p->ivfBuffer->n == VEC0_IVF_BUFFER_CELLS ||
+                       p->ivfBuffer->bytes + bytes > VEC0_IVF_BUFFER_BYTES)) {
+    int rc = ivf_flush(p);
+    if (rc != SQLITE_OK) return rc;
+  }
+  c = sqlite3_malloc64(bytes);
+  if (!c) return SQLITE_NOMEM;
+  char *sql = sqlite3_mprintf("SELECT centroid_id,n_vectors,validity,rowids,vectors FROM "
+                            VEC0_SHADOW_IVF_CELLS_NAME " WHERE cell_id=?",
+                            p->schemaName, p->tableName, col);
+  sqlite3_stmt *s = NULL;
+  int rc = sql ? sqlite3_prepare_v2(p->db, sql, -1, &s, NULL) : SQLITE_NOMEM;
+  sqlite3_free(sql);
+  if (rc == SQLITE_OK) {
+    sqlite3_bind_int64(s, 1, id);
+    rc = sqlite3_step(s);
+    if (rc == SQLITE_ROW) {
+      c->centroid = sqlite3_column_int64(s, 0);
+      c->n = sqlite3_column_int(s, 1);
+      if (c->n < 0 || c->n > VEC0_IVF_CELL_MAX_VECTORS ||
+          sqlite3_column_bytes(s, 2) != sizeof(c->validity) ||
+          sqlite3_column_bytes(s, 3) != sizeof(c->rowids) ||
+          sqlite3_column_bytes(s, 4) != vectorBytes) {
+        rc = SQLITE_CORRUPT;
+      } else {
+        memcpy(c->validity, sqlite3_column_blob(s, 2), sizeof(c->validity));
+        memcpy(c->rowids, sqlite3_column_blob(s, 3), sizeof(c->rowids));
+        memcpy(c->vectors, sqlite3_column_blob(s, 4), vectorBytes);
+        int live = 0;
+        for (int slot = 0; slot < VEC0_IVF_CELL_MAX_VECTORS; slot++)
+          live += !!(c->validity[slot / 8] & (1 << (slot % 8)));
+        rc = live == c->n ? SQLITE_OK : SQLITE_CORRUPT;
+      }
+    } else if (rc == SQLITE_DONE) rc = SQLITE_CORRUPT;
+  }
+  sqlite3_finalize(s);
+  if (rc != SQLITE_OK) { sqlite3_free(c); return rc; }
+  if (!p->ivfBuffer) {
+    p->ivfBuffer = sqlite3_malloc(sizeof(*p->ivfBuffer));
+    if (!p->ivfBuffer) { sqlite3_free(c); return SQLITE_NOMEM; }
+    memset(p->ivfBuffer, 0, sizeof(*p->ivfBuffer));
+    p->ivfBuffer->bytes = sizeof(*p->ivfBuffer);
+  }
+  c->id = id; c->col = col; c->vectorBytes = vectorBytes;
+  p->ivfBuffer->cells[p->ivfBuffer->n++] = c;
+  p->ivfBuffer->bytes += bytes;
+  *out = c;
+  return SQLITE_OK;
+}
 
 /**
  * Create a new cell row. Returns the new cell_id (rowid) via *out_cell_id.
@@ -310,6 +668,7 @@ static int ivf_cell_create(vec0_vtab *p, int col_idx, i64 centroid_id,
                             i64 *out_cell_id) {
   sqlite3_stmt *stmt = NULL;
   int rc;
+  if (out_cell_id) *out_cell_id = 0;
   int cap = VEC0_IVF_CELL_MAX_VECTORS;
   int vecSize = ivf_vec_size(p, col_idx);
   char *zSql = sqlite3_mprintf(
@@ -326,124 +685,81 @@ static int ivf_cell_create(vec0_vtab *p, int col_idx, i64 centroid_id,
   sqlite3_bind_zeroblob(stmt, 4, cap * vecSize);
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  if (rc != SQLITE_DONE) return SQLITE_ERROR;
+  if (rc != SQLITE_DONE) return rc;
   if (out_cell_id) *out_cell_id = sqlite3_last_insert_rowid(p->db);
   return SQLITE_OK;
 }
 
 /**
  * Find a cell with space for the given centroid, or create one.
- * Returns cell_id (rowid) and current n_vectors.
+ * Returns cell_id (rowid); buffered counts override persisted counts.
  */
 static int ivf_cell_find_or_create(vec0_vtab *p, int col_idx, i64 centroid_id,
-                                     i64 *out_cell_id, int *out_n) {
-  int rc;
-  // Find existing cell with space
-  rc = ivf_ensure_stmt(p, &p->stmtIvfCellMeta[col_idx],
-      "SELECT rowid, n_vectors FROM " VEC0_SHADOW_IVF_CELLS_NAME
-      " WHERE centroid_id = ? AND n_vectors < %d LIMIT 1",
-      col_idx);
-  // The %d in the format won't work with ivf_ensure_stmt since it only has 3
-  // format args. Use a direct approach instead.
-  sqlite3_finalize(p->stmtIvfCellMeta[col_idx]);
-  p->stmtIvfCellMeta[col_idx] = NULL;
-
-  char *zSql = sqlite3_mprintf(
-      "SELECT rowid, n_vectors FROM " VEC0_SHADOW_IVF_CELLS_NAME
-      " WHERE centroid_id = ? AND n_vectors < %d LIMIT 1",
-      p->schemaName, p->tableName, col_idx, VEC0_IVF_CELL_MAX_VECTORS);
-  if (!zSql) return SQLITE_NOMEM;
-  // Cache this manually
-  if (!p->stmtIvfCellMeta[col_idx]) {
-    rc = sqlite3_prepare_v2(p->db, zSql, -1, &p->stmtIvfCellMeta[col_idx], NULL);
-    sqlite3_free(zSql);
-    if (rc != SQLITE_OK) return rc;
-  } else {
-    sqlite3_free(zSql);
+                                     i64 *out_cell_id) {
+  if (p->ivfBuffer) {
+    for (int i = 0; i < p->ivfBuffer->n; i++) {
+      struct IvfBufferedCell *c = p->ivfBuffer->cells[i];
+      if (c->col == col_idx && c->centroid == centroid_id && c->n < VEC0_IVF_CELL_MAX_VECTORS) {
+        *out_cell_id = c->id;
+        return SQLITE_OK;
+      }
+    }
   }
-
+  int rc = vec0_ensure_stmt(p, &p->stmtIvfCellMeta[col_idx],
+      "SELECT cell_id FROM " VEC0_SHADOW_IVF_CELLS_NAME
+      " WHERE centroid_id=? AND n_vectors<?", col_idx);
+  if (rc != SQLITE_OK) return rc;
   sqlite3_stmt *stmt = p->stmtIvfCellMeta[col_idx];
   sqlite3_reset(stmt);
   sqlite3_bind_int64(stmt, 1, centroid_id);
-
-  if (sqlite3_step(stmt) == SQLITE_ROW) {
-    *out_cell_id = sqlite3_column_int64(stmt, 0);
-    *out_n = sqlite3_column_int(stmt, 1);
+  sqlite3_bind_int(stmt, 2, VEC0_IVF_CELL_MAX_VECTORS);
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    i64 id = sqlite3_column_int64(stmt, 0);
+    struct IvfBufferedCell *c = ivf_buffer_find(p, col_idx, id);
+    if (c && c->n == VEC0_IVF_CELL_MAX_VECTORS) continue;
+    *out_cell_id = id;
+    sqlite3_reset(stmt);
     return SQLITE_OK;
   }
-
-  // No cell with space — create new one
-  rc = ivf_cell_create(p, col_idx, centroid_id, out_cell_id);
-  *out_n = 0;
-  return rc;
+  sqlite3_reset(stmt);
+  if (rc != SQLITE_DONE) return rc;
+  return ivf_cell_create(p, col_idx, centroid_id, out_cell_id);
 }
 
 /**
- * Insert vector into cell at slot = n_vectors (append).
+ * Insert into an unused slot; live count is not an offset after deletion.
  * Cell must have space (n_vectors < VEC0_IVF_CELL_MAX_VECTORS).
  */
 static int ivf_cell_insert(vec0_vtab *p, int col_idx, i64 centroid_id,
                             i64 rowid, const void *vectorData, int vectorSize) {
   int rc;
   i64 cell_id;
-  int n_vectors;
-
-  rc = ivf_cell_find_or_create(p, col_idx, centroid_id, &cell_id, &n_vectors);
+  rc = ivf_cell_find_or_create(p, col_idx, centroid_id, &cell_id);
   if (rc != SQLITE_OK) return rc;
 
-  int slot = n_vectors;
-  char *cellsTable = p->shadowIvfCellsNames[col_idx];
-
-  // Set validity bit
-  sqlite3_blob *blob = NULL;
-  rc = sqlite3_blob_open(p->db, p->schemaName, cellsTable, "validity",
-                          cell_id, 1, &blob);
+  struct IvfBufferedCell *c;
+  rc = ivf_buffer_load(p, col_idx, cell_id, &c);
   if (rc != SQLITE_OK) return rc;
-  unsigned char bx;
-  sqlite3_blob_read(blob, &bx, 1, slot / 8);
-  bx |= (1 << (slot % 8));
-  sqlite3_blob_write(blob, &bx, 1, slot / 8);
-  sqlite3_blob_close(blob);
-
-  // Write rowid
-  rc = sqlite3_blob_open(p->db, p->schemaName, cellsTable, "rowids",
-                          cell_id, 1, &blob);
-  if (rc == SQLITE_OK) {
-    sqlite3_blob_write(blob, &rowid, sizeof(i64), slot * (int)sizeof(i64));
-    sqlite3_blob_close(blob);
-  }
-
-  // Write vector
-  rc = sqlite3_blob_open(p->db, p->schemaName, cellsTable, "vectors",
-                          cell_id, 1, &blob);
-  if (rc == SQLITE_OK) {
-    sqlite3_blob_write(blob, vectorData, vectorSize, slot * vectorSize);
-    sqlite3_blob_close(blob);
-  }
-
-  // Increment n_vectors (cached)
-  ivf_ensure_stmt(p, &p->stmtIvfCellUpdateN[col_idx],
-      "UPDATE " VEC0_SHADOW_IVF_CELLS_NAME
-      " SET n_vectors = n_vectors + 1 WHERE rowid = ?", col_idx);
-  if (p->stmtIvfCellUpdateN[col_idx]) {
-    sqlite3_stmt *s = p->stmtIvfCellUpdateN[col_idx];
-    sqlite3_reset(s);
-    sqlite3_bind_int64(s, 1, cell_id);
-    sqlite3_step(s);
-  }
+  int slot = 0;
+  while (slot < VEC0_IVF_CELL_MAX_VECTORS && (c->validity[slot / 8] & (1 << (slot % 8)))) slot++;
+  if (slot == VEC0_IVF_CELL_MAX_VECTORS || vectorSize != ivf_vec_size(p, col_idx)) return SQLITE_CORRUPT;
+  c->validity[slot / 8] |= (1 << (slot % 8));
+  c->rowids[slot] = rowid;
+  memcpy(c->vectors + slot * vectorSize, vectorData, vectorSize);
+  c->n++;
 
   // Insert rowid_map (cached)
-  ivf_ensure_stmt(p, &p->stmtIvfRowidMapInsert[col_idx],
+  rc = vec0_ensure_stmt(p, &p->stmtIvfRowidMapInsert[col_idx],
       "INSERT INTO " VEC0_SHADOW_IVF_ROWID_MAP_NAME
       " (rowid, cell_id, slot) VALUES (?, ?, ?)", col_idx);
-  if (p->stmtIvfRowidMapInsert[col_idx]) {
-    sqlite3_stmt *s = p->stmtIvfRowidMapInsert[col_idx];
-    sqlite3_reset(s);
-    sqlite3_bind_int64(s, 1, rowid);
-    sqlite3_bind_int64(s, 2, cell_id);
-    sqlite3_bind_int(s, 3, slot);
-    sqlite3_step(s);
-  }
+  if (rc != SQLITE_OK) return rc;
+  sqlite3_stmt *s = p->stmtIvfRowidMapInsert[col_idx];
+  sqlite3_reset(s);
+  sqlite3_bind_int64(s, 1, rowid);
+  sqlite3_bind_int64(s, 2, cell_id);
+  sqlite3_bind_int(s, 3, slot);
+  rc = sqlite3_step(s);
+  if (rc != SQLITE_DONE) return rc;
 
   return SQLITE_OK;
 }
@@ -466,24 +782,20 @@ static int ivf_create_shadow_tables(vec0_vtab *p, int col_idx) {
   if (rc != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) { sqlite3_finalize(stmt); return SQLITE_ERROR; }
   sqlite3_finalize(stmt);
 
-  // cell_id is rowid (auto-increment), centroid_id is indexed
+  // cell_id is the rowid. A centroid's cells are found through the index of
+  // the UNIQUE constraint, which ALTER TABLE RENAME renames with its table; an
+  // index from CREATE INDEX would keep the old table's name, and xRename
+  // cannot drop it ("database table is locked").
   zSql = sqlite3_mprintf(
       "CREATE TABLE " VEC0_SHADOW_IVF_CELLS_NAME
-      " (centroid_id INTEGER NOT NULL,"
+      " (cell_id INTEGER PRIMARY KEY,"
+      "  centroid_id INTEGER NOT NULL,"
       "  n_vectors INTEGER NOT NULL DEFAULT 0,"
       "  validity BLOB NOT NULL,"
       "  rowids BLOB NOT NULL,"
-      "  vectors BLOB NOT NULL)",
+      "  vectors BLOB NOT NULL,"
+      "  UNIQUE (centroid_id, cell_id))",
       p->schemaName, p->tableName, col_idx);
-  if (!zSql) return SQLITE_NOMEM;
-  rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-  if (rc != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) { sqlite3_finalize(stmt); return SQLITE_ERROR; }
-  sqlite3_finalize(stmt);
-
-  // Index on centroid_id for cell lookup
-  zSql = sqlite3_mprintf(
-      "CREATE INDEX \"%w_ivf_cells%02d_centroid\" ON \"%w_ivf_cells%02d\" (centroid_id)",
-      p->tableName, col_idx, p->tableName, col_idx);
   if (!zSql) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
   if (rc != SQLITE_OK || sqlite3_step(stmt) != SQLITE_DONE) { sqlite3_finalize(stmt); return SQLITE_ERROR; }
@@ -545,17 +857,22 @@ static int ivf_insert(vec0_vtab *p, int col_idx, i64 rowid,
   if (!qvec) return SQLITE_NOMEM;
   ivf_quantize(p, col_idx, (const float *)vectorData, qvec);
 
-  if (!ivf_is_trained(p, col_idx)) {
+  int trained;
+  rc = ivf_is_trained(p, col_idx, &trained);
+  if (rc != SQLITE_OK) { sqlite3_free(qvec); return rc; }
+  if (!trained) {
     rc = ivf_cell_insert(p, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID,
                           rowid, qvec, qvecSize);
   } else {
     // Find nearest centroid using quantized distance
     int best_centroid = -1;
     float min_dist = FLT_MAX;
+    void *qrep = ivf_query_rep(p, col_idx, (const float *)vectorData);
+    if (!qrep) { sqlite3_free(qvec); return SQLITE_NOMEM; }
 
-    rc = ivf_ensure_stmt(p, &p->stmtIvfCentroidsAll[col_idx],
+    rc = vec0_ensure_stmt(p, &p->stmtIvfCentroidsAll[col_idx],
         "SELECT centroid_id, centroid FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
-    if (rc != SQLITE_OK) { sqlite3_free(qvec); return rc; }
+    if (rc != SQLITE_OK) { sqlite3_free(qrep); sqlite3_free(qvec); return rc; }
     sqlite3_stmt *stmt = p->stmtIvfCentroidsAll[col_idx];
     sqlite3_reset(stmt);
     while (sqlite3_step(stmt) == SQLITE_ROW) {
@@ -563,9 +880,10 @@ static int ivf_insert(vec0_vtab *p, int col_idx, i64 rowid,
       const void *c = sqlite3_column_blob(stmt, 1);
       int cBytes = sqlite3_column_bytes(stmt, 1);
       if (!c || cBytes != qvecSize) continue;
-      float dist = ivf_distance(p, col_idx, qvec, c);
+      float dist = ivf_distance(p, col_idx, qrep, c);
       if (dist < min_dist) { min_dist = dist; best_centroid = cid; }
     }
+    sqlite3_free(qrep);
     if (best_centroid < 0) { sqlite3_free(qvec); return SQLITE_ERROR; }
 
     rc = ivf_cell_insert(p, col_idx, best_centroid, rowid, qvec, qvecSize);
@@ -598,58 +916,40 @@ static int ivf_delete(vec0_vtab *p, int col_idx, i64 rowid) {
   i64 cell_id = 0;
   int slot = -1;
 
-  rc = ivf_ensure_stmt(p, &p->stmtIvfRowidMapLookup[col_idx],
+  rc = vec0_ensure_stmt(p, &p->stmtIvfRowidMapLookup[col_idx],
       "SELECT cell_id, slot FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME
       " WHERE rowid = ?", col_idx);
   if (rc != SQLITE_OK) return rc;
   sqlite3_stmt *s = p->stmtIvfRowidMapLookup[col_idx];
   sqlite3_reset(s);
   sqlite3_bind_int64(s, 1, rowid);
-  if (sqlite3_step(s) == SQLITE_ROW) {
+  rc = sqlite3_step(s);
+  if (rc == SQLITE_ROW) {
     cell_id = sqlite3_column_int64(s, 0);
     slot = sqlite3_column_int(s, 1);
+  } else if (rc != SQLITE_DONE) {
+    return rc;
   }
+  sqlite3_reset(s);
   if (slot < 0) return SQLITE_OK;
 
-  // Clear validity bit
-  char *cellsTable = p->shadowIvfCellsNames[col_idx];
-  sqlite3_blob *blob = NULL;
-  rc = sqlite3_blob_open(p->db, p->schemaName, cellsTable, "validity",
-                          cell_id, 1, &blob);
-  if (rc == SQLITE_OK) {
-    unsigned char bx;
-    sqlite3_blob_read(blob, &bx, 1, slot / 8);
-    bx &= ~(1 << (slot % 8));
-    sqlite3_blob_write(blob, &bx, 1, slot / 8);
-    sqlite3_blob_close(blob);
-  }
-
-  // Decrement n_vectors
-  if (p->stmtIvfCellUpdateN[col_idx]) {
-    // This stmt does +1, but we want -1. Use a different cached stmt.
-  }
-  // Just use inline for decrement (not hot path)
-  {
-    sqlite3_stmt *stmtDec = NULL;
-    char *zSql = sqlite3_mprintf(
-        "UPDATE " VEC0_SHADOW_IVF_CELLS_NAME
-        " SET n_vectors = n_vectors - 1 WHERE rowid = ?",
-        p->schemaName, p->tableName, col_idx);
-    if (zSql) {
-      sqlite3_prepare_v2(p->db, zSql, -1, &stmtDec, NULL); sqlite3_free(zSql);
-      if (stmtDec) { sqlite3_bind_int64(stmtDec, 1, cell_id); sqlite3_step(stmtDec); sqlite3_finalize(stmtDec); }
-    }
-  }
+  struct IvfBufferedCell *c;
+  rc = ivf_buffer_load(p, col_idx, cell_id, &c);
+  if (rc != SQLITE_OK) return rc;
+  if (slot >= VEC0_IVF_CELL_MAX_VECTORS || !(c->validity[slot / 8] & (1 << (slot % 8))) ||
+      c->rowids[slot] != rowid) return SQLITE_CORRUPT;
+  c->validity[slot / 8] &= ~(1 << (slot % 8));
+  c->n--;
 
   // Delete from rowid_map
-  ivf_ensure_stmt(p, &p->stmtIvfRowidMapDelete[col_idx],
+  rc = vec0_ensure_stmt(p, &p->stmtIvfRowidMapDelete[col_idx],
       "DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME " WHERE rowid = ?", col_idx);
-  if (p->stmtIvfRowidMapDelete[col_idx]) {
-    sqlite3_stmt *sd = p->stmtIvfRowidMapDelete[col_idx];
-    sqlite3_reset(sd);
-    sqlite3_bind_int64(sd, 1, rowid);
-    sqlite3_step(sd);
-  }
+  if (rc != SQLITE_OK) return rc;
+  sqlite3_stmt *sd = p->stmtIvfRowidMapDelete[col_idx];
+  sqlite3_reset(sd);
+  sqlite3_bind_int64(sd, 1, rowid);
+  rc = sqlite3_step(sd);
+  if (rc != SQLITE_DONE) return rc;
 
   // Delete from _ivf_vectors (full-precision KV) when quantized
   if (p->vector_columns[col_idx].ivf.quantizer != VEC0_IVF_QUANTIZER_NONE) {
@@ -657,10 +957,14 @@ static int ivf_delete(vec0_vtab *p, int col_idx, i64 rowid) {
     char *zSql = sqlite3_mprintf(
         "DELETE FROM " VEC0_SHADOW_IVF_VECTORS_NAME " WHERE rowid = ?",
         p->schemaName, p->tableName, col_idx);
-    if (zSql) {
-      sqlite3_prepare_v2(p->db, zSql, -1, &stmtDelVec, NULL); sqlite3_free(zSql);
-      if (stmtDelVec) { sqlite3_bind_int64(stmtDelVec, 1, rowid); sqlite3_step(stmtDelVec); sqlite3_finalize(stmtDelVec); }
-    }
+    if (!zSql) return SQLITE_NOMEM;
+    rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmtDelVec, NULL);
+    sqlite3_free(zSql);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_bind_int64(stmtDelVec, 1, rowid);
+    rc = sqlite3_step(stmtDelVec);
+    sqlite3_finalize(stmtDelVec);
+    if (rc != SQLITE_DONE) return rc;
   }
 
   return SQLITE_OK;
@@ -670,23 +974,70 @@ static int ivf_delete(vec0_vtab *p, int col_idx, i64 rowid) {
 // Point query
 // ============================================================================
 
+/**
+ * Read a quantized column's full-precision vector from _ivf_vectors.
+ */
+static int ivf_full_vector_read(vec0_vtab *p, i64 rowid, int col_idx,
+                                 void **outVector, int *outVectorSize) {
+  int vecSize = ivf_full_vec_size(p, col_idx);
+  int rc = vec0_ensure_stmt(p, &p->stmtIvfVectorsRead[col_idx],
+      "SELECT vector FROM " VEC0_SHADOW_IVF_VECTORS_NAME " WHERE rowid = ?",
+      col_idx);
+  if (rc != SQLITE_OK) return rc;
+  sqlite3_stmt *s = p->stmtIvfVectorsRead[col_idx];
+  sqlite3_reset(s);
+  sqlite3_bind_int64(s, 1, rowid);
+  rc = sqlite3_step(s);
+  if (rc == SQLITE_ROW) {
+    void *buf = NULL;
+    if (sqlite3_column_bytes(s, 0) != vecSize) {
+      rc = SQLITE_CORRUPT;
+    } else if (!(buf = sqlite3_malloc(vecSize))) {
+      rc = SQLITE_NOMEM;
+    } else {
+      memcpy(buf, sqlite3_column_blob(s, 0), vecSize);
+      *outVector = buf;
+      if (outVectorSize) *outVectorSize = vecSize;
+      rc = SQLITE_OK;
+    }
+  } else if (rc == SQLITE_DONE) {
+    rc = SQLITE_EMPTY;
+  }
+  // A cached statement left on a row stays in progress until the next commit,
+  // and a connection with a statement in progress refuses VACUUM.
+  sqlite3_reset(s);
+  return rc;
+}
+
 static int ivf_get_vector_data(vec0_vtab *p, i64 rowid, int col_idx,
                                 void **outVector, int *outVectorSize) {
-  int rc;
+  int rc = ivf_flush(p);
+  if (rc != SQLITE_OK) return rc;
   int vecSize = ivf_vec_size(p, col_idx);
   i64 cell_id = 0;
   int slot = -1;
 
-  rc = ivf_ensure_stmt(p, &p->stmtIvfRowidMapLookup[col_idx],
+  // A quantized column's cells hold its quantized vectors, which are not the
+  // vectors it was given.
+  if (p->vector_columns[col_idx].ivf.quantizer != VEC0_IVF_QUANTIZER_NONE) {
+    return ivf_full_vector_read(p, rowid, col_idx, outVector, outVectorSize);
+  }
+
+  rc = vec0_ensure_stmt(p, &p->stmtIvfRowidMapLookup[col_idx],
       "SELECT cell_id, slot FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME
       " WHERE rowid = ?", col_idx);
   if (rc != SQLITE_OK) return rc;
   sqlite3_stmt *s = p->stmtIvfRowidMapLookup[col_idx];
   sqlite3_reset(s);
   sqlite3_bind_int64(s, 1, rowid);
-  if (sqlite3_step(s) != SQLITE_ROW) return SQLITE_EMPTY;
+  rc = sqlite3_step(s);
+  if (rc == SQLITE_DONE) return SQLITE_EMPTY;
+  if (rc != SQLITE_ROW) return rc;
   cell_id = sqlite3_column_int64(s, 0);
   slot = sqlite3_column_int(s, 1);
+  // A cached statement left on a row stays in progress until the next commit,
+  // and a connection with a statement in progress refuses VACUUM.
+  sqlite3_reset(s);
 
   void *buf = sqlite3_malloc(vecSize);
   if (!buf) return SQLITE_NOMEM;
@@ -724,8 +1075,11 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
         p->schemaName, p->tableName, col_idx);
     if (!zSql) return SQLITE_NOMEM;
     rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-    if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) total = sqlite3_column_int(stmt, 0);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) total = sqlite3_column_int(stmt, 0);
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) return rc;
     if (total == 0) { *out_vectors = NULL; *out_rowids = NULL; *out_N = 0; return SQLITE_OK; }
 
     float *vectors = sqlite3_malloc64((i64)total * D * sizeof(float));
@@ -738,18 +1092,21 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
         p->schemaName, p->tableName, col_idx);
     if (!zSql) { sqlite3_free(vectors); sqlite3_free(rowids); return SQLITE_NOMEM; }
     rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-    if (rc == SQLITE_OK) {
-      while (sqlite3_step(stmt) == SQLITE_ROW && idx < total) {
-        rowids[idx] = sqlite3_column_int64(stmt, 0);
-        const void *blob = sqlite3_column_blob(stmt, 1);
-        int blobBytes = sqlite3_column_bytes(stmt, 1);
-        if (blob && blobBytes == vecSize) {
-          memcpy(&vectors[idx * D], blob, vecSize);
-          idx++;
-        }
+    if (rc != SQLITE_OK) { sqlite3_free(vectors); sqlite3_free(rowids); return rc; }
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && idx < total) {
+      rowids[idx] = sqlite3_column_int64(stmt, 0);
+      const void *blob = sqlite3_column_blob(stmt, 1);
+      int blobBytes = sqlite3_column_bytes(stmt, 1);
+      if (blob && blobBytes == vecSize) {
+        memcpy(&vectors[idx * D], blob, vecSize);
+        idx++;
       }
     }
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+      sqlite3_free(vectors); sqlite3_free(rowids);
+      return rc;
+    }
     *out_vectors = vectors; *out_rowids = rowids; *out_N = idx;
     return SQLITE_OK;
   }
@@ -763,8 +1120,11 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
       p->schemaName, p->tableName, col_idx);
   if (!zSql) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-  if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) total = sqlite3_column_int(stmt, 0);
+  if (rc != SQLITE_OK) return rc;
+  rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) total = sqlite3_column_int(stmt, 0);
   sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW) return rc;
 
   if (total == 0) { *out_vectors = NULL; *out_rowids = NULL; *out_N = 0; return SQLITE_OK; }
 
@@ -780,7 +1140,7 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
   if (rc != SQLITE_OK) { sqlite3_free(vectors); sqlite3_free(rowids); return rc; }
 
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
     int n = sqlite3_column_int(stmt, 0);
     if (n == 0) continue;
     const unsigned char *val = (const unsigned char *)sqlite3_column_blob(stmt, 1);
@@ -803,6 +1163,10 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
     }
   }
   sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    sqlite3_free(vectors); sqlite3_free(rowids);
+    return rc;
+  }
   *out_vectors = vectors; *out_rowids = rowids; *out_N = idx;
   return SQLITE_OK;
 }
@@ -810,8 +1174,39 @@ static int ivf_load_all_vectors(vec0_vtab *p, int col_idx,
 static void ivf_invalidate_cached(vec0_vtab *p, int col_idx) {
   sqlite3_finalize(p->stmtIvfCellMeta[col_idx]); p->stmtIvfCellMeta[col_idx] = NULL;
   sqlite3_finalize(p->stmtIvfCentroidsAll[col_idx]); p->stmtIvfCentroidsAll[col_idx] = NULL;
-  sqlite3_finalize(p->stmtIvfCellUpdateN[col_idx]); p->stmtIvfCellUpdateN[col_idx] = NULL;
+  sqlite3_finalize(p->stmtIvfCellWrite[col_idx]); p->stmtIvfCellWrite[col_idx] = NULL;
   sqlite3_finalize(p->stmtIvfRowidMapInsert[col_idx]); p->stmtIvfRowidMapInsert[col_idx] = NULL;
+}
+
+/**
+ * Write one cell of a centroid's vectors with compute-centroids' INSERT into
+ * _ivf_cells, then map each of its rowids to its slot with the INSERT into
+ * _ivf_rowid_map.
+ */
+static int ivf_train_write_cell(vec0_vtab *p, sqlite3_stmt *stmtCell,
+                                 sqlite3_stmt *stmtMap, int centroid_id,
+                                 int n, const unsigned char *val,
+                                 const i64 *rids, const unsigned char *vecs,
+                                 int cap, int qvecSize) {
+  sqlite3_reset(stmtCell);
+  sqlite3_bind_int(stmtCell, 1, centroid_id);
+  sqlite3_bind_int(stmtCell, 2, n);
+  sqlite3_bind_blob(stmtCell, 3, val, cap / 8, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmtCell, 4, rids, cap * (int)sizeof(i64), SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmtCell, 5, vecs, cap * qvecSize, SQLITE_TRANSIENT);
+  int rc = sqlite3_step(stmtCell);
+  if (rc != SQLITE_DONE) return rc;
+  i64 cell_id = sqlite3_last_insert_rowid(p->db);
+
+  for (int s = 0; s < n; s++) {
+    sqlite3_reset(stmtMap);
+    sqlite3_bind_int64(stmtMap, 1, rids[s]);
+    sqlite3_bind_int64(stmtMap, 2, cell_id);
+    sqlite3_bind_int(stmtMap, 3, s);
+    rc = sqlite3_step(stmtMap);
+    if (rc != SQLITE_DONE) return rc;
+  }
+  return SQLITE_OK;
 }
 
 static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_override,
@@ -843,7 +1238,7 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
     float min_d = FLT_MAX;
     int best = 0;
     for (int c = 0; c < nlist; c++) {
-      float d = ivf_distance_float(p, col_idx, &vectors[i * D], &centroids[c * D]);
+      float d = vec0_compute_distance(&p->vector_columns[col_idx], &vectors[i * D], &centroids[c * D]);
       if (d < min_d) { min_d = d; best = c; }
     }
     assignments[i] = best;
@@ -852,14 +1247,20 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
   // Invalidate all cached stmts before dropping/recreating tables
   ivf_invalidate_cached(p, col_idx);
 
-  sqlite3_exec(p->db, "SAVEPOINT ivf_train", NULL, NULL, NULL);
+  // The INSERT running this command is a write statement in progress, so no
+  // savepoint can open here ("cannot open savepoint - SQL statements in
+  // progress"). An error returned to it rolls back every write below with the
+  // transaction, in autocommit mode or when the error is an interrupt or a
+  // memory, I/O or full-disk error; any other error inside BEGIN leaves them,
+  // as it leaves the writes of any vec0 statement.
   sqlite3_stmt *stmt = NULL;
   char *zSql;
 
   // Clear all data
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CELLS_NAME, col_idx);
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME, col_idx);
+  rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
+  if (rc == SQLITE_OK) rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CELLS_NAME, col_idx);
+  if (rc == SQLITE_OK) rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME, col_idx);
+  if (rc != SQLITE_OK) goto train_error;
 
   // Write centroids (quantized if quantizer is set)
   int qvecSize = ivf_vec_size(p, col_idx);
@@ -877,7 +1278,8 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
     sqlite3_reset(stmt);
     sqlite3_bind_int(stmt, 1, i);
     sqlite3_bind_blob(stmt, 2, qbuf, qvecSize, SQLITE_TRANSIENT);
-    if (sqlite3_step(stmt) != SQLITE_DONE) { sqlite3_finalize(stmt); sqlite3_free(qbuf); rc = SQLITE_ERROR; goto train_error; }
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) { sqlite3_finalize(stmt); sqlite3_free(qbuf); goto train_error; }
   }
   sqlite3_finalize(stmt);
 
@@ -913,7 +1315,7 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
     }
 
     // Process one centroid at a time
-    for (int c = 0; c < nlist; c++) {
+    for (int c = 0; c < nlist && rc == SQLITE_OK; c++) {
       int slot = 0;
       memset(val, 0, cap / 8);
       memset(rids, 0, cap * sizeof(i64));
@@ -923,23 +1325,9 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
 
         if (slot >= cap) {
           // Flush current cell
-          sqlite3_reset(stmtCell);
-          sqlite3_bind_int(stmtCell, 1, c);
-          sqlite3_bind_int(stmtCell, 2, slot);
-          sqlite3_bind_blob(stmtCell, 3, val, cap / 8, SQLITE_TRANSIENT);
-          sqlite3_bind_blob(stmtCell, 4, rids, cap * (int)sizeof(i64), SQLITE_TRANSIENT);
-          sqlite3_bind_blob(stmtCell, 5, vecs, cap * qvecSize, SQLITE_TRANSIENT);
-          sqlite3_step(stmtCell);
-          i64 flushed_cell_id = sqlite3_last_insert_rowid(p->db);
-
-          for (int s = 0; s < slot; s++) {
-            sqlite3_reset(stmtMap);
-            sqlite3_bind_int64(stmtMap, 1, rids[s]);
-            sqlite3_bind_int64(stmtMap, 2, flushed_cell_id);
-            sqlite3_bind_int(stmtMap, 3, s);
-            sqlite3_step(stmtMap);
-          }
-
+          rc = ivf_train_write_cell(p, stmtCell, stmtMap, c, slot, val, rids,
+                                    vecs, cap, qvecSize);
+          if (rc != SQLITE_OK) break;
           slot = 0;
           memset(val, 0, cap / 8);
           memset(rids, 0, cap * sizeof(i64));
@@ -953,35 +1341,23 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
       }
 
       // Flush remaining
-      if (slot > 0) {
-        sqlite3_reset(stmtCell);
-        sqlite3_bind_int(stmtCell, 1, c);
-        sqlite3_bind_int(stmtCell, 2, slot);
-        sqlite3_bind_blob(stmtCell, 3, val, cap / 8, SQLITE_TRANSIENT);
-        sqlite3_bind_blob(stmtCell, 4, rids, cap * (int)sizeof(i64), SQLITE_TRANSIENT);
-        sqlite3_bind_blob(stmtCell, 5, vecs, cap * qvecSize, SQLITE_TRANSIENT);
-        sqlite3_step(stmtCell);
-        i64 flushed_cell_id = sqlite3_last_insert_rowid(p->db);
-
-        for (int s = 0; s < slot; s++) {
-          sqlite3_reset(stmtMap);
-          sqlite3_bind_int64(stmtMap, 1, rids[s]);
-          sqlite3_bind_int64(stmtMap, 2, flushed_cell_id);
-          sqlite3_bind_int(stmtMap, 3, s);
-          sqlite3_step(stmtMap);
-        }
+      if (slot > 0 && rc == SQLITE_OK) {
+        rc = ivf_train_write_cell(p, stmtCell, stmtMap, c, slot, val, rids,
+                                  vecs, cap, qvecSize);
       }
     }
 
     sqlite3_free(val); sqlite3_free(rids); sqlite3_free(vecs);
     sqlite3_finalize(stmtCell); sqlite3_finalize(stmtMap);
+    if (rc != SQLITE_OK) { sqlite3_free(qbuf); goto train_error; }
   }
 
   sqlite3_free(qbuf);
 
   // Store full-precision vectors in _ivf_vectors when quantized
   if (quantizer != VEC0_IVF_QUANTIZER_NONE) {
-    ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_VECTORS_NAME, col_idx);
+    rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_VECTORS_NAME, col_idx);
+    if (rc != SQLITE_OK) goto train_error;
     zSql = sqlite3_mprintf(
         "INSERT INTO " VEC0_SHADOW_IVF_VECTORS_NAME " (rowid, vector) VALUES (?, ?)",
         p->schemaName, p->tableName, col_idx);
@@ -992,28 +1368,23 @@ static int ivf_cmd_compute_centroids(vec0_vtab *p, int col_idx, int nlist_overri
       sqlite3_reset(stmt);
       sqlite3_bind_int64(stmt, 1, rowids[i]);
       sqlite3_bind_blob(stmt, 2, &vectors[i * D], vecSize, SQLITE_STATIC);
-      sqlite3_step(stmt);
+      rc = sqlite3_step(stmt);
+      if (rc != SQLITE_DONE) break;
     }
     sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) goto train_error;
   }
 
   // Set trained = 1
-  {
-    zSql = sqlite3_mprintf(
-        "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME " (key, value) VALUES ('ivf_trained_%d', '1')",
-        p->schemaName, p->tableName, col_idx);
-    if (zSql) { sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-      sqlite3_step(stmt); sqlite3_finalize(stmt); }
-  }
-  p->ivfTrainedCache[col_idx] = 1;
+  rc = ivf_exec(p,
+      "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME " (key, value) VALUES ('ivf_trained_%d', '1')",
+      col_idx);
+  if (rc != SQLITE_OK) goto train_error;
 
-  sqlite3_exec(p->db, "RELEASE ivf_train", NULL, NULL, NULL);
   sqlite3_free(vectors); sqlite3_free(rowids); sqlite3_free(centroids); sqlite3_free(assignments);
   return SQLITE_OK;
 
 train_error:
-  sqlite3_exec(p->db, "ROLLBACK TO ivf_train", NULL, NULL, NULL);
-  sqlite3_exec(p->db, "RELEASE ivf_train", NULL, NULL, NULL);
   sqlite3_free(vectors); sqlite3_free(rowids); sqlite3_free(centroids); sqlite3_free(assignments);
   return rc;
 }
@@ -1034,24 +1405,23 @@ static int ivf_cmd_set_centroid(vec0_vtab *p, int col_idx, int centroid_id,
   sqlite3_bind_int(stmt, 1, centroid_id);
   sqlite3_bind_blob(stmt, 2, vectorData, vectorSize, SQLITE_STATIC);
   rc = sqlite3_step(stmt); sqlite3_finalize(stmt);
-  if (rc != SQLITE_DONE) return SQLITE_ERROR;
+  if (rc != SQLITE_DONE) return rc;
 
-  zSql = sqlite3_mprintf(
+  rc = ivf_exec(p,
       "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME " (key, value) VALUES ('ivf_trained_%d', '1')",
-      p->schemaName, p->tableName, col_idx);
-  if (zSql) { sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-    sqlite3_step(stmt); sqlite3_finalize(stmt); }
-  p->ivfTrainedCache[col_idx] = 1;
+      col_idx);
   sqlite3_finalize(p->stmtIvfCentroidsAll[col_idx]); p->stmtIvfCentroidsAll[col_idx] = NULL;
-  return SQLITE_OK;
+  return rc;
 }
 
 static int ivf_cmd_assign_vectors(vec0_vtab *p, int col_idx) {
-  if (!ivf_is_trained(p, col_idx)) { vtab_set_error(&p->base, "No centroids"); return SQLITE_ERROR; }
+  int trained;
+  int rc = ivf_is_trained(p, col_idx, &trained);
+  if (rc != SQLITE_OK) return rc;
+  if (!trained) { vtab_set_error(&p->base, "No centroids"); return SQLITE_ERROR; }
 
   int D = (int)p->vector_columns[col_idx].dimensions;
   int vecSize = D * (int)sizeof(float);
-  int rc;
   sqlite3_stmt *stmt = NULL;
   char *zSql;
 
@@ -1060,35 +1430,44 @@ static int ivf_cmd_assign_vectors(vec0_vtab *p, int col_idx) {
   float *centroids = NULL;
   zSql = sqlite3_mprintf("SELECT count(*) FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME,
       p->schemaName, p->tableName, col_idx);
+  if (!zSql) return SQLITE_NOMEM;
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-  if (rc == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) nlist = sqlite3_column_int(stmt, 0);
+  if (rc != SQLITE_OK) return rc;
+  rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) nlist = sqlite3_column_int(stmt, 0);
   sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW) return rc;
   if (nlist == 0) { vtab_set_error(&p->base, "No centroids"); return SQLITE_ERROR; }
 
   centroids = sqlite3_malloc64((i64)nlist * D * sizeof(float));
   if (!centroids) return SQLITE_NOMEM;
   zSql = sqlite3_mprintf("SELECT centroid_id, centroid FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME " ORDER BY centroid_id",
       p->schemaName, p->tableName, col_idx);
+  if (!zSql) { sqlite3_free(centroids); return SQLITE_NOMEM; }
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-  { int ci = 0; while (sqlite3_step(stmt) == SQLITE_ROW && ci < nlist) {
+  if (rc != SQLITE_OK) { sqlite3_free(centroids); return rc; }
+  { int ci = 0; while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && ci < nlist) {
       const void *b = sqlite3_column_blob(stmt, 1);
       int bBytes = sqlite3_column_bytes(stmt, 1);
       if (b && bBytes == vecSize) memcpy(&centroids[ci * D], b, vecSize);
       ci++;
   }}
   sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE) { sqlite3_free(centroids); return rc; }
 
   // Read unassigned cells, re-insert into trained cells
   zSql = sqlite3_mprintf(
       "SELECT rowid, n_vectors, validity, rowids, vectors FROM " VEC0_SHADOW_IVF_CELLS_NAME
       " WHERE centroid_id = %d",
       p->schemaName, p->tableName, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID);
+  if (!zSql) { sqlite3_free(centroids); return SQLITE_NOMEM; }
   rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
+  if (rc != SQLITE_OK) { sqlite3_free(centroids); return rc; }
 
   // Invalidate cached stmts since we'll be modifying cells
   ivf_invalidate_cached(p, col_idx);
 
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
     int n = sqlite3_column_int(stmt, 1);
     const unsigned char *val = (const unsigned char *)sqlite3_column_blob(stmt, 2);
     const i64 *rids = (const i64 *)sqlite3_column_blob(stmt, 3);
@@ -1101,7 +1480,7 @@ static int ivf_cmd_assign_vectors(vec0_vtab *p, int col_idx) {
     if (ridsBytes / (int)sizeof(i64) < cap) cap = ridsBytes / (int)sizeof(i64);
     if (vecsBytes / vecSize < cap) cap = vecsBytes / vecSize;
 
-    for (int i = 0; i < cap && n > 0; i++) {
+    for (int i = 0; i < cap && n > 0 && rc == SQLITE_ROW; i++) {
       if (!(val[i / 8] & (1 << (i % 8)))) continue;
       n--;
       int cid = ivf_find_nearest_centroid(p, col_idx, &vecs[i * D], centroids, D, nlist);
@@ -1110,23 +1489,37 @@ static int ivf_cmd_assign_vectors(vec0_vtab *p, int col_idx) {
       sqlite3_stmt *sd = NULL;
       char *zd = sqlite3_mprintf("DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME " WHERE rowid = ?",
           p->schemaName, p->tableName, col_idx);
-      if (zd) { sqlite3_prepare_v2(p->db, zd, -1, &sd, NULL); sqlite3_free(zd);
-        sqlite3_bind_int64(sd, 1, rids[i]); sqlite3_step(sd); sqlite3_finalize(sd); }
+      if (!zd) { rc = SQLITE_NOMEM; break; }
+      int drc = sqlite3_prepare_v2(p->db, zd, -1, &sd, NULL); sqlite3_free(zd);
+      if (drc == SQLITE_OK) {
+        sqlite3_bind_int64(sd, 1, rids[i]);
+        drc = sqlite3_step(sd);
+        if (drc == SQLITE_DONE) drc = SQLITE_OK;
+      }
+      sqlite3_finalize(sd);
 
-      ivf_cell_insert(p, col_idx, cid, rids[i], &vecs[i * D], vecSize);
+      if (drc == SQLITE_OK) drc = ivf_cell_insert(p, col_idx, cid, rids[i], &vecs[i * D], vecSize);
+      if (drc != SQLITE_OK) rc = drc;
     }
+    if (rc != SQLITE_ROW) break;
   }
   sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) { sqlite3_free(centroids); return rc; }
 
   // Delete unassigned cells
   zSql = sqlite3_mprintf(
       "DELETE FROM " VEC0_SHADOW_IVF_CELLS_NAME " WHERE centroid_id = %d",
       p->schemaName, p->tableName, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID);
-  if (zSql) { sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-    sqlite3_step(stmt); sqlite3_finalize(stmt); }
+  if (!zSql) { sqlite3_free(centroids); return SQLITE_NOMEM; }
+  rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) rc = SQLITE_OK;
+  }
+  sqlite3_finalize(stmt);
 
   sqlite3_free(centroids);
-  return SQLITE_OK;
+  return rc;
 }
 
 static int ivf_cmd_clear_centroids(vec0_vtab *p, int col_idx) {
@@ -1134,33 +1527,30 @@ static int ivf_cmd_clear_centroids(vec0_vtab *p, int col_idx) {
   int vecSize = ivf_vec_size(p, col_idx);
   int D = (int)p->vector_columns[col_idx].dimensions;
   int rc;
-  sqlite3_stmt *stmt = NULL;
-  char *zSql;
 
   rc = ivf_load_all_vectors(p, col_idx, &vectors, &rowids, &N);
   if (rc != SQLITE_OK) return rc;
 
   ivf_invalidate_cached(p, col_idx);
 
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CELLS_NAME, col_idx);
-  ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME, col_idx);
+  rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
+  if (rc == SQLITE_OK) rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_CELLS_NAME, col_idx);
+  if (rc == SQLITE_OK) rc = ivf_exec(p, "DELETE FROM " VEC0_SHADOW_IVF_ROWID_MAP_NAME, col_idx);
 
   // Re-insert all vectors into unassigned cells
-  for (int i = 0; i < N; i++) {
-    ivf_cell_insert(p, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID,
-                     rowids[i], &vectors[i * D], vecSize);
+  for (int i = 0; i < N && rc == SQLITE_OK; i++) {
+    rc = ivf_cell_insert(p, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID,
+                         rowids[i], &vectors[i * D], vecSize);
   }
 
-  zSql = sqlite3_mprintf(
-      "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME " (key, value) VALUES ('ivf_trained_%d', '0')",
-      p->schemaName, p->tableName, col_idx);
-  if (zSql) { sqlite3_prepare_v2(p->db, zSql, -1, &stmt, NULL); sqlite3_free(zSql);
-    sqlite3_step(stmt); sqlite3_finalize(stmt); }
-  p->ivfTrainedCache[col_idx] = 0;
+  if (rc == SQLITE_OK) {
+    rc = ivf_exec(p,
+        "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME " (key, value) VALUES ('ivf_trained_%d', '0')",
+        col_idx);
+  }
 
   sqlite3_free(vectors); sqlite3_free(rowids);
-  return SQLITE_OK;
+  return rc;
 }
 
 // ============================================================================
@@ -1187,9 +1577,11 @@ static int ivf_candidate_cmp(const void *a, const void *b) {
 static int ivf_scan_cells_from_stmt(vec0_vtab *p, int col_idx,
                                      sqlite3_stmt *stmt,
                                      const void *queryVecQ, int qvecSize,
+                                     const struct Array *allow,
                                      struct IvfCandidate **candidates,
                                      int *nCandidates, int *cap) {
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
+  int rc;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
     int n = sqlite3_column_int(stmt, 0);
     if (n == 0) continue;
     const unsigned char *validity = (const unsigned char *)sqlite3_column_blob(stmt, 1);
@@ -1207,6 +1599,7 @@ static int ivf_scan_cells_from_stmt(vec0_vtab *p, int col_idx,
     for (int i = 0; i < cell_cap && found < n; i++) {
       if (!(validity[i / 8] & (1 << (i % 8)))) continue;
       found++;
+      if (!vec0_rowids_contains(allow, rowids[i])) continue;
       if (*nCandidates >= *cap) {
         *cap *= 2;
         struct IvfCandidate *tmp = sqlite3_realloc64(*candidates, (i64)*cap * sizeof(struct IvfCandidate));
@@ -1219,24 +1612,55 @@ static int ivf_scan_cells_from_stmt(vec0_vtab *p, int col_idx,
       (*nCandidates)++;
     }
   }
+  return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+/**
+ * Rank the rows a `rowid in (...)` constraint names by their exact distances
+ * to the query. A rowid the table does not have is skipped.
+ */
+static int ivf_rank_rowids(vec0_vtab *p, int col_idx, const void *queryVector,
+                            struct Array *rowidsIn,
+                            struct IvfCandidate **candidates,
+                            int *nCandidates, int *cap) {
+  for (size_t i = 0; i < rowidsIn->length; i++) {
+    i64 rowid = ((const i64 *)rowidsIn->z)[i];
+    void *vec = NULL;
+    int rc = ivf_get_vector_data(p, rowid, col_idx, &vec, NULL);
+    if (rc == SQLITE_EMPTY) continue;
+    if (rc != SQLITE_OK) return rc;
+    if (*nCandidates >= *cap) {
+      *cap *= 2;
+      struct IvfCandidate *tmp = sqlite3_realloc64(*candidates, (i64)*cap * sizeof(struct IvfCandidate));
+      if (!tmp) { sqlite3_free(vec); return SQLITE_NOMEM; }
+      *candidates = tmp;
+    }
+    (*candidates)[*nCandidates].rowid = rowid;
+    (*candidates)[*nCandidates].distance = vec0_compute_distance(&p->vector_columns[col_idx],
+        (const float *)queryVector, (const float *)vec);
+    (*nCandidates)++;
+    sqlite3_free(vec);
+  }
   return SQLITE_OK;
 }
 
 static int ivf_query_knn(vec0_vtab *p, int col_idx,
                           const void *queryVector, int queryVectorSize,
+                          struct Array *arrayRowidsIn,
                           i64 k, struct vec0_query_knn_data *knn_data) {
   UNUSED_PARAMETER(queryVectorSize);
   int rc;
   int nprobe = p->vector_columns[col_idx].ivf.nprobe;
-  int trained = ivf_is_trained(p, col_idx);
+  int trained;
+  rc = ivf_is_trained(p, col_idx, &trained);
+  if (rc != SQLITE_OK) return rc;
   int quantizer = p->vector_columns[col_idx].ivf.quantizer;
   int oversample = p->vector_columns[col_idx].ivf.oversample;
   int qvecSize = ivf_vec_size(p, col_idx);
 
   // Quantize query vector for scanning
-  void *queryQ = sqlite3_malloc(qvecSize);
+  void *queryQ = ivf_query_rep(p, col_idx, (const float *)queryVector);
   if (!queryQ) return SQLITE_NOMEM;
-  ivf_quantize(p, col_idx, (const float *)queryVector, queryQ);
 
   // With oversample, collect more candidates for re-ranking
   i64 collect_k = (oversample > 1) ? k * oversample : k;
@@ -1246,10 +1670,21 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
   struct IvfCandidate *candidates = sqlite3_malloc64((i64)cap * sizeof(struct IvfCandidate));
   if (!candidates) { sqlite3_free(queryQ); return SQLITE_NOMEM; }
 
-  if (trained) {
+  int exact = vec0_rowids_rank_exact(arrayRowidsIn);
+  if (exact) {
+    // A small rowid filter names its candidates, so each is ranked by its
+    // exact distance; the probed cells hold only the rows near the query,
+    // which the filter may not name. A larger filter is applied to the
+    // probed cells.
+    // ponytail: a selective filter above VEC0_KNN_EXACT_FILTER_MAX can return
+    // fewer than k rows; widen nprobe by selectivity if that bites.
+    rc = ivf_rank_rowids(p, col_idx, queryVector, arrayRowidsIn,
+                         &candidates, &nCandidates, &cap);
+    if (rc != SQLITE_OK) { sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
+  } else if (trained) {
     // Find top nprobe centroids using quantized distance
     int nlist = 0;
-    rc = ivf_ensure_stmt(p, &p->stmtIvfCentroidsAll[col_idx],
+    rc = vec0_ensure_stmt(p, &p->stmtIvfCentroidsAll[col_idx],
         "SELECT centroid_id, centroid FROM " VEC0_SHADOW_IVF_CENTROIDS_NAME, col_idx);
     if (rc != SQLITE_OK) { sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
     sqlite3_stmt *stmt = p->stmtIvfCentroidsAll[col_idx];
@@ -1259,7 +1694,7 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
     struct IvfCentroidDist *cd = sqlite3_malloc64(centroid_cap * sizeof(*cd));
     if (!cd) { sqlite3_free(queryQ); sqlite3_free(candidates); return SQLITE_NOMEM; }
 
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
       if (nlist >= centroid_cap) {
         centroid_cap *= 2;
         struct IvfCentroidDist *tmp = sqlite3_realloc64(cd, centroid_cap * sizeof(*cd));
@@ -1273,6 +1708,7 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
       cd[nlist].dist = (c && cBytes == qvecSize) ? ivf_distance(p, col_idx, queryQ, c) : FLT_MAX;
       nlist++;
     }
+    if (rc != SQLITE_DONE) { sqlite3_free(cd); sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
 
     int actual_nprobe = nprobe < nlist ? nprobe : nlist;
     for (int i = 0; i < actual_nprobe; i++) {
@@ -1303,7 +1739,7 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
       sqlite3_free(zSql);
       if (rc != SQLITE_OK) { sqlite3_free(cd); sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
 
-      rc = ivf_scan_cells_from_stmt(p, col_idx, stmtScan, queryQ, qvecSize,
+      rc = ivf_scan_cells_from_stmt(p, col_idx, stmtScan, queryQ, qvecSize, arrayRowidsIn,
                                      &candidates, &nCandidates, &cap);
       sqlite3_finalize(stmtScan);
       if (rc != SQLITE_OK) { sqlite3_free(cd); sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
@@ -1319,12 +1755,11 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
         p->schemaName, p->tableName, col_idx, VEC0_IVF_UNASSIGNED_CENTROID_ID);
     if (!zSql) { sqlite3_free(queryQ); sqlite3_free(candidates); return SQLITE_NOMEM; }
     rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmtScan, NULL); sqlite3_free(zSql);
-    if (rc == SQLITE_OK) {
-      rc = ivf_scan_cells_from_stmt(p, col_idx, stmtScan, queryQ, qvecSize,
-                                     &candidates, &nCandidates, &cap);
-      sqlite3_finalize(stmtScan);
-      if (rc != SQLITE_OK) { sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
-    }
+    if (rc != SQLITE_OK) { sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
+    rc = ivf_scan_cells_from_stmt(p, col_idx, stmtScan, queryQ, qvecSize, arrayRowidsIn,
+                                   &candidates, &nCandidates, &cap);
+    sqlite3_finalize(stmtScan);
+    if (rc != SQLITE_OK) { sqlite3_free(queryQ); sqlite3_free(candidates); return rc; }
   }
 
   sqlite3_free(queryQ);
@@ -1333,30 +1768,34 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
   qsort(candidates, nCandidates, sizeof(struct IvfCandidate), ivf_candidate_cmp);
 
   // Oversample re-ranking: re-score top (oversample*k) with full-precision vectors
-  if (oversample > 1 && quantizer != VEC0_IVF_QUANTIZER_NONE && nCandidates > 0) {
+  if (oversample > 1 && quantizer != VEC0_IVF_QUANTIZER_NONE && nCandidates > 0 &&
+      !exact) {
     i64 rescore_n = collect_k < nCandidates ? collect_k : nCandidates;
     sqlite3_stmt *stmtVec = NULL;
     char *zSql = sqlite3_mprintf(
         "SELECT vector FROM " VEC0_SHADOW_IVF_VECTORS_NAME " WHERE rowid = ?",
         p->schemaName, p->tableName, col_idx);
-    if (zSql) {
-      rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmtVec, NULL); sqlite3_free(zSql);
-      if (rc == SQLITE_OK) {
-        for (i64 i = 0; i < rescore_n; i++) {
-          sqlite3_reset(stmtVec);
-          sqlite3_bind_int64(stmtVec, 1, candidates[i].rowid);
-          if (sqlite3_step(stmtVec) == SQLITE_ROW) {
-            const float *fullVec = (const float *)sqlite3_column_blob(stmtVec, 0);
-            int fullVecBytes = sqlite3_column_bytes(stmtVec, 0);
-            if (fullVec && fullVecBytes == (int)p->vector_columns[col_idx].dimensions * (int)sizeof(float)) {
-              candidates[i].distance = ivf_distance_float(p, col_idx,
-                  (const float *)queryVector, fullVec);
-            }
-          }
+    if (!zSql) { sqlite3_free(candidates); return SQLITE_NOMEM; }
+    rc = sqlite3_prepare_v2(p->db, zSql, -1, &stmtVec, NULL); sqlite3_free(zSql);
+    if (rc != SQLITE_OK) { sqlite3_free(candidates); return rc; }
+    rc = SQLITE_DONE;
+    for (i64 i = 0; i < rescore_n; i++) {
+      sqlite3_reset(stmtVec);
+      sqlite3_bind_int64(stmtVec, 1, candidates[i].rowid);
+      rc = sqlite3_step(stmtVec);
+      if (rc == SQLITE_ROW) {
+        const float *fullVec = (const float *)sqlite3_column_blob(stmtVec, 0);
+        int fullVecBytes = sqlite3_column_bytes(stmtVec, 0);
+        if (fullVec && fullVecBytes == (int)p->vector_columns[col_idx].dimensions * (int)sizeof(float)) {
+          candidates[i].distance = vec0_compute_distance(&p->vector_columns[col_idx],
+              (const float *)queryVector, fullVec);
         }
-        sqlite3_finalize(stmtVec);
+      } else if (rc != SQLITE_DONE) {
+        break;
       }
     }
+    sqlite3_finalize(stmtVec);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) { sqlite3_free(candidates); return rc; }
     // Re-sort after re-scoring
     qsort(candidates, (size_t)rescore_n, sizeof(struct IvfCandidate), ivf_candidate_cmp);
     nCandidates = (int)rescore_n;
@@ -1390,7 +1829,7 @@ static int ivf_query_knn(vec0_vtab *p, int col_idx,
 // Command dispatch
 // ============================================================================
 
-static int ivf_handle_command(vec0_vtab *p, const char *command,
+static int ivf_handle_command_inner(vec0_vtab *p, const char *command,
                                int argc, sqlite3_value **argv) {
   UNUSED_PARAMETER(argc);
   int col_idx = -1;
@@ -1440,6 +1879,14 @@ static int ivf_handle_command(vec0_vtab *p, const char *command,
   if (strcmp(command, "assign-vectors") == 0) return ivf_cmd_assign_vectors(p, col_idx);
   if (strcmp(command, "clear-centroids") == 0) return ivf_cmd_clear_centroids(p, col_idx);
   return SQLITE_EMPTY;
+}
+
+static int ivf_handle_command(vec0_vtab *p, const char *command,
+                               int argc, sqlite3_value **argv) {
+  int rc = ivf_flush(p);
+  if (rc != SQLITE_OK) return rc;
+  rc = ivf_handle_command_inner(p, command, argc, argv);
+  return rc == SQLITE_OK ? ivf_flush(p) : rc;
 }
 
 #endif /* SQLITE_VEC_IVF_C */
