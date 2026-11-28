@@ -1,0 +1,14 @@
+tests/test-legacy-compat.py
+  h_f55e8856ec8c19 3-6,25
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5b0f2a5c0ecf1b05dba10f69c33f5dcc6e865a43",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
