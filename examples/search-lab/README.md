@@ -12,7 +12,7 @@ the [graph semantics contract](graph-semantics.md).
 ## Run the fixture
 
 Run these commands from the repository root with Cargo, a C compiler, `uv`, and a
-built `dist/vec0` library. `make loadable` builds the native extension; use its
+built `dist/vec0` library. `just loadable` builds the native extension; use its
 actual `.dylib` or `.so` path. The adapter loads that library directly. The fixture
 generator also needs a Python SQLite binding with extension loading; managed
 Python 3.12 worked on macOS arm64. Apple's system Python lacked that capability.

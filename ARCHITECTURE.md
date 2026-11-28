@@ -10,22 +10,16 @@ Very much a WIP.
 
 ## Builds
 
-`flake.nix` and its committed `flake.lock` define an optional native contributor
-shell for Linux and macOS on x86_64 and aarch64. Nix supplies the compiler, Make,
-Git, Python, gettext, curl and unzip; existing Make targets and bootstrap checks
-remain the build contract. Entering the shell does not fetch SQLite vendor
-sources or build the project. The lock pins tool inputs; host SIMD selection,
-explicit vendor acquisition and working-tree sources remain separate inputs.
-Rust/Lance, model runtimes and Python test packages are outside this shell.
+The root `justfile` defines contributor, test and release build commands.
+`scripts/build_native.py` generates the extension header and builds native
+artifacts. The optional Nix shell supplies just, Python, Git, a C compiler,
+curl and unzip on Linux and macOS. The lock pins tool inputs. Host SIMD
+selection, vendor SQLite and working-tree sources remain separate inputs.
 
-`scripts/bootstrap.py` provides a read-only prerequisite report by default.
-Its `dev --output PATH` route builds working-tree C sources through existing Make
-targets in a fresh output directory, then runs C unit and in-memory vector/FTS5
-checks. It supplies FTS5 flags through the environment so Make retains host SIMD
-settings, retains a full log and never installs tools or downloads
-dependencies. Make may generate the ignored root header. Existing destinations
-are rejected; failed attempts retain their outputs for diagnosis. This contributor
-route is separate from committed-source local bundles described below. See
+`scripts/bootstrap.py` reports prerequisites by default. Its `dev --output PATH`
+route uses just to build working-tree C sources in a fresh output directory.
+It enables FTS5 and runs C unit and in-memory vector/FTS5 checks. Existing
+destinations are rejected, and a failed build retains the log. See
 [portable agent onboarding](docs/agent-onboarding.md).
 
 The explicit `scripts/vendor.sh` setup downloads SQLite 3.45.3 into a temporary
@@ -33,9 +27,9 @@ directory, fails on download/HTTP/extraction errors, and copies extracted files
 into `vendor/` only after extraction succeeds. It resolves the checkout from its
 own path and removes its temporary download on exit.
 
-- **C core** (`sqlite-vec.c`, `sqlite-vec-*.c`): `make loadable`, `static`,
+- **C core** (`sqlite-vec.c`, `sqlite-vec-*.c`): `just loadable`, `static`,
   `amalgamation`. It depends only on SQLite, so it can ship as a single file.
-- **Hybrid** (`lance/`, `make hybrid` → `dist/vec0_lance`): a Rust crate whose
+- **Hybrid** (`lance/`, `just hybrid` → `dist/vec0_lance`): a Rust crate whose
   `build.rs` compiles the C core in, so one library registers `vec0` and
   `lance0`. Dependencies point only one way: Rust may use the C core, but the
   C core never depends on Rust, Lance or protoc.
@@ -44,31 +38,26 @@ The hybrid build also compiles `lance/src/vtab.c`, a private bridge for the
 variadic `sqlite3_vtab_config` call. The loadable Rust FFI wrapper omits its
 variadic argument; the bridge enables SQLite constraint handling for `lance0`.
 
-`make test-unit` builds and runs the C unit tests with the bundled SQLite
-amalgamation and experimental IVF enabled. `tests/test-unit.c` includes the C
-core directly, so tests use the production internal types and definitions.
-The harness rejects `NDEBUG` builds to prevent silently disabling assertions.
+`just test-unit` compiles and runs the C tests with bundled SQLite and
+experimental IVF. The harness includes the C core directly and rejects
+`NDEBUG` builds so assertions run.
 
-Native loadable/static/amalgamation builds track every included `sqlite-vec-*.c`
-feature file. `make static` stages `dist/sqlite-vec.h` beside the archive. Build
-directories are order-only prerequisites, so directory timestamps do not force
-recompilation. The Rust binding commits a standalone Cargo manifest, C
-amalgamation, extension header, SQLite 3.45.3 headers and licenses. Clean-clone
-and revision-pinned Git dependency builds require Cargo and a C compiler only.
-Maintainers refresh those inputs with `make -C bindings/rust deps` after
-regenerating the root header; consumers do not run Make. Cargo watches the
-committed C/header inputs. `tests/rust-packaging.py` checks freshness against
-the modular sources, bundled-rusqlite registration, Cargo archive completeness,
-a clean pinned Git consumer and flat vec0 file interchange with registry 0.1.9.
-`make test-packaging` exercises isolated static and Rust-staged C consumers and
-included-feature invalidation, without modifying the checkout's generated files.
-`make cli` builds `$(prefix)/sqlite3` through one file target using the existing
-direct C recipe. It tracks included feature sources, vendor C/headers and the
-connection initializer; an unchanged CLI is not compiled again. The output
-directory is order-only. `make test-unit` still compiles and executes its assertions
-whenever requested, including by the contributor bootstrap.
-As with the other native file targets, changed compiler flags/profiles require a
-fresh output directory; Make does not compare old and new command arguments.
+The native builder watches the modular C sources and each artifact's input
+headers and vendor sources. It checks file timestamps and publishes each
+artifact after its build succeeds. Directory timestamps do not trigger
+rebuilds. Use a fresh `prefix` when changing the compiler, flags or profile.
+`just static` stages `dist/sqlite-vec.h` beside the archive, and `just cli`
+produces `dist/sqlite3` with automatic extension registration.
+
+`just rust-deps` refreshes the committed Cargo package's amalgamation, headers
+and licenses. The same sources also serve the fork's Python package. Cargo
+consumers need Cargo and a C compiler. `just test-packaging` exercises isolated
+C consumers and incremental invalidation. `just test-rust-packaging` checks
+freshness, registration, archive contents, a pinned Git consumer and flat
+vec0 file interchange with 0.1.9.
+
+`just wasm` builds the extension archive with Emscripten and invokes SQLite's
+own generated Make rules to produce `dist/.wasm/sqlite3.mjs` and `sqlite3.wasm`.
 
 The Rust binding exposes the C initializer with its three pointer arguments and
 SQLite result code. Callers can register on each live connection from their linked
@@ -78,6 +67,20 @@ Apple system SQLite rejects process-global `sqlite3_auto_extension`;
 per-connection registration works without dynamic extension loading. Tests retain
 auto-extension registration on hosts that support it. See
 [Rust registration](bindings/rust/README.md).
+
+The root Python package builds a SQLite loadable library from the same committed
+`bindings/rust` C amalgamation and headers. `setup.py` uses setuptools to compile
+portable scalar kernels, with no Python C API or bundled SQLite runtime. Wheels
+carry `py3-none` plus a platform tag; `bindings/python` provides the existing
+serialization helpers and explicit per-connection `load`/`get_loadable_path` API.
+The application enables and disables extension loading. The package retains the
+`sqlite-vec` distribution name with a `+cercova.1` local version suffix; consumers
+select an explicit fork source. Native input refresh is shared with Rust.
+`tests/python-packaging.py` builds a source archive and wheel, checks the wheel's
+platform/ABI tags, and verifies installation, extension loading and one HNSW query
+in a disposable Python environment. Shared-source freshness remains covered by
+`tests/rust-packaging.py`. See the
+[Python package guide](bindings/python/README.md).
 
 `scripts/local_bundle.py` builds a project-local bundle from committed HEAD in a
 temporary source tree and fresh Cargo target directory. It stages the native
@@ -185,8 +188,8 @@ page. Active experiments keep their scratch inputs outside tracked source direct
 `examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary
 through JSON/JSONL CLI records and local stdio MCP tools in `src/main.rs`.
 The optional Rust binary uses `rusqlite` with bundled SQLite and the official
-`rmcp` SDK. Its dependencies are isolated from the C and hybrid builds. Python
-is used only for fixture generation and independent tests. Trusted host configuration
+`rmcp` SDK. Its dependencies are isolated from the C and hybrid builds.
+Plain retrieval runs without a model runtime. Trusted host configuration
 selects the database, native extension, corpus tables and fixed tenant/time scope.
 The adapter loads the extension once per process, disables further loading and
 enforces read-only access with SQLite read-only open flags, `query_only` and an
@@ -203,6 +206,20 @@ over a configured edge source after checking its size and endpoint eligibility i
 the same snapshot. Admission limits restrict supported workloads; they do not
 provide hard native memory or work budgets for BFS. The typed `witness` operation uses the bounded native evidence helper with per-call budgets and MCP cancellation. See the adapter
 [contract and runnable example](examples/search-lab/README.md).
+
+A corpus can configure a trusted external command for the opt-in `cascade15`
+search preset. The adapter bounds each hybrid branch and the fused shortlist
+to 25 candidates. It copies scoped candidate text in the search snapshot and
+ends the read transaction before spawning the command. The local Python helper
+uses the WANDS-fitted linear weights and runs pinned MiniLM on at most 15
+candidates. The adapter validates the returned IDs and scores, and limits
+command time and response size. MCP cancellation terminates the helper process.
+With `persistent: true`, each corpus keeps one JSONL helper process and reuses its
+loaded model across requests. It starts on the first nonempty cascade and is
+reaped on adapter shutdown, cancellation, or helper error. The next use restarts
+it without replaying the failed request.
+The adapter still serializes operations on its connection. Plain RRF remains
+available for every corpus. See the [preset contract](examples/search-lab/README.md#opt-in-to-cascade15).
 
 Code corpora can opt into revision-aware source spans. The host indexes file
 bytes and their revision in ordinary SQLite tables. Search and traversal attach

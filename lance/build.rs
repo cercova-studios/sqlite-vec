@@ -21,7 +21,7 @@ fn main() {
         }
     }
 
-    // sqlite-vec.h, as the Makefile's envsubst rule generates it.
+    // sqlite-vec.h, as the native build generates it.
     let version = fs::read_to_string(root.join("VERSION")).unwrap().trim().to_owned();
     let mut parts = version.splitn(3, '.');
     let major = parts.next().unwrap_or("0").to_owned();
@@ -45,7 +45,7 @@ fn main() {
         );
     }
 
-    // Same SIMD choices as the Makefile.
+    // Same SIMD choices as the native build.
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();

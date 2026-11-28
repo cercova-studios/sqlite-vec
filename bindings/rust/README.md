@@ -11,7 +11,7 @@ rusqlite = { version = "0.41.0", features = ["bundled"] }
 
 The committed Cargo package includes its C amalgamation, extension header, SQLite
 3.45.3 headers and licenses. Cargo needs a C compiler; consumer builds require no
-Make, Python, gettext or vendor download. A clean clone also supports
+just, Python or vendor download. A clean clone also supports
 `cargo build --manifest-path bindings/rust/Cargo.toml`.
 
 Register the extension on each open connection:
@@ -61,8 +61,7 @@ inputs from the repository root. This maintainer route needs the normal native
 prerequisites and the SQLite 3.45.3 vendor files:
 
 ```sh
-make -B sqlite-vec.h
-make -C bindings/rust deps
+just refresh-header rust-deps
 ```
 
 Keep the package version in `Cargo.toml` equal to root `VERSION`. Commit the

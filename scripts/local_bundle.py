@@ -63,7 +63,7 @@ def build(output, profile):
     (output / 'build.log').touch()
     env = os.environ.copy()
     for key in list(env):
-        if key.startswith(('CARGO_TARGET_', 'CARGO_PROFILE_')) or key in (
+        if key.startswith(('CARGO_TARGET_', 'CARGO_PROFILE_', 'JUST_')) or key in (
             'CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS',
             'CARGO_BUILD_TARGET', 'CARGO_TARGET_DIR', 'LIBSQLITE3_FLAGS',
             'SQLITE3_LIB_DIR', 'SQLITE3_INCLUDE_DIR', 'SQLITE3_STATIC', 'CC', 'AR',
@@ -98,15 +98,10 @@ def build(output, profile):
             SOURCE=revision, DATE=capture(['git', 'show', '-s', '--format=%cI', revision]),
         )
         (source / 'sqlite-vec.h').write_text(header)
-        inputs = [source / 'Makefile', source / 'VERSION', source / 'sqlite-vec.h.tmpl',
-                  source / 'scripts/amalgamate.py', source / 'examples/sqlite3-cli/core_init.c']
-        inputs += list(source.glob('sqlite-vec*.c')) + list((source / 'vendor').iterdir())
         adapter = source / 'examples/search-lab'
-        inputs += [adapter / 'Cargo.toml', adapter / 'Cargo.lock'] + list((adapter / 'src').rglob('*.rs'))
-        input_hashes = {str(p.relative_to(source)): digest(p) for p in sorted(inputs)}
         env['CARGO_TARGET_DIR'] = str(work / 'cargo-target')
         commands = [
-            ['make', '-j2', 'loadable', 'static', 'amalgamation', 'cli'],
+            ['just', 'all', 'amalgamation'],
             ['cargo', 'build', '--offline', '--locked', '--release', '--bin',
              'sqlite-vec-search-lab', '--manifest-path', str(adapter / 'Cargo.toml')],
         ]
@@ -115,7 +110,7 @@ def build(output, profile):
                 print(f'Building {command[0]} ({profile})', file=sys.stderr, flush=True)
                 log.write(json.dumps(command) + '\n')
                 log.flush()
-                command_env = env | {'CFLAGS': native_flags} if command[0] == 'make' else env
+                command_env = env | {'CFLAGS': native_flags} if command[0] == 'just' else env
                 result = subprocess.run(command, cwd=source, env=command_env, stdout=log, stderr=log)
                 if result.returncode:
                     raise ValueError(f'{command[0]} failed ({result.returncode}); see {output / "build.log"}')
@@ -131,12 +126,14 @@ def build(output, profile):
         adapter_sqlite = dict(version=define(bundled / 'sqlite3.h', 'SQLITE_VERSION'),
                               source_id=define(bundled / 'sqlite3.h', 'SQLITE_SOURCE_ID'),
                               crate=sqlite_crate['version'], source_sha256=digest(bundled / 'sqlite3.c'))
-        # Ask Make for the effective host SIMD flags, using the same fixed profile flags.
-        flags_file = work / 'flags.mk'
-        flags_file.write_text("bundle-flags: ; @printf '%s\\n' '$(CFLAGS)'\n")
         effective_flags = subprocess.check_output(
-            ['make', '--no-print-directory', '-s', '-f', 'Makefile', '-f', str(flags_file), 'bundle-flags'],
-            cwd=source, env=env | {'CFLAGS': native_flags}, text=True).strip()
+            ['just', 'native-cflags'], cwd=source, env=env | {'CFLAGS': native_flags},
+            text=True).strip()
+        inputs = [source / 'justfile', source / 'scripts/build_native.py', source / 'VERSION', source / 'sqlite-vec.h.tmpl',
+                  source / 'scripts/amalgamate.py', source / 'examples/sqlite3-cli/core_init.c']
+        inputs += list(source.glob('sqlite-vec*.c')) + list((source / 'vendor').iterdir())
+        inputs += [adapter / 'Cargo.toml', adapter / 'Cargo.lock'] + list((adapter / 'src').rglob('*.rs'))
+        input_hashes = {str(p.relative_to(source)): digest(p) for p in sorted(inputs)}
         suffix = 'dylib' if sys.platform == 'darwin' else 'so'
         copies = {
             'bin/sqlite3': dist / 'sqlite3',

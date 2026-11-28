@@ -36,4 +36,4 @@ jobs:
           cargo fetch --locked --manifest-path bindings/rust/Cargo.toml
           cargo fetch --locked --manifest-path tests/rust-compat/Cargo.toml
       - name: Check package freshness, bundled SQLite and 0.1.9 interchange
-        run: make test-rust-packaging
+        run: python3 tests/rust-packaging.py -v

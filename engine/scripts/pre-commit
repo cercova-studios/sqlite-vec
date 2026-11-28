@@ -41,11 +41,11 @@ fi
 # 4. Test C core unit tests if C sources/headers staged and vendor SQLite is present
 if printf '%s\n' "$STAGED" | grep -E '^(sqlite-vec.*\.c|sqlite-vec.*\.h(\.tmpl)?|tests/test-unit\.c)$' >/dev/null 2>&1; then
   if [ -f vendor/sqlite3.c ]; then
-    echo "pre-commit: running C core unit tests (make test-unit)..."
-    make test-unit
+    echo "pre-commit: running C core unit tests (just test-unit)..."
+    just test-unit
     RAN=1
   else
-    echo "pre-commit: skipping make test-unit (vendor/sqlite3.c not present)" >&2
+    echo "pre-commit: skipping just test-unit (vendor/sqlite3.c not present)" >&2
   fi
 fi
 

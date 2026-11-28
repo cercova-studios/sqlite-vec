@@ -27,15 +27,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - name: Install LLVM 18
         run: |
           wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 18
           echo "FUZZ_CC=clang-18" >> $GITHUB_ENV
       - run: ./scripts/vendor.sh
-      - name: Generate sqlite-vec.h
-        run: make sqlite-vec.h
       - name: Build fuzz targets
-        run: make -C tests/fuzz all FUZZ_CC=$FUZZ_CC FUZZ_LDFLAGS=
+        run: FUZZ_LDFLAGS= just fuzz-build
       - name: Run fuzz targets
         run: |
           EXIT_CODE=0
@@ -79,17 +80,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - name: Install LLVM 18
         run: brew install llvm@18
       - run: ./scripts/vendor.sh
-      - name: Generate sqlite-vec.h
-        run: make sqlite-vec.h
       - name: Build fuzz targets
         run: |
           LLVM=/opt/homebrew/opt/llvm@18
-          make -C tests/fuzz all \
-            FUZZ_CC=$LLVM/bin/clang \
-            FUZZ_LDFLAGS="-Wl,-ld_classic"
+          FUZZ_CC="$LLVM/bin/clang" FUZZ_LDFLAGS="-Wl,-ld_classic" just fuzz-build
       - name: Run fuzz targets
         run: |
           EXIT_CODE=0
@@ -130,30 +130,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - name: Install LLVM
         run: choco install llvm -y
       - run: bash ./scripts/vendor.sh
         shell: bash
-      - name: Generate sqlite-vec.h
-        shell: bash
-        run: make sqlite-vec.h
       - name: Build fuzz targets
         shell: bash
         run: |
           export PATH="/c/Program Files/LLVM/bin:$PATH"
-          cd tests/fuzz
-          mkdir -p targets
-          for src in *.c; do
-            name="${src%.c}"
-            target_name="${name//-/_}"
-            echo "Building $target_name from $src"
-            clang -fsanitize=address,fuzzer \
-              -I ../../ -I ../../vendor -DSQLITE_CORE -g \
-              ../../vendor/sqlite3.c ../../sqlite-vec.c \
-              "$src" -o "targets/${target_name}.exe" || {
-              echo "Warning: failed to build $target_name (best-effort)"
-            }
-          done
+          just fuzz-build
       - name: Run fuzz targets
         shell: bash
         run: |
