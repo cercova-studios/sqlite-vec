@@ -1,6 +1,6 @@
-# `sqlite-vec` (`cercova-studios` fork)
+# `sqlite-vec`
 
-A personal fork of [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) extending the dependency-free C vector extension into a **SQLite-first local datastore and hybrid search engine** — with native ANN indexes, bounded graph traversal, optional Lance storage, a multi-shard Rust search engine, and a zero-bundler WebAssembly browser search worker.
+Extends the dependency-free C vector extension into a **SQLite-first local datastore and hybrid search engine** — with native ANN indexes, bounded graph traversal, optional Lance storage, a multi-shard Rust search engine, and a zero-bundler WebAssembly browser search worker.
 
 > [!NOTE]
 > Upstream registry packages (`pip install sqlite-vec`, `cargo add sqlite-vec`, `npm install sqlite-vec`) do **not** include this fork's features. Pin a revision of `cercova-studios/sqlite-vec` or build a local bundle instead.
