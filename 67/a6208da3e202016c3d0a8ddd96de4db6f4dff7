@@ -1,0 +1,39 @@
+engine/crates/vecsearch-core/examples/export_worker_fixture.rs
+  s_43d46fa9c3d9cf::t_e8fcd971b94805 306-310
+engine/crates/vecsearch-query/src/snapshot.rs
+  s_43d46fa9c3d9cf::t_00f7b39a001386 3-4,15-22,112-188,347,352-381,387,401,412-415,417-421,454-458,462,476-559,901,932,938,942-943,960-987,1003,1029,1051,1406-1514
+engine/crates/vecsearch-wasm/worker/verify-worker-parity.mjs
+  s_43d46fa9c3d9cf::t_a7cd49e45e32c2 198-262
+engine/Cargo.toml
+  s_43d46fa9c3d9cf::t_31dd13e4558ade 37-44
+engine/crates/vecsearch-core/src/lib.rs
+  s_f37af6206dc185::t_8a66e3b9546daf 21
+engine/crates/vecsearch-query/src/lib.rs
+  s_43d46fa9c3d9cf::t_4e296ccffd204e 14-15,19
+engine/crates/vecsearch-query/src/ranking.rs
+  s_43d46fa9c3d9cf::t_5fd35f6ebb47a1 94-157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "67a6208da3e202016c3d0a8ddd96de4db6f4dff7",
+  "prompts": {},
+  "sessions": {
+    "s_43d46fa9c3d9cf": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_f37af6206dc185": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

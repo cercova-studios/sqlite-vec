@@ -1,0 +1,21 @@
+scripts/run-fuzz.sh
+  s_ec875d0bc852d6::t_3d03cb48b77121 7
+.github/workflows/fuzz.yaml
+  s_ec875d0bc852d6::t_b6c4b0fd5dd7e3 149-150,153
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "37828e733828584ee9dd315f18ba026c0482b34b",
+  "prompts": {},
+  "sessions": {
+    "s_ec875d0bc852d6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a223fe-447a-7612-bf0b-72385fa971a5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+engine/crates/vecsearch-core/src/tiering.rs
+  s_f37af6206dc185::t_809c613eb5e700 596-630,632
+  s_f37af6206dc185::t_069156f627e035 16,136-138,189,193,211-213,457,472
+  s_f37af6206dc185::t_5f05aeac1c5843 631,633-635
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f64b40232920706f872a0ddfa20512ba0495ffcf",
+  "prompts": {},
+  "sessions": {
+    "s_f37af6206dc185": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

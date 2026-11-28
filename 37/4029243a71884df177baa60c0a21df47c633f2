@@ -1,0 +1,36 @@
+engine/crates/vecsearch-core/src/engine.rs
+  h_f55e8856ec8c19 4,272-275
+engine/crates/vecsearch-core/src/lib.rs
+  h_f55e8856ec8c19 8,17
+engine/crates/vecsearch-core/src/router.rs
+  h_f55e8856ec8c19 3,238-241,670-706
+engine/crates/vecsearch-core/src/shard.rs
+  h_f55e8856ec8c19 3-5,165,238-258,407-410,521,528,599-602,623,630,907-928,932-1083,2066-2122,2130,3901-4059
+engine/crates/vecsearch-core/src/tiering.rs
+  h_f55e8856ec8c19 1-561
+engine/crates/vecsearch-dsl/src/mapping.rs
+  h_f55e8856ec8c19 90-91,110
+engine/crates/vecsearch-server/src/http_api.rs
+  h_f55e8856ec8c19 173-176,180
+engine/crates/vecsearch-server/src/main.rs
+  h_f55e8856ec8c19 27-28,350-390
+engine/crates/vecsearch-server/src/mcp.rs
+  h_f55e8856ec8c19 94-107,220-228
+sqlite-vec.c
+  h_f55e8856ec8c19 9480-9507
+sqlite-vec.h.tmpl
+  h_f55e8856ec8c19 62,66-74,140-155
+tests/test-unit.c
+  h_f55e8856ec8c19 2313-2472,2531
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "374029243a71884df177baa60c0a21df47c633f2",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

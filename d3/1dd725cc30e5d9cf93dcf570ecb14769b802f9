@@ -1,0 +1,22 @@
+engine/crates/vecsearch-core/src/shard.rs
+  s_f37af6206dc185::t_c93709d7ac33bd 2010-2013,2015,2017-2024,2028,2030-2032,2042
+  s_f37af6206dc185::t_38dfa876f0ef52 2001-2002,2029,2034
+  s_f37af6206dc185::t_338fbc59f6179f 2016
+  s_f37af6206dc185::t_776b2f5f82f30e 4143-4145,4152-4154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d31dd725cc30e5d9cf93dcf570ecb14769b802f9",
+  "prompts": {},
+  "sessions": {
+    "s_f37af6206dc185": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

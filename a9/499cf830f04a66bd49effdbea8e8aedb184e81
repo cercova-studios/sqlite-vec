@@ -1,0 +1,20 @@
+engine/crates/vecsearch-core/src/lib.rs
+  h_f55e8856ec8c19 20-21
+engine/crates/vecsearch-query/src/lib.rs
+  h_f55e8856ec8c19 18-19
+engine/crates/vecsearch-query/src/snapshot.rs
+  h_f55e8856ec8c19 1-3,305-312,339-340,345-362,370-371,664-665,669-678,705,708-721,736,766,786,797,801,823,861,897,909,993-994,998,1005,1008-1009,1019,1026,1029-1030,1064,1071,1074-1075,1095,1102-1118,1123-1124,1220,1227,1237,1244,1397-1540,1743-1829
+engine/crates/vecsearch-wasm/worker/verify-worker-parity.mjs
+  h_f55e8856ec8c19 233-240,247-251
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a9499cf830f04a66bd49effdbea8e8aedb184e81",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}

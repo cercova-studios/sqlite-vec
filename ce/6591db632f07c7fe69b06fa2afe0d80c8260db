@@ -1,0 +1,21 @@
+engine/crates/vecsearch-core/src/fuzzy.rs
+  s_91efa7142fb0c8::t_b2d5a0fb4a8813 1-234
+engine/crates/vecsearch-core/src/lib.rs
+  s_91efa7142fb0c8::t_243337b4993f10 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ce6591db632f07c7fe69b06fa2afe0d80c8260db",
+  "prompts": {},
+  "sessions": {
+    "s_91efa7142fb0c8": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a20172-9a42-7161-af8a-a179ea3e31d6",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
