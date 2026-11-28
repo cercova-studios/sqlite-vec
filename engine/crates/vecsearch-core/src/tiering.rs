@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use vecsearch_dsl::{DslError, VectorMetric};
 
 const MAGIC: &[u8; 5] = b"VSEG\x01";
@@ -133,9 +133,9 @@ impl SegmentLru {
     }
 
     fn insert(&mut self, id: u64, seg: CachedSegment) {
-        if let Some(old) = self.entries.remove(&id) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
-            self.order.retain(|&x| x != id);
+        // A concurrent load may already have published this immutable segment.
+        if self.entries.contains_key(&id) {
+            return;
         }
         while self.used_bytes + seg.approx_bytes > self.budget_bytes {
             let Some(evict_id) = self.order.pop_front() else {
@@ -186,11 +186,11 @@ impl LocalColdStore {
         self.cache.lock().expect("cold cache lock").used_bytes
     }
 
-    fn load_segment(&self, segment_id: u64) -> Result<(), DslError> {
+    fn lock_segment(&self, segment_id: u64) -> Result<MutexGuard<'_, SegmentLru>, DslError> {
         {
             let guard = self.cache.lock().expect("cold cache lock");
             if guard.entries.contains_key(&segment_id) {
-                return Ok(());
+                return Ok(guard);
             }
         }
         let path = self.segment_path(segment_id);
@@ -208,11 +208,9 @@ impl LocalColdStore {
             sparse_fields: Vec::new(),
             approx_bytes: raw.len(),
         };
-        self.cache
-            .lock()
-            .expect("cold cache lock")
-            .insert(segment_id, cached);
-        Ok(())
+        let mut guard = self.cache.lock().expect("cold cache lock");
+        guard.insert(segment_id, cached);
+        Ok(guard)
     }
 }
 
@@ -456,8 +454,7 @@ impl ColdSegmentStore for LocalColdStore {
     }
 
     fn read_doc(&self, segment_id: u64, rowid: i64) -> Result<Option<ColdSegmentDoc>, DslError> {
-        self.load_segment(segment_id)?;
-        let guard = self.cache.lock().expect("cold cache lock");
+        let guard = self.lock_segment(segment_id)?;
         let seg = &guard.entries[&segment_id];
         Ok(seg.by_rowid.get(&rowid).map(|&idx| seg.docs[idx].clone()))
     }
@@ -472,8 +469,7 @@ impl ColdSegmentStore for LocalColdStore {
         allow_rowids: Option<&HashSet<i64>>,
         tombstones: &HashSet<i64>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
-        self.load_segment(segment_id)?;
-        let mut guard = self.cache.lock().expect("cold cache lock");
+        let mut guard = self.lock_segment(segment_id)?;
         let seg = guard
             .entries
             .get_mut(&segment_id)
@@ -595,6 +591,46 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn concurrent_reads_and_searches_survive_segment_eviction() {
+        let dir = tempdir().unwrap();
+        let store = LocalColdStore::open(dir.path(), Some(1)).unwrap();
+        for id in 1..=2 {
+            let docs = (0..64)
+                .map(|i| {
+                    let rowid = id as i64 * 100 + i;
+                    ColdSegmentDoc {
+                        rowid,
+                        doc_id: rowid.to_string(),
+                        source_json: b"{}".to_vec(),
+                        vectors: BTreeMap::from([("v".into(), vec_bytes(&[i as f32]))]),
+                    }
+                })
+                .collect::<Vec<_>>();
+            store.write_segment(id, &docs, &[], &[]).unwrap();
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let (store, start) = (&store, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for step in 0..64 {
+                        let id = 1 + (step + worker) % 2;
+                        let rowid = id as i64 * 100;
+                        let doc = store.read_doc(id, rowid).unwrap().unwrap();
+                        assert_eq!(doc.rowid, rowid);
+                        let hits = store
+                            .search_knn(id, "v", &[0.0], VectorMetric::L2, 1, None, &HashSet::new())
+                            .unwrap();
+                        assert_eq!(hits, [(rowid, 1.0)]);
+                    }
+                });
+            }
+        });
+        assert_eq!(store.cache.lock().unwrap().entries.len(), 1);
     }
 
     #[test]
