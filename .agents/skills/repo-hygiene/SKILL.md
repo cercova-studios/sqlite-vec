@@ -19,7 +19,7 @@ Keep this personal fork (`cercova-studios/sqlite-vec`) clean, navigable, and str
 
 ## 2. GitHub Issues & `gh issue artifact` Contract
 
-Use labels `experiment`, `fuzzing`, `roadmap`, or `bug`.
+Use the repository's Issue Forms in `.github/ISSUE_TEMPLATE/` (`experiment.yml`, `bug-or-fuzz.yml`, `roadmap-slice.yml`) and labels `experiment`, `fuzzing`, `roadmap`, or `bug`.
 
 ```sh
 # 1. Create a tracking issue (open for queues/bugs; close when experiment completes)

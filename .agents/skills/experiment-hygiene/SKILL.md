@@ -22,7 +22,8 @@ inventory; do not start with a deletion command.
 <plan_a_run>
 State the question, owner, fixed inputs, baseline/candidate revisions, independent
 oracle, acceptance gates and resource limits before running. Track the run in a
-GitHub Issue (`gh issue create -R cercova-studios/sqlite-vec --label experiment`)
+GitHub Issue following `.github/ISSUE_TEMPLATE/experiment.yml`
+(`gh issue create -R cercova-studios/sqlite-vec --label experiment`)
 and attach written protocols, reports, and receipts using
 `gh issue artifact create <issue> <file>#<name>`. Artifact names after `#` must
 start and end with a letter or number and contain only letters, numbers, spaces,
