@@ -146,26 +146,16 @@ impl Drop for JsonlWorker {
     }
 }
 
-pub struct SubprocessEmbedder {
-    id: String,
-    dims: usize,
+struct SubprocessChannel {
     command: Vec<String>,
     persistent: bool,
     timeout: Duration,
     worker: Mutex<Option<JsonlWorker>>,
 }
 
-impl SubprocessEmbedder {
-    pub fn new(
-        id: impl Into<String>,
-        dims: usize,
-        command: Vec<String>,
-        persistent: bool,
-        timeout_ms: u64,
-    ) -> Self {
+impl SubprocessChannel {
+    fn new(command: Vec<String>, persistent: bool, timeout_ms: u64) -> Self {
         Self {
-            id: id.into(),
-            dims,
             command,
             persistent,
             timeout: Duration::from_millis(timeout_ms),
@@ -173,8 +163,13 @@ impl SubprocessEmbedder {
         }
     }
 
-    fn exchange(&self, req: &Value, cancelled: Option<&AtomicBool>) -> Result<Vec<u8>, DslError> {
-        let payload = serde_json::to_vec(req).expect("serialize embed req");
+    fn exchange(
+        &self,
+        req: &Value,
+        serialize_msg: &str,
+        cancelled: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, DslError> {
+        let payload = serde_json::to_vec(req).expect(serialize_msg);
         if !self.persistent {
             let w = JsonlWorker::start(&self.command)?;
             return w.call(payload, self.timeout, cancelled);
@@ -191,6 +186,32 @@ impl SubprocessEmbedder {
             *slot = None;
         }
         res
+    }
+}
+
+pub struct SubprocessEmbedder {
+    id: String,
+    dims: usize,
+    channel: SubprocessChannel,
+}
+
+impl SubprocessEmbedder {
+    pub fn new(
+        id: impl Into<String>,
+        dims: usize,
+        command: Vec<String>,
+        persistent: bool,
+        timeout_ms: u64,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            dims,
+            channel: SubprocessChannel::new(command, persistent, timeout_ms),
+        }
+    }
+
+    fn exchange(&self, req: &Value, cancelled: Option<&AtomicBool>) -> Result<Vec<u8>, DslError> {
+        self.channel.exchange(req, "serialize embed req", cancelled)
     }
 }
 
@@ -246,10 +267,7 @@ impl Embedder for SubprocessEmbedder {
 
 pub struct SubprocessReranker {
     id: String,
-    command: Vec<String>,
-    persistent: bool,
-    timeout: Duration,
-    worker: Mutex<Option<JsonlWorker>>,
+    channel: SubprocessChannel,
 }
 
 impl SubprocessReranker {
@@ -261,31 +279,13 @@ impl SubprocessReranker {
     ) -> Self {
         Self {
             id: id.into(),
-            command,
-            persistent,
-            timeout: Duration::from_millis(timeout_ms),
-            worker: Mutex::new(None),
+            channel: SubprocessChannel::new(command, persistent, timeout_ms),
         }
     }
 
     fn exchange(&self, req: &Value, cancelled: Option<&AtomicBool>) -> Result<Vec<u8>, DslError> {
-        let payload = serde_json::to_vec(req).expect("serialize rerank req");
-        if !self.persistent {
-            let w = JsonlWorker::start(&self.command)?;
-            return w.call(payload, self.timeout, cancelled);
-        }
-        let mut slot = self.worker.lock().expect("worker lock");
-        if slot.is_none() {
-            *slot = Some(JsonlWorker::start(&self.command)?);
-        }
-        let res = slot
-            .as_ref()
-            .unwrap()
-            .call(payload, self.timeout, cancelled);
-        if res.is_err() {
-            *slot = None;
-        }
-        res
+        self.channel
+            .exchange(req, "serialize rerank req", cancelled)
     }
 }
 

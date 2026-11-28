@@ -240,37 +240,31 @@ fn encode_vseg(stats: &ColdSegmentStats, docs: &[ColdSegmentDoc]) -> Vec<u8> {
     buf
 }
 
-fn read_u16(raw: &[u8], pos: &mut usize) -> Result<u16, DslError> {
-    if *pos + 2 > raw.len() {
+fn read_array<const N: usize>(
+    raw: &[u8],
+    pos: &mut usize,
+    label: &str,
+) -> Result<[u8; N], DslError> {
+    if *pos + N > raw.len() {
         return Err(DslError::Storage {
-            reason: "truncated cold segment (u16)".into(),
+            reason: format!("truncated cold segment ({label})"),
         });
     }
-    let v = u16::from_le_bytes(raw[*pos..*pos + 2].try_into().unwrap());
-    *pos += 2;
-    Ok(v)
+    let arr: [u8; N] = raw[*pos..*pos + N].try_into().unwrap();
+    *pos += N;
+    Ok(arr)
+}
+
+fn read_u16(raw: &[u8], pos: &mut usize) -> Result<u16, DslError> {
+    Ok(u16::from_le_bytes(read_array(raw, pos, "u16")?))
 }
 
 fn read_u32(raw: &[u8], pos: &mut usize) -> Result<u32, DslError> {
-    if *pos + 4 > raw.len() {
-        return Err(DslError::Storage {
-            reason: "truncated cold segment (u32)".into(),
-        });
-    }
-    let v = u32::from_le_bytes(raw[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    Ok(v)
+    Ok(u32::from_le_bytes(read_array(raw, pos, "u32")?))
 }
 
 fn read_i64(raw: &[u8], pos: &mut usize) -> Result<i64, DslError> {
-    if *pos + 8 > raw.len() {
-        return Err(DslError::Storage {
-            reason: "truncated cold segment (i64)".into(),
-        });
-    }
-    let v = i64::from_le_bytes(raw[*pos..*pos + 8].try_into().unwrap());
-    *pos += 8;
-    Ok(v)
+    Ok(i64::from_le_bytes(read_array(raw, pos, "i64")?))
 }
 
 fn read_slice<'a>(raw: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8], DslError> {

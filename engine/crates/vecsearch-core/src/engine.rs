@@ -184,6 +184,24 @@ impl Engine {
         Ok(out)
     }
 
+    fn single_doc_op(
+        &self,
+        index: &str,
+        action: BulkAction,
+        id: &str,
+        source: Option<Value>,
+        request_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<BulkResponse, DslError> {
+        let op = BulkOp {
+            action,
+            index: Some(index.to_string()),
+            id: id.to_string(),
+            source,
+        };
+        self.bulk(index, &[op], request_id, dry_run)
+    }
+
     pub fn put_doc(
         &self,
         index: &str,
@@ -192,13 +210,7 @@ impl Engine {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        let op = BulkOp {
-            action: BulkAction::Index,
-            index: Some(index.to_string()),
-            id: id.to_string(),
-            source: Some(source),
-        };
-        self.bulk(index, &[op], request_id, dry_run)
+        self.single_doc_op(index, BulkAction::Index, id, Some(source), request_id, dry_run)
     }
 
     pub fn delete_doc(
@@ -208,13 +220,7 @@ impl Engine {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        let op = BulkOp {
-            action: BulkAction::Delete,
-            index: Some(index.to_string()),
-            id: id.to_string(),
-            source: None,
-        };
-        self.bulk(index, &[op], request_id, dry_run)
+        self.single_doc_op(index, BulkAction::Delete, id, None, request_id, dry_run)
     }
 
     pub fn get_doc(&self, index: &str, id: &str) -> Result<Value, DslError> {

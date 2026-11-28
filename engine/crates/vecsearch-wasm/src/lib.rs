@@ -132,6 +132,31 @@ pub extern "C" fn vs_warm_lexicon() -> u32 {
     })
 }
 
+fn run_json_search<Req, Parse, Exec>(bytes: &[u8], parse: Parse, exec: Exec) -> u64
+where
+    Parse: FnOnce(&[u8]) -> Result<Req, DslError>,
+    Exec: FnOnce(&mut SnapshotReader, &Req) -> Result<Result<Vec<u8>, serde_json::Error>, DslError>,
+{
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let req = match parse(bytes) {
+            Ok(q) => q,
+            Err(e) => return st.set_error(&e),
+        };
+        let Some(ref mut reader) = st.reader else {
+            let err = DslError::invalid("no snapshot loaded", "call vs_load_snapshot first");
+            return st.set_error(&err);
+        };
+        match exec(reader, &req) {
+            Ok(Ok(out)) => st.set_output(out),
+            Ok(Err(e)) => st.set_error(&DslError::Storage {
+                reason: e.to_string(),
+            }),
+            Err(e) => st.set_error(&e),
+        }
+    })
+}
+
 /// Execute a JSON-encoded `PaletteQuery` against the loaded snapshot.
 /// Returns packed `(ptr << 32) | len` pointing to UTF-8 JSON `PaletteResponse`,
 /// or `0` on error (inspect via `vs_last_error`).
@@ -141,32 +166,16 @@ pub extern "C" fn vs_warm_lexicon() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vs_search_palette(ptr: *const u8, len: usize) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    STATE.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let req: PaletteQuery = match serde_json::from_slice(bytes) {
-            Ok(q) => q,
-            Err(e) => {
-                let err = DslError::Parse {
-                    reason: e.to_string(),
-                    hint: "supply valid PaletteQuery JSON".into(),
-                };
-                return st.set_error(&err);
-            }
-        };
-        let Some(ref mut reader) = st.reader else {
-            let err = DslError::invalid("no snapshot loaded", "call vs_load_snapshot first");
-            return st.set_error(&err);
-        };
-        match reader.search_palette(&req) {
-            Ok(resp) => match serde_json::to_vec(&resp) {
-                Ok(out) => st.set_output(out),
-                Err(e) => st.set_error(&DslError::Storage {
-                    reason: e.to_string(),
-                }),
-            },
-            Err(e) => st.set_error(&e),
-        }
-    })
+    run_json_search(
+        bytes,
+        |b| {
+            serde_json::from_slice::<PaletteQuery>(b).map_err(|e| DslError::Parse {
+                reason: e.to_string(),
+                hint: "supply valid PaletteQuery JSON".into(),
+            })
+        },
+        |reader, req| reader.search_palette(req).map(|r| serde_json::to_vec(&r)),
+    )
 }
 
 /// Execute a JSON-encoded ES/OS `SearchRequest` against the loaded snapshot.
@@ -178,36 +187,17 @@ pub unsafe extern "C" fn vs_search_palette(ptr: *const u8, len: usize) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vs_search_dsl(ptr: *const u8, len: usize) -> u64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
-    STATE.with(|cell| {
-        let mut st = cell.borrow_mut();
-        let raw = match std::str::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                let err = DslError::Parse {
-                    reason: e.to_string(),
-                    hint: "query JSON must be valid UTF-8".into(),
-                };
-                return st.set_error(&err);
-            }
-        };
-        let req = match SearchRequest::parse_json(raw) {
-            Ok(q) => q,
-            Err(e) => return st.set_error(&e),
-        };
-        let Some(ref mut reader) = st.reader else {
-            let err = DslError::invalid("no snapshot loaded", "call vs_load_snapshot first");
-            return st.set_error(&err);
-        };
-        match reader.search_dsl(&req) {
-            Ok(resp) => match serde_json::to_vec(&resp) {
-                Ok(out) => st.set_output(out),
-                Err(e) => st.set_error(&DslError::Storage {
-                    reason: e.to_string(),
-                }),
-            },
-            Err(e) => st.set_error(&e),
-        }
-    })
+    run_json_search(
+        bytes,
+        |b| {
+            let raw = std::str::from_utf8(b).map_err(|e| DslError::Parse {
+                reason: e.to_string(),
+                hint: "query JSON must be valid UTF-8".into(),
+            })?;
+            SearchRequest::parse_json(raw)
+        },
+        |reader, req| reader.search_dsl(req).map(|r| serde_json::to_vec(&r)),
+    )
 }
 
 /// Return packed `(ptr << 32) | len` pointing to the last error JSON envelope.
