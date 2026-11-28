@@ -20,9 +20,12 @@ map. This skill works across agent hosts and does not require private chat acces
    destination. Read the reported log on failure; fix the cause and use a new
    destination. Install tools or download vendor inputs only through explicit setup.
 3. **Orient:** read `ARCHITECTURE.md` and the project wiki's current decisions,
-   results and roadmap. Use `HANDOFF.md`, `TODO.md` and linked receipts for the
-   relevant slice. Recheck current source, branch and tests before trusting old
-   status. Codex chats are optional provenance, not required context.
+   results, [Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap),
+   and [Development handoff archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive).
+   Inspect open tasks and recorded experiments via
+   `gh issue list -R cercova-studios/sqlite-vec` and `gh issue artifact list <N>`.
+   Recheck current source, branch and tests before trusting old status. Codex
+   chats are optional provenance, not required context.
 
 ## Fix an issue or investigate a strategy
 
@@ -33,9 +36,11 @@ Read callers and transaction behavior before changing the implementation. Preser
 the SQLite-only C dependency boundary and existing CLI/MCP/read-only contracts.
 
 Run relevant baseline/candidate checks. The bootstrap is a starting check, not
-the full profile-specific suite. Store experiment protocols, hashes, measurements,
-counterexamples and limitations in `benchmarks-ann/experiments/`; distinguish
-negative outcomes from failed verification. Do not alter gates to make a result pass.
+the full profile-specific suite. Record experiment protocols, hashes,
+measurements, counterexamples and limitations on a GitHub Issue (`label:experiment`)
+with documents attached via `gh issue artifact create`, rather than committing
+experiment markdown trees into the codebase; distinguish negative outcomes from
+failed verification. Do not alter gates to make a result pass.
 
 ## Leave portable context
 

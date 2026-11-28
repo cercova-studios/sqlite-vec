@@ -12,19 +12,22 @@ and checking recovery. This skill grants no deletion or publication authority.
 <quick_start>
 Run from the repository root. Read [project instructions](../../../AGENTS.md),
 the [architecture's experiment archive policy](../../../ARCHITECTURE.md#experiment-archive)
-and the [experiment index](../../../benchmarks-ann/experiments/README.md).
+and the [wiki experiment index](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments).
 Inspect `git status --short` before work. First produce an explicit keep/remove
 inventory; do not start with a deletion command.
 </quick_start>
 
 <plan_a_run>
 State the question, owner, fixed inputs, baseline/candidate revisions, independent
-oracle, acceptance gates and resource limits before running. Keep written protocols
-and results in a dated `benchmarks-ann/experiments/` directory. Use separate ignored
-scratch space for datasets, databases, environments, builds and raw outputs.
-Record source/input hashes, tool versions, seeds and exact commands as you go.
-Obtain authorization for paid calls, downloads, external writes and data access
-when required; do not discover credentials or publish private material.
+oracle, acceptance gates and resource limits before running. Track the run in a
+GitHub Issue (`gh issue create -R cercova-studios/sqlite-vec --label experiment`)
+and attach written protocols, reports, and receipts using
+`gh issue artifact create <issue> <file>#<name>`. Use separate ignored scratch
+space for datasets, databases, environments, builds and raw outputs rather than
+committing experiment artifacts into the codebase. Record source/input hashes,
+tool versions, seeds and exact commands as you go. Obtain authorization for paid
+calls, downloads, external writes and data access when required; do not discover
+credentials or publish private material.
 </plan_a_run>
 
 <close_a_run>
@@ -47,15 +50,18 @@ when required; do not discover credentials or publish private material.
    uncommitted files: document regeneration prerequisites, or preserve valuable
    unique data until its disposal or backup is explicitly authorized. Never
    rewrite history or purge Git objects as experiment cleanup.
-3. **Retain portable text.** Keep completed directories Markdown-only: written
-   protocols, reproduction instructions and result summaries. Include the
-   question, tested revisions/profiles, input sources/hashes, environment, seed,
-   exact commands, expected checks, observed result and limitations. Distinguish
+3. **Publish portable text to GitHub Issues + Wiki.** Keep the codebase free of
+   accumulated experiment reports: attach written protocols, reproduction
+   instructions, and result summaries to the experiment's GitHub Issue via
+   `gh issue artifact create` (close the issue as `completed` when done) and add
+   a link in the wiki's `Reproducing-Experiments` page. Include the question,
+   tested revisions/profiles, input sources/hashes, environment, seed, exact
+   commands, expected checks, observed result and limitations. Distinguish
    historical passes, negative research findings, failed checks and unverified
    claims. Pin links to retired scripts/receipts to the recovery revision; do not
    leave executable repro scripts, lockfiles, raw logs, figures or environments
-   in completed directories. Update the experiment index and prepare the wiki
-   summary. Preserve result tables and counterexamples; redact private material.
+   in the repository. Preserve result tables and counterexamples; redact private
+   material.
 4. **Preview and remove only authorized paths.** Show exact targets, reasons,
    active exclusions and the recovery plan. Existing user authorization can
    cover this step; otherwise request approval for the concrete deletion list.

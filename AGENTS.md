@@ -9,11 +9,13 @@ Run `python3 scripts/bootstrap.py` for a read-only prerequisite report.
 - Read [ARCHITECTURE.md](ARCHITECTURE.md) before design or nontrivial edits. Use
   its named sections; this document does not currently use numbered sections.
 - Read the [wiki](https://github.com/cercova-studios/sqlite-vec/wiki) for decisions,
-  rationale, research outcomes and roadmap. [HANDOFF.md](HANDOFF.md),
-  [TODO.md](TODO.md) and linked experiment receipts retain local development
-  context. Start with TODO's execution order and open follow-ups; use only the
-  relevant handoff heading/receipt rather than loading the whole history.
-  Recheck current source and revision before relying on historical results.
+  rationale, research outcomes, the [roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap),
+  and the [handoff archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive).
+  Track open work queues, bugs, and completed experiments in
+  [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) using
+  `gh issue artifact` for reports, protocols, and receipts rather than adding
+  granular markdown logs to the codebase. Recheck current source and revision
+  before relying on historical results.
 - For a guided workflow, read
   [.agents/skills/sqlite-vec-workflow/SKILL.md](.agents/skills/sqlite-vec-workflow/SKILL.md).
   No Codex account, private memory, global skill installation or chat access is
@@ -47,10 +49,15 @@ behavior, prototypes, negative results and planned work. Wiki publication, remot
 writes, important-data migrations and destructive operations require authorization;
 guidance and suggested commands do not grant it.
 
-Completed experiment directories retain written reproduction instructions and
-result summaries only. Use the [experiment index](benchmarks-ann/experiments/README.md)
-to recover historical harnesses and receipts from pinned Git revisions. Keep
-active inputs in separate ignored scratch space and coordinate before cleanup.
-Before starting or retiring an experiment, follow
+Keep the codebase focused on code and contributor instructions. Store granular
+documentation, plans, and historical decisions in the
+[wiki](https://github.com/cercova-studios/sqlite-vec/wiki), and track
+experiments, protocols, receipts, and artifacts in
+[GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) with
+`gh issue artifact`. Use
+[Reproducing experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments)
+to find experiment issues or recover historical harnesses from pinned Git
+revisions. Keep active inputs in separate ignored scratch space and coordinate
+before cleanup. Before starting or retiring an experiment, follow
 [experiment hygiene](.agents/skills/experiment-hygiene/SKILL.md) for ownership,
-reproduction records, authorized teardown and recovery checks.
+issue/artifact recording, authorized teardown and recovery checks.
