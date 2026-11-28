@@ -16,8 +16,10 @@ Run `python3 scripts/bootstrap.py` for a read-only prerequisite report.
   `gh issue artifact` for reports, protocols, and receipts rather than adding
   granular markdown logs to the codebase. Recheck current source and revision
   before relying on historical results.
-- For a guided workflow, read
-  [.agents/skills/sqlite-vec-workflow/SKILL.md](.agents/skills/sqlite-vec-workflow/SKILL.md).
+- For guided workflows, read
+  [.agents/skills/sqlite-vec-workflow/SKILL.md](.agents/skills/sqlite-vec-workflow/SKILL.md),
+  [.agents/skills/repo-hygiene/SKILL.md](.agents/skills/repo-hygiene/SKILL.md),
+  and [.agents/skills/experiment-hygiene/SKILL.md](.agents/skills/experiment-hygiene/SKILL.md).
   No Codex account, private memory, global skill installation or chat access is
   required to follow the repository guidance.
 

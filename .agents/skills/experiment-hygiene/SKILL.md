@@ -1,12 +1,14 @@
 ---
 name: experiment-hygiene
-description: Plans and closes sqlite-vec experiments, preserving written results and reproduction instructions while removing authorized disposable artifacts. Use before research runs, at experiment completion, or for repository experiment cleanup.
+description: Plans, records, and closes sqlite-vec experiments using GitHub Issues and gh issue artifact, indexing summaries in the wiki while keeping the repository free of accumulated experiment docs and disposable artifacts. Use before research runs, at experiment completion, or for repository experiment cleanup.
 ---
 
 <objective>
-Keep completed sqlite-vec experiments reproducible through concise text and pinned
-Git history. Remove disposable working files only after protecting active work
-and checking recovery. This skill grants no deletion or publication authority.
+Keep completed sqlite-vec experiments reproducible through GitHub Issues,
+attached `gh issue artifact` documents, wiki summaries, and pinned Git history.
+Keep the codebase free of accumulated experiment markdown trees and disposable
+working files, removing files only after protecting active work and checking
+recovery. This skill grants no deletion or publication authority.
 </objective>
 
 <quick_start>
@@ -22,12 +24,14 @@ State the question, owner, fixed inputs, baseline/candidate revisions, independe
 oracle, acceptance gates and resource limits before running. Track the run in a
 GitHub Issue (`gh issue create -R cercova-studios/sqlite-vec --label experiment`)
 and attach written protocols, reports, and receipts using
-`gh issue artifact create <issue> <file>#<name>`. Use separate ignored scratch
-space for datasets, databases, environments, builds and raw outputs rather than
-committing experiment artifacts into the codebase. Record source/input hashes,
-tool versions, seeds and exact commands as you go. Obtain authorization for paid
-calls, downloads, external writes and data access when required; do not discover
-credentials or publish private material.
+`gh issue artifact create <issue> <file>#<name>`. Artifact names after `#` must
+start and end with a letter or number and contain only letters, numbers, spaces,
+periods, hyphens, and underscores (replace `/` with `-` and strip parentheses).
+Use separate ignored scratch space for datasets, databases, environments, builds
+and raw outputs rather than committing experiment files into the codebase.
+Record source/input hashes, tool versions, seeds and exact commands as you go.
+Obtain authorization for paid calls, downloads, external writes and data access
+when required; do not discover credentials or publish private material.
 </plan_a_run>
 
 <close_a_run>
@@ -71,19 +75,21 @@ credentials or publish private material.
    only specific experiment processes with owner approval. Handle interruption
    by reporting what was removed and what remains. On retry, confirm absent
    targets and inspect remaining targets again; never widen the list.
-5. **Verify and hand off.** Confirm retired artifact paths are absent and each
-   completed directory contains Markdown only. Recheck active-copy hashes and
-   owners' required inputs. Search manifests, examples, tests, docs and architecture
-   for dependencies on removed paths; remove retired-only targets and replace
-   live consumers' assumptions with supported setup/rebuild instructions. Check
-   local/historical links, retained results and scoped tests or manifest metadata.
-   Exercise a representative offline recovery in a disposable checkout when
-   practical; report missing tools and failed attempts. Avoid rebuilding deleted
-   artifacts in the shared tree merely to test cleanup. Review the final diff,
-   stage explicit paths and preserve unrelated edits. Commit/push or update the
-   separate wiki only with authorization; preserve the requested branch and CI
-   boundaries. Remove your own disposable validation workspace after recording
-   its results.
+5. **Verify and hand off.** Confirm retired experiment paths are absent from the
+   repository tree, every uploaded report/protocol/receipt appears in
+   `gh issue artifact list <issue> -R cercova-studios/sqlite-vec`, and the wiki's
+   `Reproducing-Experiments` table links to the issue. Recheck active-copy hashes
+   and owners' required inputs. Search manifests, examples, tests, docs and
+   architecture for dependencies on removed paths; remove retired-only targets
+   and replace live consumers' assumptions with supported setup/rebuild
+   instructions. Check local/historical links, retained results and scoped tests
+   or manifest metadata. Exercise a representative offline recovery in a
+   disposable checkout when practical; report missing tools and failed attempts.
+   Avoid rebuilding deleted artifacts in the shared tree merely to test cleanup.
+   Review the final diff, stage explicit paths and preserve unrelated edits.
+   Commit/push to `origin` (never `upstream`) or update the separate wiki only
+   with authorization; preserve the requested branch and CI boundaries. Remove
+   your own disposable validation workspace after recording its results.
 </close_a_run>
 
 <success_criteria>
