@@ -84,9 +84,9 @@ sqlite-vec = { index = "cercova" }
 
 `explicit = true` keeps every other dependency on PyPI, so the upstream
 `sqlite-vec` there is never selected by accident. uv installs a pre-release only
-when the requirement names one, as `>=0.1.10a4` does. Wheels cover manylinux
-x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64; other platforms build the
-source archive and need a C compiler. The same files are attached to each
+when the requirement names one, as `>=0.1.10a4` does. Release builds produce
+manylinux x86_64/aarch64 and macOS x86_64/arm64 wheels. Other platforms build
+from the source archive and need a C compiler. The same files are attached to each
 [GitHub release](https://github.com/cercova-studios/sqlite-vec/releases).
 
 ## Build a wheel or source archive

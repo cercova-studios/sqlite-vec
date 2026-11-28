@@ -85,33 +85,6 @@ jobs:
           path: dist/vec0_lance.*
           retention-days: 7
 
-  windows-x86_64:
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: extractions/setup-just@v4
-        with:
-          just-version: '1.59.0'
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: astral-sh/setup-uv@v10.3.3
-        with:
-          enable-cache: true
-      - run: ./scripts/vendor.sh
-        shell: bash
-      - run: just loadable
-        shell: bash
-      - run: uv sync --directory tests
-      - run: just test-loadable
-        shell: bash
-      - uses: actions/upload-artifact@v7
-        with:
-          name: sqlite-vec-windows-x86_64-extension
-          path: dist/*
-          retention-days: 7
-
   android:
     name: android (${{ matrix.platforms.name }})
     runs-on: ubuntu-latest
