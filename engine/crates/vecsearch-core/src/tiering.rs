@@ -80,19 +80,17 @@ struct CachedSegment {
 }
 
 impl CachedSegment {
-    fn dense_l2_top_k(&mut self, field: &str, query: &[f32], k: usize) -> Option<Vec<(i64, f64)>> {
+    fn try_l2_top_k(&mut self, field: &str, query: &[f32], k: usize) -> Option<Vec<(i64, f64)>> {
         if k == 0 || k > self.docs.len() / 32 || self.sparse_fields.iter().any(|s| s == field) {
             return None;
         }
         let mut best = BinaryHeap::with_capacity(k);
-        for (i, doc) in self.docs.iter().enumerate() {
+        let mut present = 0;
+        for doc in &self.docs {
             let Some(vector) = doc.vectors.get(field) else {
-                // Only remember fields present in the first row; arbitrary missing names cost no space.
-                if i > 0 {
-                    self.sparse_fields.push(field.to_owned());
-                }
-                return None;
+                continue;
             };
+            present += 1;
             let distance = exact_dist(query, vector, VectorMetric::L2);
             if distance.is_finite() {
                 // Nonnegative L2 distances sort by their bits, with row ID breaking ties.
@@ -103,6 +101,10 @@ impl CachedSegment {
                     *best.peek_mut().unwrap() = key;
                 }
             }
+        }
+        // Cache only fields that occur in the segment; arbitrary absent names cost no space.
+        if present > 0 && present < self.docs.len() {
+            self.sparse_fields.push(field.to_owned());
         }
         Some(
             best.into_sorted_vec()
@@ -477,7 +479,7 @@ impl ColdSegmentStore for LocalColdStore {
             .get_mut(&segment_id)
             .expect("loaded cold segment");
         if metric == VectorMetric::L2 && allow_rowids.is_none() && tombstones.is_empty() {
-            if let Some(hits) = seg.dense_l2_top_k(field, query, k) {
+            if let Some(hits) = seg.try_l2_top_k(field, query, k) {
                 return Ok(hits);
             }
         }
@@ -524,7 +526,7 @@ mod tests {
                 .map(|rowid| {
                     let mut vectors =
                         BTreeMap::from([("dense".into(), vec_bytes(&[(rowid % 2) as f32]))]);
-                    if rowid != 0 {
+                    if rowid != 0 && rowid != n - 3 && !(id == 1 && rowid == n - 1) {
                         vectors.insert("partial".into(), vec_bytes(&[1.0]));
                     }
                     ColdSegmentDoc {
@@ -556,7 +558,7 @@ mod tests {
                         .entries
                         .get_mut(&id)
                         .unwrap()
-                        .dense_l2_top_k("dense", &[0.0], k)
+                        .try_l2_top_k("dense", &[0.0], k)
                         .is_some(),
                     k > 0 && k <= cutoff
                 );
@@ -577,16 +579,21 @@ mod tests {
                     .sparse_fields
                     .is_empty()
             );
-            for _ in 0..2 {
+            let expected = vec![(1, 0.5), (2, 0.5)];
+            {
+                let mut cache = store.cache.lock().unwrap();
+                let seg = cache.entries.get_mut(&id).unwrap();
                 assert_eq!(
-                    search("partial", VectorMetric::L2, 2, None, &empty),
-                    vec![(1, 0.5), (2, 0.5)]
+                    seg.try_l2_top_k("partial", &[0.0], 2),
+                    Some(expected.clone())
                 );
-                assert_eq!(
-                    store.cache.lock().unwrap().entries[&id].sparse_fields,
-                    ["partial"]
-                );
+                assert_eq!(seg.sparse_fields, ["partial"]);
+                assert_eq!(seg.try_l2_top_k("partial", &[0.0], 2), None);
             }
+            assert_eq!(
+                search("partial", VectorMetric::L2, 2, None, &empty),
+                expected
+            );
         }
     }
 
