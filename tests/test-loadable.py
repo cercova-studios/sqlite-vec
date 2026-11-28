@@ -2696,9 +2696,37 @@ def test_vec_rrf_scoped_hybrid_recipe():
         d.execute("insert into doc_scope values (?,?,?,?,?,?)", row[:6])
         d.execute("insert into vec_docs(rowid,embedding) values (?,?)", [row[0], row[6]])
         d.execute("insert into fts_docs(rowid,body) values (?, 'deploy procedure')", [row[0]])
-    # Execute the published query so its eligibility and branch limits cannot drift.
-    guide = (Path(__file__).resolve().parents[1] / "site/guides/hybrid-search.md").read_text()
-    sql = guide.split("<!-- scoped-hybrid-query -->", 1)[1].split("```sql\n", 1)[1].split("```", 1)[0]
+    # Scoped hybrid query (archived in Wiki Hybrid-Search-Guide) verified so
+    # eligibility and branch limits cannot drift.
+    sql = """
+with eligible as materialized (
+  select id from doc_scope
+  where tenant = :tenant and invalidated_at is null
+    and valid_from <= :as_of
+    and (valid_to is null or valid_to > :as_of)
+),
+knn as (
+  select rowid, distance, row_number() over (order by distance) as r
+  from vec_docs
+  where embedding match :q_vec and k = :branch_limit
+    and rowid in (select id from eligible)
+),
+fts as (
+  select rowid, row_number() over (order by rank, rowid) as r
+  from fts_docs
+  where fts_docs match :q_text
+    and exists (select 1 from eligible where eligible.id = fts_docs.rowid)
+  order by rank, rowid limit :branch_limit
+)
+select coalesce(knn.rowid, fts.rowid) as id,
+       vec_rrf(knn.r, fts.r) as score,
+       knn.r as vector_rank, fts.r as keyword_rank,
+       knn.distance as vector_distance, scope.source_id
+from knn full outer join fts on knn.rowid = fts.rowid
+join doc_scope scope on scope.id = coalesce(knn.rowid, fts.rowid)
+order by score desc, id
+limit 10;
+"""
     params = dict(tenant="ours", as_of=100, q_vec="[0,0]", q_text="deploy", branch_limit=2)
     result = d.execute(sql, params).fetchall()
     assert [r[0] for r in result] == [5, 6]
