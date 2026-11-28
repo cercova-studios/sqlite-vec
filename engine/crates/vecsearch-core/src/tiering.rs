@@ -13,11 +13,19 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use vecsearch_dsl::{DslError, VectorMetric};
 
 const MAGIC: &[u8; 5] = b"VSEG\x01";
 const DEFAULT_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Local cold segment scans for one search, including its parallel shard workers.
+#[derive(Default)]
+pub struct QueryScanRows {
+    pub(crate) scanned: AtomicU64,
+    pub(crate) known_sparse: AtomicU64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ColdSegmentStats {
@@ -80,8 +88,22 @@ struct CachedSegment {
 }
 
 impl CachedSegment {
-    fn try_l2_top_k(&mut self, field: &str, query: &[f32], k: usize) -> Option<Vec<(i64, f64)>> {
-        if k == 0 || k > self.docs.len() / 32 || self.sparse_fields.iter().any(|s| s == field) {
+    fn try_l2_top_k(
+        &mut self,
+        field: &str,
+        query: &[f32],
+        k: usize,
+        counts: Option<&QueryScanRows>,
+    ) -> Option<Vec<(i64, f64)>> {
+        if k == 0 || k > self.docs.len() / 32 {
+            return None;
+        }
+        if self.sparse_fields.iter().any(|s| s == field) {
+            if let Some(counts) = counts {
+                counts
+                    .known_sparse
+                    .fetch_add(self.docs.len() as u64, Ordering::Relaxed);
+            }
             return None;
         }
         let mut best = BinaryHeap::with_capacity(k);
@@ -463,13 +485,43 @@ impl ColdSegmentStore for LocalColdStore {
         allow_rowids: Option<&HashSet<i64>>,
         tombstones: &HashSet<i64>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
+        self.search_knn_counted(
+            segment_id,
+            field,
+            query,
+            metric,
+            k,
+            allow_rowids,
+            tombstones,
+            None,
+        )
+    }
+}
+
+impl LocalColdStore {
+    pub(crate) fn search_knn_counted(
+        &self,
+        segment_id: u64,
+        field: &str,
+        query: &[f32],
+        metric: VectorMetric,
+        k: usize,
+        allow_rowids: Option<&HashSet<i64>>,
+        tombstones: &HashSet<i64>,
+        counts: Option<&QueryScanRows>,
+    ) -> Result<Vec<(i64, f64)>, DslError> {
         let mut guard = self.lock_segment(segment_id)?;
         let seg = guard
             .entries
             .get_mut(&segment_id)
             .expect("loaded cold segment");
+        if let Some(counts) = counts {
+            counts
+                .scanned
+                .fetch_add(seg.docs.len() as u64, Ordering::Relaxed);
+        }
         if metric == VectorMetric::L2 && allow_rowids.is_none() && tombstones.is_empty() {
-            if let Some(hits) = seg.try_l2_top_k(field, query, k) {
+            if let Some(hits) = seg.try_l2_top_k(field, query, k, counts) {
                 return Ok(hits);
             }
         }
@@ -548,7 +600,7 @@ mod tests {
                         .entries
                         .get_mut(&id)
                         .unwrap()
-                        .try_l2_top_k("dense", &[0.0], k)
+                        .try_l2_top_k("dense", &[0.0], k, None)
                         .is_some(),
                     k > 0 && k <= cutoff
                 );
@@ -574,11 +626,11 @@ mod tests {
                 let mut cache = store.cache.lock().unwrap();
                 let seg = cache.entries.get_mut(&id).unwrap();
                 assert_eq!(
-                    seg.try_l2_top_k("partial", &[0.0], 2),
+                    seg.try_l2_top_k("partial", &[0.0], 2, None),
                     Some(expected.clone())
                 );
                 assert_eq!(seg.sparse_fields, ["partial"]);
-                assert_eq!(seg.try_l2_top_k("partial", &[0.0], 2), None);
+                assert_eq!(seg.try_l2_top_k("partial", &[0.0], 2, None), None);
             }
             assert_eq!(
                 search("partial", VectorMetric::L2, 2, None, &empty),

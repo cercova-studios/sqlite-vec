@@ -739,9 +739,18 @@ impl ShardRouter {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError> {
+        self.search_with_scan_rows(req, cancelled, None)
+    }
+
+    pub(crate) fn search_with_scan_rows(
+        &self,
+        req: &SearchRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+        counts: Option<&crate::tiering::QueryScanRows>,
+    ) -> Result<SearchResponse, DslError> {
         req.validate()?;
         match &self.backend {
-            ShardBackend::Single(s) => s.search(req, cancelled),
+            ShardBackend::Single(s) => s.search_with_scan_rows(req, cancelled, counts),
             ShardBackend::Sharded {
                 request, shards, ..
             } => {
@@ -802,7 +811,7 @@ impl ShardRouter {
                             .map(|(_, shard)| {
                                 let sr = sub_req.clone();
                                 let c = cancelled.clone();
-                                scope.spawn(move || shard.search(&sr, c))
+                                scope.spawn(move || shard.search_with_scan_rows(&sr, c, counts))
                             })
                             .collect();
                         handles

@@ -35,4 +35,14 @@ pub trait ShardTransport: Send + Sync {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError>;
+
+    /// Local transports contribute cold scans to the calling engine's query.
+    fn search_with_scan_rows(
+        &self,
+        req: &SearchRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+        _counts: Option<&crate::tiering::QueryScanRows>,
+    ) -> Result<SearchResponse, DslError> {
+        self.search(req, cancelled)
+    }
 }

@@ -16,7 +16,7 @@ use vecsearch_dsl::{
 const USAGE: &str = "\
 usage: vecsearch [--data-dir PATH] [--format toon|json] <command> [args]
 commands:
-  serve [--bind 127.0.0.1:9200]       Start HTTP ES/OS REST server
+  serve [--bind 127.0.0.1:9200]       Start HTTP ES/OS REST server (VECSEARCH_COLD_SEARCH_COUNTERS=1 adds counters to /_health)
   mcp                                  Start stdio MCP server (TOON/AXI outputs)
   indices                              List indices
   create <index> [mapping-json|-]      Create typed index
@@ -593,7 +593,11 @@ async fn run() -> Result<i32, DslError> {
         return Ok(2);
     };
 
-    let engine = Arc::new(Engine::open(&data_dir)?);
+    let mut engine = Engine::open(&data_dir)?;
+    if cmd == "serve" && std::env::var("VECSEARCH_COLD_SEARCH_COUNTERS").as_deref() == Ok("1") {
+        engine.enable_cold_search_counters();
+    }
+    let engine = Arc::new(engine);
 
     match cmd.as_str() {
         "serve" => {

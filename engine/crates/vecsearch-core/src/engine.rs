@@ -1,14 +1,14 @@
 use crate::models::{Embedder, ModelRegistry, Reranker};
 use crate::router::ShardRouter;
 use crate::shard::UndoPlan;
-use crate::tiering::OptimizeResult;
+use crate::tiering::{OptimizeResult, QueryScanRows};
 use crate::transport::BinaryDocOp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, atomic::AtomicBool};
+use std::sync::{Arc, Mutex, RwLock, atomic::AtomicBool};
 use vecsearch_dsl::{
     BulkAction, BulkOp, BulkResponse, CreateIndexRequest, DslError, IndexInfo, SearchRequest,
     SearchResponse, is_valid_identifier,
@@ -33,10 +33,20 @@ pub struct UndoResult {
     pub revision: Option<i64>,
 }
 
+/// Cumulative counts for successful searches on this engine instance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ColdSearchCounters {
+    pub queries: u64,
+    pub known_sparse_queries: u64,
+    pub cold_rows_scanned: u64,
+    pub known_sparse_rows_scanned: u64,
+}
+
 pub struct Engine {
     data_dir: PathBuf,
     models: Arc<ModelRegistry>,
     indices: RwLock<BTreeMap<String, Arc<ShardRouter>>>,
+    cold_counts: Option<Mutex<ColdSearchCounters>>,
 }
 
 impl Engine {
@@ -83,11 +93,23 @@ impl Engine {
             data_dir,
             models,
             indices: RwLock::new(loaded),
+            cold_counts: None,
         })
     }
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Enable counters before sharing the engine with search workers.
+    pub fn enable_cold_search_counters(&mut self) {
+        self.cold_counts.get_or_insert_with(Mutex::default);
+    }
+
+    pub fn cold_search_counters(&self) -> Option<ColdSearchCounters> {
+        self.cold_counts
+            .as_ref()
+            .map(|c| *c.lock().expect("cold search counters"))
     }
 
     pub fn models(&self) -> &Arc<ModelRegistry> {
@@ -253,7 +275,19 @@ impl Engine {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError> {
-        self.router(index)?.search(req, cancelled)
+        let router = self.router(index)?;
+        let Some(totals) = &self.cold_counts else {
+            return router.search(req, cancelled);
+        };
+        let mut rows = QueryScanRows::default();
+        let response = router.search_with_scan_rows(req, cancelled, Some(&rows))?;
+        let known = *rows.known_sparse.get_mut();
+        let mut c = totals.lock().expect("cold search counters");
+        c.queries += 1;
+        c.known_sparse_queries += u64::from(known > 0);
+        c.cold_rows_scanned += *rows.scanned.get_mut();
+        c.known_sparse_rows_scanned += known;
+        Ok(response)
     }
 
     pub fn undo(

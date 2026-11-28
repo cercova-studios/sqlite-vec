@@ -102,11 +102,13 @@ pub async fn dispatch(
     let result: Result<(u16, String), DslError> = tokio::task::spawn_blocking(move || {
         let segs: Vec<&str> = path_owned.split('/').filter(|s| !s.is_empty()).collect();
         match (method, segs.as_slice()) {
-            (Method::GET, ["_health"]) => Ok((
-                200,
-                json!({"status":"ok","engine":"sqlite-vec","version":env!("CARGO_PKG_VERSION")})
-                    .to_string(),
-            )),
+            (Method::GET, ["_health"]) => {
+                let mut health = json!({"status":"ok","engine":"sqlite-vec","version":env!("CARGO_PKG_VERSION")});
+                if let Some(counters) = engine.cold_search_counters() {
+                    health["cold_search_counters"] = json!(counters);
+                }
+                Ok((200, health.to_string()))
+            }
             (Method::GET, ["_cat", "indices"]) => {
                 let list = engine.list_indices()?;
                 Ok((200, render_indices(&list, format)))
@@ -240,6 +242,32 @@ pub async fn serve_http(engine: Arc<Engine>, addr: SocketAddr) -> Result<(), Str
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn health_only_exposes_counters_when_enabled() {
+        let dir = tempdir().unwrap();
+        for enabled in [false, true] {
+            let mut engine = Engine::open(dir.path()).unwrap();
+            if enabled {
+                engine.enable_cold_search_counters();
+            }
+            let response = dispatch(
+                Arc::new(engine),
+                Method::GET,
+                "/_health",
+                None,
+                &http::HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let health: Value = serde_json::from_slice(&body).unwrap();
+            let zero = json!({"queries":0, "known_sparse_queries":0,
+                "cold_rows_scanned":0, "known_sparse_rows_scanned":0});
+            assert_eq!(health.get("cold_search_counters"), enabled.then_some(&zero));
+        }
+    }
 
     #[tokio::test]
     async fn http_es_rest_and_toon_content_negotiation() {

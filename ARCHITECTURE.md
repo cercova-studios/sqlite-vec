@@ -183,6 +183,29 @@ with attachments managed via `gh issue artifact`, and indexed in the wiki's
 [Reproducing-Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments)
 page. Active experiments keep their scratch inputs outside tracked source directories.
 
+## Native cold-search counters
+
+Start the native HTTP server with `VECSEARCH_COLD_SEARCH_COUNTERS=1 vecsearch serve`.
+Read `cold_search_counters` from `GET /_health`. Embedded callers can use
+`Engine::enable_cold_search_counters` before sharing the engine, then call
+`Engine::cold_search_counters` for a consistent snapshot. Collection defaults to off.
+
+| Counter | What it counts |
+| --- | --- |
+| `queries` | Successful search requests, including searches that visit no cold segments. |
+| `known_sparse_queries` | Requests where a cached sparse-field marker caused at least one local cold segment to switch from the bounded heap to full sort. |
+| `cold_rows_scanned` | Physical document rows visited by local cold vector scans, including rows skipped by a filter, tombstone or missing vector. Repeated visits count again. |
+| `known_sparse_rows_scanned` | Rows visited by those known-sparse fallback scans. |
+
+Subtract two snapshots from the same engine instance to measure a traffic window.
+Divide the known-sparse query and row deltas by their respective total deltas
+when the denominator is positive. Each search counts once across clauses and
+shards. The scan that first discovers a sparse field still uses the heap.
+Filters, tombstones, other metrics and large `k` can select full sort independently
+of sparsity and contribute only to the totals. Failed requests contribute nothing.
+Counters live in memory for the lifetime of the engine. Remote shard scans belong
+to the engine executing them.
+
 ## Optional search adapter
 
 `examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary

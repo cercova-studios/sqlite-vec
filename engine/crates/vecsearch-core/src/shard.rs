@@ -1,7 +1,7 @@
 use crate::fuzzy::FuzzyLexicon;
 use crate::models::ModelRegistry;
 use crate::tiering::{
-    ColdSegmentDoc, ColdSegmentStore, LocalColdStore, OptimizeResult,
+    ColdSegmentDoc, ColdSegmentStore, LocalColdStore, OptimizeResult, QueryScanRows,
 };
 use crate::transport::{BinaryDocOp, ShardTransport};
 use vecsearch_query::{
@@ -58,6 +58,12 @@ struct DenseFieldMeta {
     index_options: VectorIndexOptions,
     model_id: Option<String>,
     model_rev: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct QueryContext<'a> {
+    live_docs: usize,
+    scan_rows: Option<&'a QueryScanRows>,
 }
 
 struct ShardSchema {
@@ -178,7 +184,7 @@ pub struct LocalShard {
     path: PathBuf,
     schema: ShardSchema,
     models: Arc<ModelRegistry>,
-    cold_store: Option<Arc<dyn ColdSegmentStore>>,
+    cold_store: Option<LocalColdStore>,
     writer: Mutex<Connection>,
     reader: Mutex<Connection>,
     lexicon: Mutex<FuzzyLexicon>,
@@ -260,7 +266,7 @@ fn create_tiered_tables_sql() -> &'static str {
 fn open_cold_store_if_tiered(
     settings: &IndexSettings,
     db_path: &Path,
-) -> Result<Option<Arc<dyn ColdSegmentStore>>, DslError> {
+) -> Result<Option<LocalColdStore>, DslError> {
     if settings.storage != vecsearch_dsl::StorageMode::Tiered {
         return Ok(None);
     }
@@ -269,7 +275,7 @@ fn open_cold_store_if_tiered(
         _ => PathBuf::from(format!("{}.cold", db_path.display())),
     };
     let store = LocalColdStore::open(dir, None)?;
-    Ok(Some(Arc::new(store)))
+    Ok(Some(store))
 }
 
 fn pack_sparse_blob(tokens: &BTreeMap<u32, f32>) -> Vec<u8> {
@@ -1390,7 +1396,7 @@ impl LocalShard {
         query: &Query,
         candidate_filter: Option<&HashSet<i64>>,
         cap: usize,
-        live_docs: usize,
+        context: QueryContext<'_>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         match query {
             Query::MatchAll(_) => {
@@ -1491,16 +1497,16 @@ impl LocalShard {
                 let eval = out.len() as u64;
                 Ok((out, "index_filter_exists".to_string(), false, eval))
             }
-            Query::Knn(knn) => self.eval_knn(conn, knn, candidate_filter, live_docs),
+            Query::Knn(knn) => self.eval_knn(conn, knn, candidate_filter, context),
             Query::Neural(_) => unreachable!("resolved before opening read transaction"),
-            Query::SparseVector(sv) => self.eval_sparse(conn, sv, candidate_filter, live_docs),
+            Query::SparseVector(sv) => self.eval_sparse(conn, sv, candidate_filter, context),
             Query::Bool(b) => {
                 let mut allowed: Option<HashSet<i64>> = candidate_filter.cloned();
                 let mut total_eval = 0u64;
 
                 for f in &b.filter {
                     let (rows, _, _, ev) =
-                        self.eval_query(conn, f, allowed.as_ref(), 1_000_000, live_docs)?;
+                        self.eval_query(conn, f, allowed.as_ref(), 1_000_000, context)?;
                     total_eval += ev;
                     let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
                     allowed = Some(match allowed {
@@ -1512,7 +1518,7 @@ impl LocalShard {
                 let mut excluded: HashSet<i64> = HashSet::new();
                 for mn in &b.must_not {
                     let (rows, _, _, ev) =
-                        self.eval_query(conn, mn, allowed.as_ref(), 1_000_000, live_docs)?;
+                        self.eval_query(conn, mn, allowed.as_ref(), 1_000_000, context)?;
                     total_eval += ev;
                     excluded.extend(rows.into_iter().map(|(r, _)| r));
                 }
@@ -1528,7 +1534,7 @@ impl LocalShard {
                     let mut active_set: Option<HashSet<i64>> = allowed.clone();
                     for m in &b.must {
                         let (rows, _, a, ev) =
-                            self.eval_query(conn, m, active_set.as_ref(), cap, live_docs)?;
+                            self.eval_query(conn, m, active_set.as_ref(), cap, context)?;
                         approx |= a;
                         total_eval += ev;
                         let next_set: HashSet<i64> = rows.iter().map(|(r, _)| *r).collect();
@@ -1548,7 +1554,7 @@ impl LocalShard {
                 } else if !b.should.is_empty() {
                     for sh in &b.should {
                         let (rows, _, a, ev) =
-                            self.eval_query(conn, sh, allowed.as_ref(), cap, live_docs)?;
+                            self.eval_query(conn, sh, allowed.as_ref(), cap, context)?;
                         approx |= a;
                         total_eval += ev;
                         for (r, s) in rows {
@@ -1569,7 +1575,7 @@ impl LocalShard {
                         &Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
                         None,
                         cap,
-                        live_docs,
+                        context,
                     )?;
                     total_eval += ev;
                     for (r, s) in rows {
@@ -1583,7 +1589,7 @@ impl LocalShard {
                     let filter_keys: HashSet<i64> = scores.keys().copied().collect();
                     for sh in &b.should {
                         let (rows, _, a, ev) =
-                            self.eval_query(conn, sh, Some(&filter_keys), cap, live_docs)?;
+                            self.eval_query(conn, sh, Some(&filter_keys), cap, context)?;
                         approx |= a;
                         total_eval += ev;
                         for (r, s) in rows {
@@ -1604,7 +1610,7 @@ impl LocalShard {
                 let mut total_eval = 0u64;
                 for sub in &h.queries {
                     let (rows, _, a, ev) =
-                        self.eval_query(conn, sub, candidate_filter, cap, live_docs)?;
+                        self.eval_query(conn, sub, candidate_filter, cap, context)?;
                     approx |= a;
                     total_eval += ev;
                     branches.push(rows);
@@ -1814,7 +1820,7 @@ impl LocalShard {
         conn: &Connection,
         sv: &SparseVectorQuery,
         outer_filter: Option<&HashSet<i64>>,
-        live_docs: usize,
+        context: QueryContext<'_>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         if !self.schema.sparse_fields.contains(&sv.field) {
             return Err(DslError::invalid(
@@ -1826,7 +1832,7 @@ impl LocalShard {
         let mut combined_filter = outer_filter.cloned();
         if let Some(inner_f) = &sv.filter {
             let (rows, _, _, _) =
-                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, live_docs)?;
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, context)?;
             let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
             combined_filter = Some(match combined_filter {
                 Some(prev) => prev.intersection(&set).copied().collect(),
@@ -1940,7 +1946,7 @@ impl LocalShard {
         conn: &Connection,
         knn: &KnnQuery,
         outer_filter: Option<&HashSet<i64>>,
-        live_docs: usize,
+        context: QueryContext<'_>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         let Some(meta) = self.schema.dense_field(&knn.field) else {
             return Err(DslError::invalid(
@@ -1985,7 +1991,7 @@ impl LocalShard {
         let mut combined_filter = outer_filter.cloned();
         if let Some(inner_f) = &knn.filter {
             let (rows, _, _, _) =
-                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, live_docs)?;
+                self.eval_query(conn, inner_f, combined_filter.as_ref(), 1_000_000, context)?;
             let set: HashSet<i64> = rows.into_iter().map(|(r, _)| r).collect();
             combined_filter = Some(match combined_filter {
                 Some(prev) => prev.intersection(&set).copied().collect(),
@@ -1993,7 +1999,8 @@ impl LocalShard {
             });
         }
 
-        let mut hot_res = self.eval_knn_hot(conn, meta, knn, combined_filter.as_ref(), live_docs)?;
+        let mut hot_res =
+            self.eval_knn_hot(conn, meta, knn, combined_filter.as_ref(), context.live_docs)?;
         if let Some(ref cold_store) = self.cold_store {
             let mut seg_stmt = conn
                 .prepare("SELECT segment_id FROM _cold_segments ORDER BY segment_id")
@@ -2030,7 +2037,7 @@ impl LocalShard {
                     for rowid in &live_here {
                         tombstones.remove(rowid);
                     }
-                    let cold_hits = cold_store.search_knn(
+                    let cold_hits = cold_store.search_knn_counted(
                         seg_id as u64,
                         &knn.field,
                         &knn.vector,
@@ -2038,6 +2045,7 @@ impl LocalShard {
                         knn.k,
                         combined_filter.as_ref(),
                         &tombstones,
+                        context.scan_rows,
                     )?;
                     tombstones.extend(live_here);
                     hot_res.3 += cold_hits.len() as u64;
@@ -2650,7 +2658,16 @@ impl ShardTransport for LocalShard {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError> {
-        self.search_inner(req, cancelled)
+        self.search_inner(req, cancelled, None)
+    }
+
+    fn search_with_scan_rows(
+        &self,
+        req: &SearchRequest,
+        cancelled: Option<Arc<AtomicBool>>,
+        counts: Option<&QueryScanRows>,
+    ) -> Result<SearchResponse, DslError> {
+        self.search_inner(req, cancelled, counts)
     }
 }
 
@@ -2955,6 +2972,7 @@ impl LocalShard {
         &self,
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
+        scan_rows: Option<&QueryScanRows>,
     ) -> Result<SearchResponse, DslError> {
         req.validate()?;
         let start = Instant::now();
@@ -2993,8 +3011,16 @@ impl LocalShard {
                     .map_err(map_sqlite_err)?;
                 let rerank_window = req.rescore.as_ref().map(|r| r.window_size).unwrap_or(0);
                 let fetch_limit = (req.from + req.size).max(rerank_window).max(100);
-                let (mut scored, mode, approximate, candidates_evaluated) =
-                    self.eval_query(&tx, &effective_query, None, fetch_limit, live_docs)?;
+                let (mut scored, mode, approximate, candidates_evaluated) = self.eval_query(
+                    &tx,
+                    &effective_query,
+                    None,
+                    fetch_limit,
+                    QueryContext {
+                        live_docs,
+                        scan_rows,
+                    },
+                )?;
 
                 let total_matches = scored.len() as u64;
                 let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();

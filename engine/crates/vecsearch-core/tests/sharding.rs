@@ -3,6 +3,77 @@ use vecsearch_core::Engine;
 use vecsearch_dsl::{CreateIndexRequest, SearchRequest, parse_bulk_ndjson};
 
 #[test]
+fn known_sparse_fallback_counts_queries_once_across_shards_and_segments() {
+    use serde_json::json;
+    use vecsearch_core::engine::ColdSearchCounters;
+
+    let dir = tempdir().unwrap();
+    let mut engine = Engine::open(dir.path()).unwrap();
+    let map = CreateIndexRequest::parse_json(r#"{
+        "settings":{"storage":"tiered","routing":"tenant","routing_field":"tenant"},
+        "mappings":{"properties":{"tenant":{"type":"keyword"},"v":{"type":"knn_vector","dimension":1}}}
+    }"#).unwrap();
+    engine.create_index("docs", &map).unwrap();
+    for batch in 0..2 {
+        let mut data = String::new();
+        for tenant in ["a", "b"] {
+            for i in 0..64 {
+                let mut doc = json!({"tenant": tenant});
+                if i != 0 || (tenant == "b" && batch == 1) {
+                    doc["v"] = json!([i]);
+                }
+                data.push_str(&format!(
+                    "{{\"index\":{{\"_id\":\"{batch}-{tenant}-{i}\"}}}}\n{doc}\n"
+                ));
+            }
+        }
+        let ops = parse_bulk_ndjson(&data, Some("docs")).unwrap();
+        assert!(!engine.bulk("docs", &ops, None, false).unwrap().errors);
+        assert_eq!(engine.optimize("docs", false).unwrap().new_segments, 2);
+    }
+    let small = SearchRequest::parse_json(r#"{"knn":{"field":"v","vector":[0],"k":1}}"#).unwrap();
+    let expected = engine.search("docs", &small, None).unwrap().hits;
+    assert_eq!(engine.cold_search_counters(), None);
+    drop(engine);
+    engine = Engine::open(dir.path()).unwrap();
+    engine.enable_cold_search_counters();
+    let first = engine.search("docs", &small, None).unwrap();
+    assert_eq!(first.hits, expected);
+    assert_eq!(
+        engine.cold_search_counters().unwrap(),
+        ColdSearchCounters {
+            queries: 1,
+            cold_rows_scanned: 256,
+            ..Default::default()
+        }
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| assert_eq!(engine.search("docs", &small, None).unwrap().hits, expected));
+        }
+    });
+    for body in [
+        r#"{"knn":{"field":"v","vector":[0],"k":3}}"#,
+        r#"{"knn":{"field":"v","vector":[0],"k":1,"filter":{"term":{"tenant":"a"}}}}"#,
+        r#"{"query":{"match_all":{}}}"#,
+    ] {
+        engine
+            .search("docs", &SearchRequest::parse_json(body).unwrap(), None)
+            .unwrap();
+    }
+    assert!(engine.search("missing", &small, None).is_err());
+    assert_eq!(
+        engine.cold_search_counters().unwrap(),
+        ColdSearchCounters {
+            queries: 8,
+            known_sparse_queries: 4,
+            cold_rows_scanned: 6 * 256 + 128,
+            known_sparse_rows_scanned: 4 * 192,
+        }
+    );
+}
+
+#[test]
 fn hash_sharding_matches_single_shard_oracle_on_hits_pagination_sort_and_aggs() {
     let dir = tempdir().unwrap();
     let engine = Engine::open(dir.path()).unwrap();
