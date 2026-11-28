@@ -11,7 +11,6 @@ VERSION="$(cat VERSION)"
 
 echo "Publishing version v$VERSION..."
 
-make version
 git add --all
 git commit -m "v$VERSION"
 git tag v$VERSION

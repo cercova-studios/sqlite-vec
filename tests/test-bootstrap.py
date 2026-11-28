@@ -22,7 +22,7 @@ posix_only = unittest.skipUnless(
 
 
 class Bootstrap(unittest.TestCase):
-    def make_process(self, returncode=0):
+    def build_process(self, returncode=0):
         process = MagicMock()
         process.returncode = returncode
         context = MagicMock()
@@ -45,7 +45,7 @@ class Bootstrap(unittest.TestCase):
             with patch.object(bootstrap.shutil, 'which', return_value=None):
                 state = bootstrap.inspect()
             self.assertIn('cc', state['missing'])
-            self.assertIn('envsubst', state['missing'])
+            self.assertIn('just', state['missing'])
             self.assertIn(str(Path('vendor') / 'sqlite3.c'), state['missing'])
             self.assertEqual(list(Path(directory).iterdir()), [])
 
@@ -61,26 +61,30 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(list(output.iterdir()), [sentinel])
 
     @posix_only
-    def test_make_path_syntax_is_rejected_before_effects(self):
+    def test_output_is_passed_as_one_argument_and_just_overrides_are_cleared(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name in ('has space', '$(touch injected)', 'semi;colon', 'line\nbreak'):
-                output = Path(directory) / name
-                with self.assertRaises(ValueError):
-                    bootstrap.develop(output)
-                self.assertFalse(output.exists())
+            output = Path(directory) / "output with spaces and 'quotes'"
+            success = subprocess.CompletedProcess([], 0, '1|0.0\n1\n', '')
+            with (patch.dict(os.environ, {'JUST_DRY_RUN': 'true'}),
+                  patch.object(bootstrap.subprocess, 'Popen', return_value=self.build_process()) as build,
+                  patch.object(bootstrap.subprocess, 'run', return_value=success)):
+                bootstrap.develop(output)
+            args, kwargs = build.call_args
+            self.assertEqual(args[0], ['just', f'prefix={output}', 'loadable', 'cli', 'test-unit'])
+            self.assertNotIn('JUST_DRY_RUN', kwargs['env'])
 
     @posix_only
     def test_partial_failure_retains_log_and_allows_fresh_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'failed'
-            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.make_process(1)):
+            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.build_process(1)):
                 with self.assertRaises(subprocess.CalledProcessError):
                     bootstrap.develop(output)
             self.assertIn('test-unit', (output / 'bootstrap.log').read_text())
             with self.assertRaises(FileExistsError):
                 bootstrap.develop(output)
             success = subprocess.CompletedProcess([], 0, '1|0.0\n1\n', '')
-            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.make_process()), patch.object(bootstrap.subprocess, 'run', return_value=success):
+            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.build_process()), patch.object(bootstrap.subprocess, 'run', return_value=success):
                 result = bootstrap.develop(Path(directory) / 'retry')
             self.assertIn('vector-knn', result['checks'])
 
@@ -88,18 +92,18 @@ class Bootstrap(unittest.TestCase):
     def test_wrong_smoke_rows_fail(self):
         with tempfile.TemporaryDirectory() as directory:
             wrong = subprocess.CompletedProcess([], 0, '2|1.0\n0\n', '')
-            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.make_process()), patch.object(bootstrap.subprocess, 'run', return_value=wrong):
+            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.build_process()), patch.object(bootstrap.subprocess, 'run', return_value=wrong):
                 with self.assertRaisesRegex(ValueError, 'unexpected rows'):
                     bootstrap.develop(Path(directory) / 'wrong')
 
     @posix_only
-    def test_native_build_keeps_make_platform_flags(self):
+    def test_native_build_keeps_platform_flags(self):
         with tempfile.TemporaryDirectory() as directory:
             success = subprocess.CompletedProcess([], 0, '1|0.0\n1\n', '')
-            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.make_process()) as make:
+            with patch.object(bootstrap.subprocess, 'Popen', return_value=self.build_process()) as build:
                 with patch.object(bootstrap.subprocess, 'run', return_value=success):
                     bootstrap.develop(Path(directory) / 'build')
-            args, kwargs = make.call_args
+            args, kwargs = build.call_args
             self.assertFalse(any(arg.startswith('CFLAGS=') for arg in args[0]))
             self.assertEqual(kwargs['env']['CFLAGS'], '-DSQLITE_ENABLE_FTS5')
 
@@ -157,10 +161,10 @@ class Bootstrap(unittest.TestCase):
     @posix_only
     def test_timeout_stops_the_build_group(self):
         with tempfile.TemporaryDirectory() as directory:
-            context = self.make_process()
+            context = self.build_process()
             process = context.__enter__.return_value
             process.pid = 12345
-            process.wait.side_effect = [subprocess.TimeoutExpired('make', 600), 0]
+            process.wait.side_effect = [subprocess.TimeoutExpired('just', 600), 0]
             with patch.object(bootstrap.subprocess, 'Popen', return_value=context), patch.object(bootstrap.os, 'killpg') as kill:
                 with self.assertRaises(subprocess.TimeoutExpired):
                     bootstrap.develop(Path(directory) / 'timeout')

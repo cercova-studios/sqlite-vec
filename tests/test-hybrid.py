@@ -1,6 +1,6 @@
 """The hybrid extension: vec0 and lance0 in one library and one database.
 
-Build first with `make hybrid` (needs Rust and protoc); skipped otherwise.
+Build first with `just hybrid` (needs Rust and protoc); skipped otherwise.
 """
 import glob
 import hashlib
@@ -19,7 +19,7 @@ import pytest
 
 EXT = "dist/vec0_lance"
 pytestmark = pytest.mark.skipif(
-    not glob.glob(EXT + ".*"), reason="hybrid extension not built (make hybrid)"
+    not glob.glob(EXT + ".*"), reason="hybrid extension not built (just hybrid)"
 )
 
 

@@ -1,5 +1,5 @@
 {
-  description = "Native sqlite-vec contributor tools; builds remain in Make";
+  description = "Native sqlite-vec contributor tools";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 
@@ -11,7 +11,7 @@
         let pkgs = import nixpkgs { inherit system; };
         in {
           default = pkgs.mkShell {
-            packages = with pkgs; [ git gnumake python3 gettext curl unzip ];
+            packages = with pkgs; [ git just python3 curl unzip ];
           };
         });
     };

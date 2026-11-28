@@ -13,7 +13,7 @@ python3 scripts/local_bundle.py build --output /tmp/my-project/.sqlite-vec
 python3 /tmp/my-project/.sqlite-vec/tools/local_bundle.py verify /tmp/my-project/.sqlite-vec
 ```
 
-Build prerequisites are Python 3.12+, Git, Make, a C compiler, Rust/Cargo and the
+Build prerequisites are Python 3.12+, Git, just, a C compiler, Rust/Cargo and the
 repository's `vendor/{sqlite3.c,sqlite3.h,sqlite3ext.h,shell.c}` files. Cargo builds
 offline with the adapter's committed lockfile. Populate its dependency cache once
 with `cargo fetch --locked --manifest-path examples/search-lab/Cargo.toml` if needed.

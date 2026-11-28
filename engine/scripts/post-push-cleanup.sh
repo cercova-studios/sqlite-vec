@@ -2,7 +2,7 @@
 # Safe post-push artifact cleanup (AXI dry-run by default; pass --execute to remove).
 # Respects sqlite-vec experiment-hygiene rules:
 # - Never touches vendor/, ~/.cargo caches, tracked files, or uncommitted work.
-# - Refuses to remove build directories while cargo/make/pytest processes are active.
+# - Refuses to remove build directories while cargo/just/pytest processes are active.
 set -eu
 
 EXECUTE=0
@@ -22,8 +22,8 @@ for arg in "$@"; do
 done
 
 # Guard: do not wipe build dirs if another agent (e.g. Codex) is running a build or test.
-if pgrep -f '(cargo (test|build|check)|make (test|loadable|cli|hybrid)|pytest)' >/dev/null 2>&1; then
-  echo "status: skipped cleanup because an active cargo/make/pytest process is running"
+if pgrep -f '(cargo (test|build|check)|just([[:space:]]|$)|scripts/build_(native|wasm).py|pytest)' >/dev/null 2>&1; then
+  echo "status: skipped cleanup because an active cargo/just/pytest process is running"
   exit 0
 fi
 

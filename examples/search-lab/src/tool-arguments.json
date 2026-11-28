@@ -1,6 +1,18 @@
 {
   "describe": {},
   "search": {
+    "preset": {
+      "type": "string",
+      "enum": ["rrf", "cascade15"],
+      "default": "rrf",
+      "description": "cascade15 requires host configuration, hybrid mode, and rerank_query. It uses 25 candidates per branch and supports limit 1 through 15."
+    },
+    "rerank_query": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Natural-language query for cascade15. Use text for the FTS5 expression."
+    },
     "mode": {
       "type": "string",
       "enum": [

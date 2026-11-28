@@ -136,8 +136,8 @@ From the repository root, with Rust and `protoc` (the protobuf compiler) install
 ```sh
 ./scripts/vendor.sh          # once: SQLite headers for the C core
 brew install protobuf        # or set PROTOC=/path/to/protoc
-make hybrid                  # builds dist/vec0_lance.{dylib,so,dll}
-make test-hybrid             # tests/test-hybrid.py
+just hybrid                  # builds dist/vec0_lance.{dylib,so,dll}
+just test-hybrid             # tests/test-hybrid.py
 ```
 
-`build.rs` compiles the C core from `../sqlite-vec.c` into this crate. The dependency only goes that way: the C core never depends on Rust, and `make loadable` still builds the dependency-free `dist/vec0`.
+`build.rs` compiles the C core from `../sqlite-vec.c` into this crate. The dependency only goes that way: the C core never depends on Rust, and `just loadable` still builds the dependency-free `dist/vec0`.

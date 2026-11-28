@@ -75,14 +75,14 @@ class Manifest(unittest.TestCase):
         destination = self.root / 'native-failure'
         real_run = subprocess.run
 
-        def fail_make(command, **kwargs):
-            if command[0] == 'make':
+        def fail_just(command, **kwargs):
+            if command[0] == 'just':
                 kwargs['stdout'].write('injected compiler failure\n')
                 return subprocess.CompletedProcess(command, 2)
             return real_run(command, **kwargs)
 
-        with patch.object(bundle.subprocess, 'run', side_effect=fail_make):
-            with self.assertRaisesRegex(ValueError, 'make failed'):
+        with patch.object(bundle.subprocess, 'run', side_effect=fail_just):
+            with self.assertRaisesRegex(ValueError, 'just failed'):
                 bundle.build(destination, 'default')
         self.assertFalse((destination / 'manifest.json').exists())
         self.assertIn('injected compiler failure', (destination / 'build.log').read_text())

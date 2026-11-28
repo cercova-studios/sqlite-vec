@@ -22,9 +22,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def inspect():
-    tools = {name: shutil.which(name) for name in ('git', 'make', 'cc')}
-    if not (REPO / 'sqlite-vec.h').is_file():
-        tools['envsubst'] = shutil.which('envsubst')
+    tools = {name: shutil.which(name) for name in ('git', 'just', 'cc')}
     missing = [name for name, path in tools.items() if path is None]
     missing += [str(path) for path in (
         Path('vendor') / name for name in ('sqlite3.c', 'sqlite3.h', 'sqlite3ext.h', 'shell.c')
@@ -37,19 +35,12 @@ def inspect():
 
 
 def develop(output):
-    # Make treats whitespace and metacharacters in target names as syntax.
-    if any(not (c.isascii() and (c.isalnum() or c in '/._-')) for c in str(output)):
-        raise ValueError('output path may contain only ASCII letters, digits, /, ., _, and -')
     output.mkdir(parents=True, exist_ok=False)
     log = output / 'bootstrap.log'
-    command = ['make', f'prefix={output}', 'loadable', 'cli', 'test-unit']
-    env = os.environ.copy()
-    # Environment flags let Make append its host SIMD settings.
+    command = ['just', f'prefix={output}', 'loadable', 'cli', 'test-unit']
+    env = {key: value for key, value in os.environ.items() if not key.startswith('JUST_')}
     env['CFLAGS'] = '-DSQLITE_ENABLE_FTS5'
     env['GIT_TERMINAL_PROMPT'] = '0'
-    # Keep inherited Make goals/flags from changing this bootstrap's targets.
-    for key in ('MAKEFLAGS', 'MFLAGS', 'MAKEFILES'):
-        env.pop(key, None)
     with log.open('w') as stream:
         stream.write(json.dumps(command) + '\n')
         stream.flush()

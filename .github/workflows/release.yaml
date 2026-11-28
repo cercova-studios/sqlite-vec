@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yaml
+      - justfile
       - sqlite-dist.toml
       - VERSION
       - setup.py
@@ -12,6 +13,8 @@ on:
       - MANIFEST.in
       - bindings/python/**
       - bindings/rust/**
+      - scripts/build_native.py
+      - scripts/build_wasm.py
       - scripts/scope_npm.py
       - scripts/vendor.sh
       - tests/python-packaging.py
@@ -87,8 +90,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - run: ./scripts/vendor.sh
-      - run: make loadable static
+      - run: just loadable static
       - uses: actions/upload-artifact@v7
         with:
           name: ext-${{ matrix.name }}
@@ -102,15 +108,17 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - uses: ilammy/msvc-dev-cmd@v1
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: ./scripts/vendor.sh
         shell: bash
-      - run: make sqlite-vec.h
-      - run: mkdir dist
-      - run: cl.exe /fPIC -shared /W4 /Ivendor/ /O2 /LD sqlite-vec.c -o dist/vec0.dll
+      - run: just loadable
+        shell: bash
       - uses: actions/upload-artifact@v7
         with:
           name: ext-windows-x86_64
@@ -132,6 +140,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - run: ./scripts/vendor.sh
       - uses: actions/setup-java@v6
         with:
@@ -145,7 +156,7 @@ jobs:
           CC: ${{ matrix.platforms.cc }}
         run: |
           export PATH=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH
-          make CC="$CC" AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip loadable
+          CC="$CC" AR=llvm-ar RANLIB=llvm-ranlib STRIP=llvm-strip just loadable
       - uses: actions/upload-artifact@v7
         with:
           name: ext-${{ matrix.platforms.name }}
@@ -166,6 +177,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -173,7 +187,7 @@ jobs:
       - env:
           TARGET: ${{ matrix.platforms.target }}
           SDK: ${{ matrix.platforms.sdk }}
-        run: make CFLAGS="-target $TARGET -isysroot $(xcrun -sdk "$SDK" --show-sdk-path) -fembed-bitcode -DNDEBUG=1" loadable static
+        run: OMIT_SIMD=1 CFLAGS="-target $TARGET -isysroot $(xcrun -sdk "$SDK" --show-sdk-path) -fembed-bitcode -DNDEBUG=1" just loadable static
       - uses: actions/upload-artifact@v7
         with:
           name: ext-${{ matrix.platforms.name }}
@@ -187,12 +201,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: "latest"
+          # SQLite 3.45.3 uses this version's WebAssembly startup hooks.
+          version: "3.1.57"
       - run: ./scripts/vendor.sh
-      - run: make sqlite-vec.h
-      - run: make wasm
+      - run: just wasm
       - uses: actions/upload-artifact@v7
         with:
           name: ext-wasm32-emscripten
@@ -207,6 +224,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - env:
           COSMO_VERSION: "3.5.4"
         run: |
@@ -214,7 +234,7 @@ jobs:
           curl -fsSL -o "cosmocc-$COSMO_VERSION.zip" "https://github.com/jart/cosmopolitan/releases/download/$COSMO_VERSION/cosmocc-$COSMO_VERSION.zip"
           unzip -q "cosmocc-$COSMO_VERSION.zip" -d "$HOME/cosmo"
       - run: ./scripts/vendor.sh
-      - run: make cli CC="$HOME/cosmo/bin/cosmocc" AR="$HOME/cosmo/bin/cosmoar" OMIT_SIMD=1
+      - run: CC="$HOME/cosmo/bin/cosmocc" AR="$HOME/cosmo/bin/cosmoar" OMIT_SIMD=1 just cli
       - env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: tar -czf "sqlite-vec-$VERSION-cli-cosmopolitan.tar.gz" dist/sqlite3
@@ -284,6 +304,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
       - uses: actions/download-artifact@v8
         with:
           pattern: ext-*
@@ -292,7 +315,7 @@ jobs:
           mkdir -p dist
           for dir in ext/ext-*; do mv "$dir" "dist/${dir#ext/ext-}"; done
           ls dist
-      - run: make sqlite-vec.h
+      - run: just header
       - uses: asg017/setup-sqlite-dist@main
       - env:
           VERSION: ${{ needs.plan.outputs.version }}

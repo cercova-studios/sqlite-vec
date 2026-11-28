@@ -9,8 +9,11 @@ use std::{
     collections::{BTreeMap, HashSet},
     io::{self, BufRead, Write},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
+
+mod cascade;
 
 pub const OPERATIONS: [&str; 6] = [
     "describe", "search", "traverse", "fetch", "reach", "witness",
@@ -154,6 +157,8 @@ struct Corpus {
     dimensions: usize,
     #[serde(default)]
     graph: Option<GraphBinding>,
+    #[serde(default)]
+    cascade: Option<cascade::Config>,
     source_spans: Option<SourceFiles>,
 }
 #[derive(Clone, Deserialize)]
@@ -281,6 +286,9 @@ impl Adapter {
                     identifier(id)?;
                 }
             }
+            if let Some(cascade) = &c.cascade {
+                cascade.validate()?;
+            }
             if c.tenant.is_empty() || c.tenant.chars().count() > 128 {
                 return Err(reject(
                     "configuration",
@@ -312,6 +320,13 @@ impl Adapter {
                 db.prepare(&format!("select * from {} limit 0", identifier(name)?))?
                     .query([])?
                     .next()?;
+            }
+            if let Some(cascade) = &c.cascade {
+                let mut statement = db.prepare(&format!("pragma table_xinfo({})", identifier(&c.documents)?))?;
+                let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+                if !names.collect::<rusqlite::Result<Vec<_>>>()?.contains(&cascade.title_column) {
+                    return Err(reject("configuration", "cascade title_column must exist in documents"));
+                }
             }
             let ddl: String = db.query_row(
                 "select sql from sqlite_schema where name=?",
@@ -389,13 +404,14 @@ impl Adapter {
         request: &Value,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Value {
+        let progress_cancelled = cancelled.clone();
         if let Err(e) = self.db.progress_handler(
             1,
-            Some(move || cancelled.load(std::sync::atomic::Ordering::SeqCst)),
+            Some(move || progress_cancelled.load(Ordering::SeqCst)),
         ) {
             return error("database_error", e.to_string());
         }
-        let result = self.call(request);
+        let result = self.call_inner(request, Some(&cancelled));
         if let Err(e) = self.db.progress_handler(0, None::<fn() -> bool>) {
             return error("database_error", e.to_string());
         }
@@ -411,8 +427,12 @@ impl Adapter {
     }
 
     pub fn call(&self, request: &Value) -> Value {
+        self.call_inner(request, None)
+    }
+
+    fn call_inner(&self, request: &Value, cancelled: Option<&AtomicBool>) -> Value {
         let start = Instant::now();
-        match self.run(request) {
+        match self.run(request, cancelled) {
             Ok(mut result) => {
                 result["elapsed_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
                 if canonical_size(&result) > OUTPUT_BYTES {
@@ -428,7 +448,7 @@ impl Adapter {
         }
     }
 
-    fn run(&self, request: &Value) -> Result<Value> {
+    fn run(&self, request: &Value, cancelled: Option<&AtomicBool>) -> Result<Value> {
         if canonical_size(request) > INPUT_BYTES {
             return Err(reject("input_limit", "request exceeds 65536 encoded bytes"));
         }
@@ -478,9 +498,10 @@ impl Adapter {
                 ));
             }
         }
+        let mut pending = None;
         let mut result = match op {
             "describe" => self.describe(c, args)?,
-            "search" => self.search(c, args)?,
+            "search" => self.search(c, args, &mut pending)?,
             "fetch" => match &c.source_spans {
                 Some(files) => self.fetch_spans(name, c, files, args)?,
                 None => self.fetch(c, args)?,
@@ -510,6 +531,9 @@ impl Adapter {
             }
         }
         transaction.rollback()?;
+        if let Some(input) = pending {
+            c.cascade.as_ref().expect("configured cascade").rank(input, &mut result, cancelled)?;
+        }
         result["ok"] = json!(true);
         result["corpus"] = json!(name);
         result["scope"] = json!({"tenant":c.tenant,"as_of":c.as_of});
@@ -527,8 +551,7 @@ impl Adapter {
         if !a.is_empty() {
             return Err(reject("invalid_input", "describe takes no arguments"));
         }
-        Ok(
-            json!({"operations":OPERATIONS,"toolset":"retrieval","sqlite_version":rusqlite::version(),
+        let mut result = json!({"operations":OPERATIONS,"toolset":"retrieval","sqlite_version":rusqlite::version(),
             "extension_version":self.extension_version,"dimensions":c.dimensions,"metric":"l2",
             "available_corpora":self.corpora.iter().map(|(n,_)|n).collect::<Vec<_>>(),
             "mappings":{"documents":c.documents,"vectors":c.vectors,"fts":c.fts,"edges":c.edges},
@@ -538,8 +561,11 @@ impl Adapter {
             "traversal":"outgoing distinct nodes with minimum hops; anchor included if eligible",
             "cancellation":false,"native_work_budget":false,"native_memory_budget":false,
             "witness_limits":{"work_max":1000000000,"bytes_max":67108864,"native_work_budget":true,"native_memory_budget":true,"cancellation":true},
-            "continuation":false,"edge_witnesses":c.graph.as_ref().is_some_and(|g|g.edge_id.is_some()),"cross_call_snapshot":false}),
-        )
+            "continuation":false,"edge_witnesses":c.graph.as_ref().is_some_and(|g|g.edge_id.is_some()),"cross_call_snapshot":false});
+        if c.cascade.is_some() {
+            result["search_presets"] = json!(["rrf", "cascade15"]);
+        }
+        Ok(result)
     }
 
     fn vector(&self, c: &Corpus, a: &Map<String, Value>) -> Result<Vec<u8>> {
@@ -605,7 +631,7 @@ impl Adapter {
         Ok(bytes)
     }
 
-    fn search(&self, c: &Corpus, a: &Map<String, Value>) -> Result<Value> {
+    fn search(&self, c: &Corpus, a: &Map<String, Value>, pending: &mut Option<Value>) -> Result<Value> {
         only(
             a,
             &[
@@ -615,6 +641,8 @@ impl Adapter {
                 "embedding_id",
                 "candidates",
                 "limit",
+                "preset",
+                "rerank_query",
             ],
             "unknown search argument",
         )?;
@@ -630,8 +658,32 @@ impl Adapter {
                 "mode must be lexical, dense or hybrid",
             ));
         }
-        let cap = bounded(a, "candidates", 50, 1, 4096)?;
-        let limit = bounded(a, "limit", 10, 1, 100)? as usize;
+        let cascade = match a.get("preset") {
+            None => None,
+            Some(v) if v == "rrf" => None,
+            Some(v) if v == "cascade15" => Some(c.cascade.as_ref().ok_or_else(||
+                reject("preset_unavailable", "configure cascade for this corpus"))?),
+            _ => return Err(reject("invalid_input", "preset must be rrf or cascade15")),
+        };
+        let query = if cascade.is_some() {
+            if mode != "hybrid" {
+                return Err(reject("invalid_input", "cascade15 requires hybrid mode"));
+            }
+            Some(a.get("rerank_query").and_then(Value::as_str)
+                .filter(|q| !q.trim().is_empty() && q.chars().count() <= 2048)
+                .ok_or_else(|| reject("invalid_input", "cascade15 requires a nonblank rerank_query of at most 2048 characters"))?)
+        } else {
+            if a.contains_key("rerank_query") {
+                return Err(reject("invalid_input", "rerank_query requires cascade15"));
+            }
+            None
+        };
+        let (cap, limit) = if cascade.is_some() {
+            (bounded(a, "candidates", 25, 25, 25)?, bounded(a, "limit", 10, 1, 15)?)
+        } else {
+            (bounded(a, "candidates", 50, 1, 4096)?, bounded(a, "limit", 10, 1, 100)?)
+        };
+        let limit = limit as usize;
         let mut branches = Vec::new();
         if mode != "lexical" {
             let vector = self.vector(c, a)?;
@@ -725,6 +777,31 @@ impl Adapter {
                 .then_with(|| a["id"].as_i64().cmp(&b["id"].as_i64()))
         });
         let union = ordered.len();
+        if let (Some(config), Some(query)) = (cascade, query) {
+            ordered.truncate(25);
+            let shortlist = ordered.len();
+            let mut input = Vec::with_capacity(shortlist);
+            let sql = format!("select source_id,substr(coalesce({},''),1,512),substr(coalesce(body,''),1,2048) from \"{}\" where id=:id and id in ({})",
+                identifier(&config.title_column)?, c.documents, c.eligible());
+            let mut statement = self.db.prepare(&sql)?;
+            for row in &mut ordered {
+                let (source, title, body): (Option<String>, String, String) = statement.query_row(
+                    named_params! {":id":row["id"].as_i64(),":tenant":c.tenant,":as_of":c.as_of},
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                let mut candidate = row.clone();
+                candidate["title"] = json!(title);
+                candidate["body"] = json!(body);
+                input.push(candidate);
+                row["source_id"] = json!(source);
+            }
+            *pending = Some(json!({"query":query, "candidates":input}));
+            return Ok(json!({"rows":ordered,"mode":mode,"requested":limit,"candidate_union":union,
+                "candidates_requested":cap,"branches":info,"approximation":false,
+                "completeness_domain":"bounded_candidate_union","score":"minilm_logit_higher_is_better",
+                "dense_strategy":"exhaustive_scalar_l2","tie_policy":"score desc,id asc; branch score asc,id asc",
+                "preset":"cascade15","shortlist_count":shortlist}));
+        }
         ordered.truncate(limit);
         for row in &mut ordered {
             let source = self.rows(

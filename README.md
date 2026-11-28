@@ -33,7 +33,7 @@ python3 scripts/bootstrap.py dev --output /tmp/sqlite-vec-dev
 Or run C unit tests directly:
 
 ```sh
-make test-unit
+just test-unit
 ```
 
 ### 2. SQL Example (`vec0` + HNSW + RRF Hybrid)
@@ -78,7 +78,7 @@ cargo run --manifest-path engine/Cargo.toml -p vecsearch-server --   export-snap
 
 ### 4. Hybrid Extension (`vec0` + `lance0`)
 
-Requires Rust and `protoc`. `make hybrid` builds `dist/vec0_lance`, letting `vec0`, `lance0`, and ordinary SQLite tables share one database and transaction:
+Requires Rust and `protoc`. `just hybrid` builds `dist/vec0_lance`, letting `vec0`, `lance0`, and ordinary SQLite tables share one database and transaction:
 
 ```sql
 CREATE VIRTUAL TABLE emb USING vec0(v float[768] indexed by hnsw());

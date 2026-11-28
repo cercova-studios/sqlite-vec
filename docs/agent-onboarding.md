@@ -9,6 +9,7 @@ Codex conversations is optional. Start with the route that matches your job.
 | Job | First action | Working contract |
 | --- | --- | --- |
 | Use this fork from Rust | Pin a Git dependency | [Rust binding](../bindings/rust/README.md) |
+| Use this fork from Python | Install the local package or pin a Git dependency | [Python package](../bindings/python/README.md) |
 | Use this fork's native CLI or search tools | Build a local bundle below | [Bundle guide](local-bundle.md) |
 | Fix an issue or contribute | Run the contributor bootstrap below | [Architecture](../ARCHITECTURE.md) |
 | Research a search strategy | Read the wiki and the closest experiment issue | [Reproducing experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) & [experiment issues](https://github.com/cercova-studios/sqlite-vec/issues?q=label%3Aexperiment) |
@@ -23,7 +24,7 @@ committed work. Pin the fork revision when you need its features.
 
 If Nix is already installed with `nix-command` and `flakes` enabled, the committed
 `flake.nix` and `flake.lock` provide a native contributor shell. It includes a C
-compiler, Make, Git, Python, gettext (`envsubst`), curl and unzip. It excludes the
+compiler, just, Git, Python, curl and unzip. It excludes the
 optional Rust/Lance and model toolchains. Install Nix explicitly through
 [the official installation guide](https://nix.dev/install-nix.html) if needed;
 the project bootstrap does not install it or change your system configuration.
@@ -39,7 +40,7 @@ nix develop --no-update-lock-file --command python3 scripts/bootstrap.py dev --o
 
 Run the vendor command only when this checkout has no vendor inputs. Use a fresh
 output directory for each bootstrap attempt. For interactive work, run
-`nix develop --no-update-lock-file`; ordinary Make commands remain available.
+`nix develop --no-update-lock-file`; run `just` to list the available recipes.
 If experimental features are disabled, pass
 `--extra-experimental-features 'nix-command flakes'` to `nix` for the command
 instead of editing global configuration. First entry may download toolchains;
@@ -51,19 +52,16 @@ declared platform before runtime checks. The stable 26.05 pin includes Intel
 macOS; later Nixpkgs releases can change platform support.
 
 This pins the development tools, not all build inputs or measurements. SQLite
-vendor inputs still come from the explicit setup below, and Make keeps its host
+vendor inputs still come from the explicit setup below, and native builds use host
 SIMD selection. A development shell is not an isolation boundary. Work in a
 separate checkout when another contributor has dirty sources. The environment
 does not install Python test packages or replace profile-specific regressions.
 
 ### Existing host tools
 
-The automated path supports macOS and Linux. It needs Python 3.9+ (standard library
-only), Git, Make and a C
-compiler available as `cc`. A fresh checkout also needs `envsubst` (gettext) to
-generate `sqlite-vec.h`. Fetching missing SQLite vendor inputs requires Bash,
-curl, unzip and working HTTPS certificate trust. Rust, models and a server are
-unnecessary for C-core work.
+The automated path supports macOS and Linux. It needs Python 3.9+ (standard
+library only), Git, just and a C compiler available as `cc`. Fetching SQLite
+vendor inputs requires Bash, curl, unzip and HTTPS certificate trust.
 
 1. Clone the development branch into a new directory. Check its current status
    in the wiki before choosing work; create your own branch before editing.
@@ -99,57 +97,46 @@ unnecessary for C-core work.
    ```
 
    Success reports C unit, exact vector KNN and FTS5 smoke checks. The bootstrap
-   enables FTS5 and uses Make's host SIMD settings. It writes build outputs and
-   `bootstrap.log` into the selected directory; Make may generate the ignored
-   root header. Each Make invocation has a 600-second timeout; the smoke query
-   has 30 seconds. These checks establish a starting environment, not a complete
-   regression pass. Output paths accept ASCII letters, digits, `/`, `.`, `_` and
-   `-` because Make interprets target names. Existing destinations are rejected.
+   enables FTS5 and uses the native build's host SIMD settings. It writes
+   artifacts and `bootstrap.log` into the new output directory. It may generate
+   the ignored root header. The build has a 600-second timeout and the smoke
+   query has 30 seconds. Existing destinations are rejected.
 
    Record `git rev-parse HEAD` and `git status --short` for source provenance.
-   Native `vec_debug()`'s `Commit` label comes from the last change to `VERSION`
-   in the Make header recipe; it may precede checkout HEAD. Working-tree edits
-   are included in this contributor build. A bundle instead records its compiled
-   revision and input hashes in `manifest.json`.
+   The native `vec_debug()` commit label identifies the last committed change
+   to `VERSION`. Contributor builds include working-tree edits. A bundle records
+   its compiled revision and input hashes in `manifest.json`.
 
-After a failure, read the full reported log, fix the cause and choose a fresh
-output directory. Completed outputs are retained. For incremental C work, reuse
-the successful directory directly:
+After a failure, read the log, fix the cause and choose a fresh output directory.
+For incremental C work, reuse a successful directory:
 
 ```sh
-CFLAGS=-DSQLITE_ENABLE_FTS5 make prefix=/tmp/sqlite-vec-dev loadable cli test-unit
+CFLAGS=-DSQLITE_ENABLE_FTS5 just prefix=/tmp/sqlite-vec-dev loadable cli test-unit
 ```
 
-The CLI is reused when its source/header inputs are unchanged; `test-unit` still
-compiles and runs. Use a fresh output directory when changing the compiler,
-`CFLAGS` or feature profile, because Make does not track command-argument changes.
+The build reuses artifacts whose inputs are unchanged. The `test-unit` recipe
+always compiles and runs its assertions. Use a fresh output directory when
+changing the compiler, `CFLAGS` or feature profile.
 
-This direct Make command is also the native build/check route when Python is
-unavailable, after vendor files and `envsubst` are installed. Make creates the
-output directory. It prints build/test output directly and does not produce the
-bootstrap's JSON result, retained log or timeout handling. Set `CFLAGS` in the
-environment as shown so Make can append its host SIMD flags.
-
-For Python regressions, install `uv` explicitly and follow the repository's
-`tests/pyproject.toml` (Python 3.12+). The native suite expects `dist/vec0`, so build
-that location before running it. Some tests require experimental or hybrid builds;
-record skips and run the profile relevant to your change.
-
-```sh
-make loadable
-uv run --managed-python --project tests pytest -q tests/test-*.py
-```
+For Python regressions, install `uv` and follow `tests/pyproject.toml` (Python
+3.12+). Run `just test-loadable` to build `dist/vec0` and run the suite. Some tests
+require experimental or hybrid builds. Record skips and run the relevant profile.
 
 For adapter work, follow the [fixture and checks](../examples/search-lab/README.md).
-For Lance, follow its [build and transaction guide](../lance/README.md); the
-hybrid target additionally requires Rust and protoc. Use the existing
-`make test-packaging` when changing native packaging. Avoid `make install` for
-onboarding: project-local artifacts are sufficient.
+For Lance, follow the [build and transaction guide](../lance/README.md).
+The hybrid target also requires Rust and protoc. Run `just test-packaging` when
+changing native packaging, or `just test-python-packaging` to verify the Python
+wheel. The wheel test uses uv and setuptools 77+.
 
 For changes to the bootstrap itself, run `python3 tests/test-bootstrap.py -v` and
 exercise the `dev` command in an isolated checkout with a fresh output directory.
 
 ## Use the fork as a dependency
+
+For a Python application, install the root [Python package](../bindings/python/README.md)
+from this checkout or a pinned fork revision. It uses the application's SQLite
+runtime and includes this fork's C features. The guide covers local `uv` setup,
+per-connection loading and wheel builds.
 
 For a Rust application, use the committed [Cargo package](../bindings/rust/README.md)
 as a revision-pinned Git dependency with the application's own SQLite runtime.
