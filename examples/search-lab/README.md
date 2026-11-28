@@ -3,8 +3,8 @@
 Search a small SQLite corpus, expand related nodes, and fetch evidence through
 the same read-only operations in a JSON/JSONL CLI or a local stdio MCP server.
 The optional Rust binary loads this fork's native extension and bundles SQLite.
-It runs without a Python installation, model or embedding service. Python tools
-generate the fixture and run independent tests.
+Plain search runs without a Python installation, model or embedding service.
+A corpus can opt in to a local cascade command for hybrid search.
 
 For graph identity, minimum-hop behavior and reusable conformance fixtures, see
 the [graph semantics contract](graph-semantics.md).
@@ -61,7 +61,10 @@ For example, call `search` with:
 
 Results are in `structuredContent`; errors also set MCP `isError`. Stdout contains
 only MCP protocol messages. The SDK calls the shared handlers directly on the
-server's persistent SQLite connection. Calls use one serialized connection on a blocking worker. The protocol loop remains responsive to cancellation and tool discovery. MCP cancellation interrupts a running witness; queued cancellation does not interrupt another request. Stop the CLI process to cancel CLI work.
+server's persistent SQLite connection. Calls use one serialized connection on a
+blocking worker. The protocol loop remains responsive to cancellation and tool
+discovery. MCP cancellation interrupts a running witness or cascade helper.
+Queued cancellation does not interrupt another request.
 
 ## Operations and results
 
@@ -82,7 +85,7 @@ must preserve integer precision when serializing IDs.
 
 Search computes exact scalar L2 over eligible flat vectors. It ranks each branch
 by score ascending, then ID, **before** its candidate limit. This also resolves
-equal-distance cutoff ties. Every mode reports RRF with constant 60 over its active
+equal-distance cutoff ties. Plain search reports RRF with constant 60 over its active
 branches; higher RRF is better. Lower L2 and lower BM25 are better. Missing branch
 ranks/distances are JSON null. Final order is RRF descending, then ID ascending.
 This exact scan deliberately trades ANN speed for deterministic behavior on the
@@ -95,6 +98,66 @@ allowance; it does not prove exhaustion. Exact distances and `approximation:fals
 do not establish semantic relevance or exhaustive lexical/hybrid recall. Traversal
 computes `total_reachable` before applying its output row limit. The envelope
 records the operation, scope, elapsed handler time and termination reason.
+
+## Opt in to cascade15
+
+Add a `cascade` object to a trusted corpus configuration. Set `title_column` to
+a text column in the documents table. The local MiniLM helper expects the
+document `body` as the description, unit-normalized L2 vectors and the standard
+FTS5 BM25 ranking. The caller supplies the query vector from the same embedding
+space or an eligible `embedding_id`.
+
+```json
+{
+  "title_column": "title",
+  "command": ["/path/to/venv/bin/python", "-I", "/path/to/minilm_cascade.py", "--serve", "/path/to/minilm"],
+  "persistent": true
+}
+```
+
+The first command argument is an absolute executable path. Configure the helper
+with Python 3.12 and `numpy==2.4.4`, `onnxruntime==1.24.4`, and
+`tokenizers==0.22.2`. The model directory holds `model.onnx` from `onnx/model.onnx`
+and `tokenizer.json`. The helper checks their hashes and runs inference locally
+on the CPU. With `persistent: true` and `--serve`, the first nonempty cascade
+request for each corpus starts one helper and loads MiniLM. Later requests reuse
+that process and session. [Pinned MiniLM files](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/tree/a09144355adeed5f58c8ed011d209bf8ee5a1fec)
+
+Select `preset: "cascade15"` in the existing `search` operation. Keep the FTS5
+expression in `text` and supply the natural-language query in `rerank_query`.
+Use `preset: "rrf"` or omit `preset` for plain RRF, including scoped searches.
+`describe` advertises `search_presets` when the corpus configures a cascade.
+
+```json
+{"op":"search","corpus":"demo","args":{"preset":"cascade15","text":"deploy","rerank_query":"How do I deploy safely?","vector":[1,0],"limit":10}}
+```
+
+Cascade search ranks up to 25 eligible candidates per branch and keeps the first
+25 of the fused list. The helper uses the WANDS-fitted linear ranker on that
+list and scores its top 15 with MiniLM. `candidates` defaults to 25 and accepts
+only 25 for this preset. `limit` defaults to 10 and accepts 1 through 15.
+Results expose the original `rrf_score`, the MiniLM `score`, `shortlist_count`,
+and `reranked_count`. Ranks, scores, and source references come from the scoped
+SQLite snapshot. The adapter ends the read transaction before calling the helper.
+
+A trusted replacement command takes one JSON object on stdin with `query` and
+RRF-ordered `candidates`. Each candidate has the existing search score and branch
+fields plus `title` and `body`, clipped to 512 and 2,048 characters. Return a JSON
+array of `{id, score}` objects for the linear top 15, or all candidates when fewer
+than 15 qualify. Scores must be finite. The adapter validates unique shortlist IDs,
+sorts scores descending with ID as the tie-breaker, and applies the result limit.
+An empty shortlist returns zero rows without starting the helper.
+
+In persistent mode the command reads one JSON line per request and writes one
+flushed JSON line per response. Omit `persistent` and `--serve` to run a
+one-shot command as before. Each request has a 15-second helper deadline and a
+4 KiB response limit. An error or MCP cancellation ends the persistent helper.
+The next nonempty cascade starts a fresh helper. Normal adapter shutdown reaps
+persistent helpers. The adapter serializes calls while the helper runs.
+
+The adapter discards helper stderr. To inspect model errors, run the configured
+command directly with a fixture input. Keep helper processes under the adapter's
+lifetime by using a command that does not launch detached child processes.
 
 ## Configure a corpus
 
