@@ -1,0 +1,69 @@
+engine/crates/vecsearch-server/src/http_api.rs
+  s_f37af6206dc185::t_6f96af0147224a 105-111
+  s_f37af6206dc185::t_2003092b1c3a66 246-265,267
+  s_f37af6206dc185::t_98ad84aee838ed 266,268-271
+engine/crates/vecsearch-core/tests/sharding.rs
+  s_f37af6206dc185::t_64757ece106284 5-62,64
+  s_f37af6206dc185::t_87245b2f7e5b19 63,65-75
+engine/crates/vecsearch-core/src/engine.rs
+  s_f37af6206dc185::t_8fd3ca99b0d1a9 4,11,36-44,49,96,104-114,278-289
+  s_f37af6206dc185::t_232ab2a6852ba8 290
+ARCHITECTURE.md
+  s_f37af6206dc185::t_793a517d01a04f 186-208
+engine/crates/vecsearch-core/src/router.rs
+  s_f37af6206dc185::t_36b72bc6936e60 742-749,753,814
+  s_c31cf770796e5e::t_f71a00664ea271 741
+engine/crates/vecsearch-core/src/transport.rs
+  s_f37af6206dc185::t_36b72bc6936e60 38-47
+engine/crates/vecsearch-core/src/tiering.rs
+  s_f37af6206dc185::t_afdf572ff53f1a 16,23-29,98-102,106,487,498-511,518,522,524
+  s_f37af6206dc185::t_e68c8416ad9410 603,629,633
+  s_f37af6206dc185::t_7467e788a220aa 91-97,103-105,488-497,519-521
+engine/crates/vecsearch-server/src/main.rs
+  s_f37af6206dc185::t_6f96af0147224a 19,596-600
+engine/crates/vecsearch-core/src/shard.rs
+  s_f37af6206dc185::t_4c5e056fa6a77e 1502
+  s_f37af6206dc185::t_82827384848d46 1835
+  s_f37af6206dc185::t_c60ad9c37b262b 2661-2670,2975
+  s_f37af6206dc185::t_1a2b9ff94a8de3 187,269,278
+  s_f37af6206dc185::t_a7dc99349ab55c 1949
+  s_f37af6206dc185::t_f37953fb83938e 1537
+  s_f37af6206dc185::t_4e18e0c8e45a36 1592
+  s_f37af6206dc185::t_4b994530adb59e 1557
+  s_f37af6206dc185::t_278b8c9417d312 1578
+  s_f37af6206dc185::t_604fcb3e30e916 1613
+  s_f37af6206dc185::t_7371b1e47b8ce5 1500
+  s_f37af6206dc185::t_e29401fffc9796 1509
+  s_f37af6206dc185::t_dce34fe68ac2ec 1994
+  s_f37af6206dc185::t_9508d2c63311d3 63-68
+  s_f37af6206dc185::t_fcd51909f1e6b5 1521
+  s_f37af6206dc185::t_2dac20b9791669 1823
+  s_f37af6206dc185::t_0adc4bc1d64be1 2002
+  s_f37af6206dc185::t_9c93efccf9bf46 4
+  s_f37af6206dc185::t_0f3d9e3eeb3e89 1399
+  s_f37af6206dc185::t_ca12004e7e248d 2003,2040,2048,3014-3023
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e885497413d1e0ac17f991bc7c6a0e6e91973d79",
+  "prompts": {},
+  "sessions": {
+    "s_c31cf770796e5e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a223fe-447a-7612-bf0b-72385fa971a5",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_f37af6206dc185": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a21b5b-1b12-77d1-961b-253083ef907e",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
