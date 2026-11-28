@@ -1,182 +1,117 @@
-# `sqlite-vec`
+# `sqlite-vec` (`cercova-studios` fork)
 
-[![](https://dcbadge.vercel.app/api/server/VCtQ8cGhUs)](https://discord.gg/Ve7WeCJFXk)
+A personal fork of [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) extending the dependency-free C vector extension into a **SQLite-first local datastore and hybrid search engine** — with native ANN indexes, bounded graph traversal, optional Lance storage, a multi-shard Rust search engine, and a zero-bundler WebAssembly browser search worker.
 
-An extremely small, "fast enough" vector search SQLite extension that runs
-anywhere! A successor to [`sqlite-vss`](https://github.com/asg017/sqlite-vss)
+> [!NOTE]
+> Upstream registry packages (`pip install sqlite-vec`, `cargo add sqlite-vec`, `npm install sqlite-vec`) do **not** include this fork's features. Pin a revision of `cercova-studios/sqlite-vec` or build a local bundle instead.
 
-<!-- deno-fmt-ignore-start -->
+## What's in This Fork
 
-> [!IMPORTANT]
-> _`sqlite-vec` is a pre-v1, so expect breaking changes!_
+| Layer | Location | Highlights |
+| --- | --- | --- |
+| **Native C core** | `sqlite-vec.c`, `sqlite-vec-*.c` | Pure C, **SQLite-only dependency**. Exact flat KNN (`float32`, `int8`, `bit`), native **HNSW**, **DiskANN**, experimental **IVF**, binary/int8 **rescore**, sparse vectors, zone-map metadata pruning, bounded graph BFS/witnesses, `vec_rrf()`, and Storage Provider ABI v3. |
+| **Rust search engine** | `engine/` | Modular workspace (`vecsearch-dsl`, `vecsearch-query`, `vecsearch-core`, `vecsearch-server`, `vecsearch-wasm`): hash/tenant/time sharding, FTS5 + vector hybrid search, hot/cold `.vseg` tiering, Session undo, ES/OS HTTP REST, CLI, stdio MCP, and immutable snapshot export. |
+| **Browser WASM worker** | `engine/crates/vecsearch-wasm/` | Zero-bundler `wasm32-unknown-unknown` worker (~145 KiB gzipped) with split text/vector snapshots, int8 quantization, coordinated disjunctive BM25 + SymSpell fuzzy search, per-field boosts, and UTF-16 highlight snippets. |
+| **Hybrid Lance storage** | `lance/` | Optional `dist/vec0_lance` build adding `lance0` virtual tables for vectors and large blobs backed by [Lance](https://lancedb.github.io/lance/) inside SQLite transactions. |
+| **Bindings & bundles** | `bindings/{rust,python}/`, `scripts/` | Self-contained Cargo package (with vendored amalgamation), Python package, and relocatable project-local bundles (`scripts/local_bundle.py`). |
 
-<!-- deno-fmt-ignore-end -->
+## Quick Start
 
-- Store and query float, int8, and binary vectors in `vec0` virtual tables
-- Written in pure C, no dependencies, runs anywhere SQLite runs
-  (Linux/MacOS/Windows, in the browser with WASM, Raspberry Pis, etc.)
-- Store non-vector data in metadata, auxiliary, or partition key columns
+### 1. Native C Core (Contributors)
 
-<p align="center">
-  <a href="https://hacks.mozilla.org/2024/06/sponsoring-sqlite-vec-to-enable-more-powerful-local-ai-applications/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/mozilla.dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./.github/logos/mozilla.svg">
-    <img alt="Mozilla Builders logo" width=400>
-  </picture>
-  </a>
-</p>
+Check prerequisites (read-only) and run the native contributor bootstrap into a fresh directory:
 
-<p align="center">
-<i>
-<code>sqlite-vec</code> is a
-<a href="https://hacks.mozilla.org/2024/06/sponsoring-sqlite-vec-to-enable-more-powerful-local-ai-applications/">Mozilla Builders project</a>,
-with additional sponsorship from
-<a href="https://fly.io/"><img width=14px src="./.github/logos/flyio.small.ico"/> Fly.io </a>,
-<a href="https://tur.so/sqlite-vec"><img width=14px src="./.github/logos/turso.small.ico"/> Turso</a>,
-<a href="https://sqlitecloud.io/"><img width=14px src="./.github/logos/sqlitecloud.small.svg"/> SQLite Cloud</a>, and
-<a href="https://shinkai.com/"><img width=14px src="./.github/logos/shinkai.small.svg"/> Shinkai</a>.
-See <a href="#sponsors">the Sponsors section</a> for more details.
-</i>
-</p>
+```sh
+python3 scripts/bootstrap.py
+# On a fresh checkout without vendor/, fetch SQLite 3.45.3 explicitly first:
+bash scripts/vendor.sh
 
-## Installing
+python3 scripts/bootstrap.py dev --output /tmp/sqlite-vec-dev
+/tmp/sqlite-vec-dev/sqlite3 :memory: 'SELECT sqlite_version(), vec_version();'
+```
 
-For agent setup, contributions and project context, start with the
-[portable onboarding guide](docs/agent-onboarding.md).
+Or run C unit tests directly:
 
-For this fork's project-local SQLite CLI, search CLI/MCP adapter and native C
-bundle, use the [local bundle guide](docs/local-bundle.md). It pins committed
-sources and records build inputs and installed artifact hashes in a manifest.
+```sh
+python3 scripts/build_native.py --prefix /tmp/sqlite-vec-unit test-unit
+```
 
-See [Installing `sqlite-vec`](https://alexgarcia.xyz/sqlite-vec/installation.html)
-for more details.
-
-| Language       | Install                                              | More Info                                                                             |                                                                                                                                                                                                    |
-| -------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Python         | `pip install sqlite-vec`                             | [`sqlite-vec` with Python](https://alexgarcia.xyz/sqlite-vec/python.html)             | [![PyPI](https://img.shields.io/pypi/v/sqlite-vec.svg?color=blue&logo=python&logoColor=white)](https://pypi.org/project/sqlite-vec/)                                                               |
-| Node.js        | `npm install sqlite-vec`                             | [`sqlite-vec` with Node.js](https://alexgarcia.xyz/sqlite-vec/js.html)            | [![npm](https://img.shields.io/npm/v/sqlite-vec.svg?color=green&logo=nodedotjs&logoColor=white)](https://www.npmjs.com/package/sqlite-vec)                                                         |
-| Ruby           | `gem install sqlite-vec`                             | [`sqlite-vec` with Ruby](https://alexgarcia.xyz/sqlite-vec/ruby.html)                 | ![Gem](https://img.shields.io/gem/v/sqlite-vec?color=red&logo=rubygems&logoColor=white)                                                                       |
-| Go             | `go get -u github.com/asg017/sqlite-vec/bindings/go` | [`sqlite-vec` with Go](https://alexgarcia.xyz/sqlite-vec/go.html)                     | [![Go Reference](https://pkg.go.dev/badge/github.com/asg017/sqlite-vec-go-bindings/cgo.svg)](https://pkg.go.dev/github.com/asg017/asg017/sqlite-vec-go-bindings/cgo)                                              |
-| Rust           | `cargo add sqlite-vec`                               | [`sqlite-vec` with Rust](https://alexgarcia.xyz/sqlite-vec/rust.html)                 | [![Crates.io](https://img.shields.io/crates/v/sqlite-vec?logo=rust)](https://crates.io/crates/sqlite-vec)                                                                                          |
-| Datasette      | `datasette install datasette-sqlite-vec`             | [`sqlite-vec` with Datasette](https://alexgarcia.xyz/sqlite-vec/datasette.html)       | [![Datasette](https://img.shields.io/pypi/v/datasette-sqlite-vec.svg?color=B6B6D9&label=Datasette+plugin&logoColor=white&logo=python)](https://datasette.io/plugins/datasette-sqlite-vec)          |
-| rqlite         | `rqlited -extensions-path=sqlite-vec.tar.gz`         | [`sqlite-vec` with rqlite](https://alexgarcia.xyz/sqlite-vec/rqlite.html)                        | [![rqlite](https://img.shields.io/badge/rqlite-sqlite_extensions-blue)](https://rqlite.io/docs/guides/extensions/)           |
-| `sqlite-utils` | `sqlite-utils install sqlite-utils-sqlite-vec`       | [`sqlite-vec` with sqlite-utils](https://alexgarcia.xyz/sqlite-vec/sqlite-utils.html) | [![sqlite-utils](https://img.shields.io/pypi/v/sqlite-utils-sqlite-vec.svg?color=B6B6D9&label=sqlite-utils+plugin&logoColor=white&logo=python)](https://datasette.io/plugins/datasette-sqlite-vec) |
-| Github Release |                                                      |                                                                                       | ![GitHub tag (latest SemVer pre-release)](https://img.shields.io/github/v/tag/asg017/sqlite-vec?color=lightgrey&include_prereleases&label=Github+release&logo=github)                              |
-
-
-## Sample usage
+### 2. SQL Example (`vec0` + HNSW + RRF Hybrid)
 
 ```sql
-.load ./vec0
+.load ./dist/vec0
 
-create virtual table vec_examples using vec0(
-  sample_embedding float[8]
+CREATE VIRTUAL TABLE vec_docs USING vec0(
+  embedding float[768] indexed by hnsw()
 );
+CREATE VIRTUAL TABLE fts_docs USING fts5(body);
 
--- vectors can be provided as JSON or in a compact binary format
-insert into vec_examples(rowid, sample_embedding)
-  values
-    (1, '[-0.200, 0.250, 0.341, -0.211, 0.645, 0.935, -0.316, -0.924]'),
-    (2, '[0.443, -0.501, 0.355, -0.771, 0.707, -0.708, -0.185, 0.362]'),
-    (3, '[0.716, -0.927, 0.134, 0.052, -0.669, 0.793, -0.634, -0.162]'),
-    (4, '[-0.710, 0.330, 0.656, 0.041, -0.990, 0.726, 0.385, -0.958]');
-
-
--- KNN style query
-select
-  rowid,
-  distance
-from vec_examples
-where sample_embedding match '[0.890, 0.544, 0.825, 0.961, 0.358, 0.0196, 0.521, 0.175]'
-order by distance
-limit 2;
-/*
-┌───────┬──────────────────┐
-│ rowid │     distance     │
-├───────┼──────────────────┤
-│ 2     │ 2.38687372207642 │
-│ 1     │ 2.38978505134583 │
-└───────┴──────────────────┘
-*/
+WITH knn AS (
+  SELECT rowid, row_number() OVER (ORDER BY distance) AS r
+  FROM vec_docs WHERE embedding MATCH :q_vec AND k = 50
+),
+fts AS (
+  SELECT rowid, row_number() OVER (ORDER BY rank) AS r
+  FROM fts_docs WHERE fts_docs MATCH :q_text LIMIT 50
+)
+SELECT coalesce(knn.rowid, fts.rowid) AS rowid,
+       vec_rrf(knn.r, fts.r) AS score
+FROM knn FULL OUTER JOIN fts ON knn.rowid = fts.rowid
+ORDER BY score DESC
+LIMIT 10;
 ```
 
-## Hybrid extension: vectors and blobs in Lance
+See the [Hybrid Search Guide](https://github.com/cercova-studios/sqlite-vec/wiki/Hybrid-Search-Guide) on the wiki for scoped eligibility filtering with `EXISTS` and `rowid IN`.
 
-`make hybrid` builds `dist/vec0_lance`, one library with everything above plus `lance0`, a virtual table that stores vectors and large blobs (images, audio, documents) in a [Lance](https://lancedb.github.io/lance/) dataset. `vec0`, `lance0` and ordinary tables share one database, one SQL statement and one transaction:
+### 3. Rust Engine & Browser WASM Worker
+
+```sh
+# Run the Rust workspace test suite (offline)
+cargo test --manifest-path engine/Cargo.toml --offline
+
+# Build the size-optimized zero-bundler WASM browser worker (~145 KiB gzip)
+cargo build --manifest-path engine/Cargo.toml -p vecsearch-wasm \
+  --target wasm32-unknown-unknown --profile wasm-release --offline
+
+# Export a split text + int8 vector snapshot for browser search
+cargo run --manifest-path engine/Cargo.toml -p vecsearch-server -- \
+  export-snapshot <index> --fields kind,title,url,passage \
+  --out site.vsnap --vectors-out site-vec.vvec --quantize int8
+```
+
+### 4. Hybrid Extension (`vec0` + `lance0`)
+
+Requires Rust and `protoc`. `just hybrid` builds `dist/vec0_lance`, letting `vec0`, `lance0`, and ordinary SQLite tables share one database and transaction:
 
 ```sql
-create virtual table emb using vec0(v float[768] indexed by hnsw());
-create virtual table docs using lance0('/data/docs.lance', 768);
+CREATE VIRTUAL TABLE emb USING vec0(v float[768] indexed by hnsw());
+CREATE VIRTUAL TABLE docs USING lance0('/data/docs.lance', 768);
 
-select d.rowid, length(d.payload), e.distance
-from emb e join docs d on d.rowid = e.rowid
-where e.v match :query and e.k = 10;
+SELECT d.rowid, length(d.payload), e.distance
+FROM emb e JOIN docs d ON d.rowid = e.rowid
+WHERE e.v MATCH :query AND e.k = 10;
 ```
 
-It needs Rust and `protoc` to build. See [`lance/README.md`](./lance/README.md).
+See [lance/README.md](lance/README.md) for build and transaction details.
 
-## Sponsors
+### 5. Consuming the Fork
 
-Development of `sqlite-vec` is supported by multiple generous sponsors! Mozilla
-is the main sponsor through the new Builders project.
-<p align="center">
-  <a href="https://hacks.mozilla.org/2024/06/sponsoring-sqlite-vec-to-enable-more-powerful-local-ai-applications/">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/mozilla.dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./.github/logos/mozilla.svg">
-    <img alt="Mozilla Builders logo" width=400>
-  </picture>
-  </a>
-</p>
+- **Rust:** Pin this fork as a Git dependency — see [bindings/rust/README.md](bindings/rust/README.md).
+- **Python:** Install locally or from a pinned Git revision — see [bindings/python/README.md](bindings/python/README.md).
+- **Standalone CLI / MCP bundle:** Build a relocatable bundle from committed `HEAD` — see [docs/local-bundle.md](docs/local-bundle.md).
 
-`sqlite-vec` is also sponsored by the following companies:
+## Documentation, Experiments & Hygiene
 
-<a href="https://fly.io/">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/flyio.dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./.github/logos/flyio.svg">
-  <img alt="Fly.io logo" src="./.github/logos/flyio.svg" width="48%">
-</picture>
-</a>
+This repository keeps **code and contributor instructions only**:
 
-<a href="https://tur.so/sqlite-vec">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/turso.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./.github/logos/turso.svg">
-  <img alt="Turso logo" src="./.github/logos/turso.svg" width="48%">
-</picture>
-</a>
+| Resource | Purpose |
+| --- | --- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | Internal C/Rust/Lance boundaries, shadow tables, and build contracts |
+| [AGENTS.md](AGENTS.md) & [docs/agent-onboarding.md](docs/agent-onboarding.md) | Contributor setup, verification routes, and project skills (`.agents/skills/`) |
+| [Project Wiki](https://github.com/cercova-studios/sqlite-vec/wiki) | Design rationales (`Technical-Decisions`), [Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap), [Development Handoff Archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive), and [Reproducing Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) |
+| [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) (`gh issue artifact`) | Tracked experiments (`label:experiment`), fuzzing/bug queues (`label:bug`, `label:fuzzing`), and roadmap slices (`label:roadmap`) using `.github/ISSUE_TEMPLATE/` |
+| [experiments/](experiments/README.md) | Consolidated reusable micro-benchmarks (`experiments/micro/`) — no committed result dumps |
 
-<a href="https://sqlitecloud.io/">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/sqlitecloud.dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./.github/logos/sqlitecloud.svg">
-  <img alt="SQLite Cloud logo" src="./.github/logos/flyio.svg" width="48%">
-</picture>
-</a>
+## Upstream & License
 
-<a href="https://shinkai.com">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./.github/logos/shinkai.dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="./.github/logos/shinkai.svg">
-
-  <img alt="Shinkai logo" src="./.github/logos/shinkai.svg" width="48%">
-</picture>
-</a>
-
-As well as multiple individual supporters on
-[Github sponsors](https://github.com/sponsors/asg017/)!
-
-If your company interested in sponsoring `sqlite-vec` development, send me an
-email to get more info: https://alexgarcia.xyz
-
-## See Also
-
-- [**`sqlite-ecosystem`**](https://github.com/asg017/sqlite-ecosystem), Maybe
-  more 3rd party SQLite extensions I've developed
-- [**`sqlite-rembed`**](https://github.com/asg017/sqlite-rembed), Generate text
-  embeddings from remote APIs like OpenAI/Nomic/Ollama, meant for testing and
-  SQL scripts
-- [**`sqlite-lembed`**](https://github.com/asg017/sqlite-lembed), Generate text
-  embeddings locally from embedding models in the `.gguf` format
+Forked from [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) by Alex Garcia. Dual-licensed under [Apache-2.0](LICENSE-APACHE) and [MIT](LICENSE-MIT).
