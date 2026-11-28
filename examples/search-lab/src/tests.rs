@@ -3,7 +3,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -292,9 +292,12 @@ fn bounded_witness_cancellation_releases_transaction_and_progress_hook() {
     std::fs::write(&fixture.config, config.to_string()).unwrap();
     let mut adapter = fixture.adapter();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let started = Arc::new(AtomicBool::new(false));
-    let observed = started.clone();
-    // Trace runs immediately before the native SELECT enters SQLite execution.
+    let sync = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let trace_sync = sync.clone();
+    let mut in_witness = false;
+    let mut paused = false;
+    // Pause inside native graph_witness() right as it starts scanning evidence_edges
+    // so the interrupt always lands while the read transaction and progress hook are active.
     adapter
         .db
         .trace_v2(
@@ -302,7 +305,20 @@ fn bounded_witness_cancellation_releases_transaction_and_progress_hook() {
             Some(move |event: TraceEvent<'_>| {
                 if let TraceEvent::Stmt(_, sql) = event {
                     if sql.contains("graph_witness(") {
-                        observed.store(true, Ordering::SeqCst);
+                        in_witness = true;
+                    } else if in_witness && sql.contains("\"evidence_edges\"") && !paused {
+                        paused = true;
+                        let (lock, cvar) = &*trace_sync;
+                        let mut state = lock.lock().unwrap();
+                        state.0 = true;
+                        cvar.notify_one();
+                        let (guard, timeout) = cvar
+                            .wait_timeout_while(state, Duration::from_secs(5), |s| !s.1)
+                            .unwrap();
+                        assert!(
+                            !timeout.timed_out() && guard.1,
+                            "worker did not deliver interrupt in time"
+                        );
                     }
                 }
             }),
@@ -310,15 +326,21 @@ fn bounded_witness_cancellation_releases_transaction_and_progress_hook() {
         .unwrap();
     let interrupt = adapter.interrupt_handle();
     let flag = cancelled.clone();
+    let worker_sync = sync.clone();
     let worker = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !started.load(Ordering::SeqCst) {
-            assert!(Instant::now() < deadline, "native witness never started");
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(5));
+        let (lock, cvar) = &*worker_sync;
+        let state = lock.lock().unwrap();
+        let (mut guard, timeout) = cvar
+            .wait_timeout_while(state, Duration::from_secs(5), |s| !s.0)
+            .unwrap();
+        assert!(
+            !timeout.timed_out() && guard.0,
+            "native witness never entered edge scan"
+        );
         flag.store(true, Ordering::SeqCst);
         interrupt.interrupt();
+        guard.1 = true;
+        cvar.notify_one();
     });
     let input = request(
         "witness",
@@ -326,6 +348,10 @@ fn bounded_witness_cancellation_releases_transaction_and_progress_hook() {
     );
     let result = adapter.call_cancellable(&input, cancelled);
     worker.join().unwrap();
+    adapter
+        .db
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     assert_eq!(result["error"]["code"], "cancelled", "{result}");
     assert!(adapter.db.is_autocommit());
     assert_eq!(

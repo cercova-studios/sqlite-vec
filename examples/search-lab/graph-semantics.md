@@ -135,4 +135,4 @@ The tests preserve the existing C graph code and A0 handlers. G1 binds one typed
 minimum-distance query to the configured corpus and its edge source; it does not
 implement a general graph language. G2 adds bounded shortest witnesses with explicit stable edge IDs, native cancellation and a resident byte limit for the legacy cache. The existing BFS result semantics remain unchanged.
 Detailed validation belongs in the
-[current verification receipt](experiments/2026-10-27-rust-port/VALIDATION.md).
+[current verification receipt](https://github.com/cercova-studios/sqlite-vec/issues/28).

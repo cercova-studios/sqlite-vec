@@ -253,7 +253,7 @@ Tests run the complete journey through real CLI and MCP subprocesses and compare
 against independent direct SQL, including scalar distances, window-ranked RRF and
 recursive minimum-hop reachability. Rust unit tests exercise the connection's
 read-only layers, cache invalidation, failed-operation rollback and WAL snapshots.
-[Recorded measurements and validation](experiments/2026-10-27-rust-port/VALIDATION.md)
+[Recorded measurements and validation](https://github.com/cercova-studios/sqlite-vec/issues/28)
 describe the tested environment and remaining gaps. They do not claim an agent
 task-success or production performance benefit.
 
