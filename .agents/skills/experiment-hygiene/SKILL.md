@@ -13,6 +13,7 @@ recovery. This skill grants no deletion or publication authority.
 
 <quick_start>
 Run from the repository root. Read [project instructions](../../../AGENTS.md),
+[experiments/README.md](../../../experiments/README.md),
 the [architecture's experiment archive policy](../../../ARCHITECTURE.md#experiment-archive)
 and the [wiki experiment index](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments).
 Inspect `git status --short` before work. First produce an explicit keep/remove
@@ -28,8 +29,10 @@ and attach written protocols, reports, and receipts using
 `gh issue artifact create <issue> <file>#<name>`. Artifact names after `#` must
 start and end with a letter or number and contain only letters, numbers, spaces,
 periods, hyphens, and underscores (replace `/` with `-` and strip parentheses).
-Use separate ignored scratch space for datasets, databases, environments, builds
-and raw outputs rather than committing experiment files into the codebase.
+Keep only reusable benchmark harnesses under `experiments/` (never recreate
+legacy `benchmarks/` or `benchmarks-ann/` directories, and never commit dated
+markdown reports into `experiments/`). Use separate ignored scratch space for
+datasets, databases, environments, builds and raw outputs.
 Record source/input hashes, tool versions, seeds and exact commands as you go.
 Obtain authorization for paid calls, downloads, external writes and data access
 when required; do not discover credentials or publish private material.

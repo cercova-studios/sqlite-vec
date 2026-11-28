@@ -51,7 +51,9 @@ behavior, prototypes, negative results and planned work. Wiki publication, remot
 writes, important-data migrations and destructive operations require authorization;
 guidance and suggested commands do not grant it.
 
-Keep the codebase focused on code and contributor instructions. Store granular
+Keep the codebase focused on code and contributor instructions. Keep reusable
+micro-benchmarks under [experiments/](experiments/README.md) (do not recreate
+legacy `benchmarks/` or `benchmarks-ann/` directories). Store granular
 documentation, plans, and historical decisions in the
 [wiki](https://github.com/cercova-studios/sqlite-vec/wiki), and track
 experiments, protocols, receipts, and artifacts in

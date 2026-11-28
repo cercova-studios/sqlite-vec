@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Keep experiment reports, protocols, and receipts out of the git tree—attach them to this issue via:
+        Keep experiment reports, protocols, and receipts out of the git tree (only reusable benchmark harnesses belong under `experiments/`). Attach reports to this issue via:
         `gh issue artifact create <issue> REPORT.md#REPORT.md PROTOCOL.md#PROTOCOL.md`
         (Artifact names must match `[A-Za-z0-9][A-Za-z0-9 ._-]*[A-Za-z0-9]`; no `/` or parentheses.)
 

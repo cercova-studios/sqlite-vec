@@ -12,6 +12,7 @@ Keep this personal fork (`cercova-studios/sqlite-vec`) clean, navigable, and str
 | Content type | Destination | Rule |
 | --- | --- | --- |
 | Source code, tests, build scripts, package manifests | Repository (`cercova-studios/sqlite-vec`) | Keep C core SQLite-only (`sqlite-vec.c`, `sqlite-vec-*.c`). |
+| Reusable micro-benchmarks / benchmark harnesses | Repository (`experiments/`) | Consolidated home (replaces legacy `benchmarks/` and `benchmarks-ann/`); keep code only, no dated report dumps or datasets. |
 | Contributor setup, architecture boundaries, skills | Repository (`README.md`, `AGENTS.md`, `ARCHITECTURE.md`, `docs/`, `.agents/skills/`, component `README.md`) | Update beside code when contracts change. |
 | Granular docs, design rationales, roadmaps, handoff archives | [GitHub Wiki](https://github.com/cercova-studios/sqlite-vec/wiki) (`sqlite-vec.wiki.git`) | Never commit `HANDOFF.md`, `TODO.md`, or multi-file design logs into the repo. |
 | Experiments, benchmarks, protocols, receipts, fuzzing/bug queues | [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) + `gh issue artifact` | Attach markdown/JSON/HTML reports to the issue; link from wiki `Reproducing-Experiments`. |
@@ -55,7 +56,7 @@ Wiki edits require explicit user authorization for the current task. When author
 
 When `archgraph` MCP is available in the session, use it to prevent structural erosion before committing nontrivial edits:
 
-- **Scope:** Exclude non-core directories when measuring production health: `["benchmarks/**", "benchmarks-ann/**", "examples/**", "tests/**", "site/**", "bindings/rust/sqlite-vec.c", "**/target/**", "**/node_modules/**"]`.
+- **Scope:** Exclude non-core directories when measuring production health: `["experiments/**", "examples/**", "tests/**", "bindings/rust/sqlite-vec.c", "**/target/**", "**/node_modules/**"]`.
 - **Zero Rust cycles:** Keep `engine/` module graphs acyclic (`0` Rust SCCs). Place integration tests that depend on higher layers (e.g., `Engine`) under `crates/<name>/tests/` rather than inside lower modules like `router.rs`.
 - **Bounded complexity:** Keep new or extracted functions under `CC < 15`; decompose monolithic handlers and parsers into single-responsibility helpers.
 - **No copy-paste clones:** Consolidate repeated parsing, SQL binding, vector dispatch, and CLI rendering logic into parameterized helpers.
@@ -71,7 +72,7 @@ When `archgraph` MCP is available in the session, use it to prevent structural e
 
 ## Verification Checklist
 
-- [ ] No new granular markdown logs, `HANDOFF.md`, `TODO.md`, or `benchmarks-ann/experiments/2026-*` files staged in git.
+- [ ] No new granular markdown logs, `HANDOFF.md`, `TODO.md`, or dated experiment report trees (`experiments/2026-*`, `benchmarks/`, `benchmarks-ann/`) staged in git.
 - [ ] All experiment/bug artifacts verified with `gh issue artifact list <N>`.
 - [ ] Wiki links updated and pushed (only if authorized), with `/tmp/` wiki clone removed.
 - [ ] Only explicit task paths staged; unrelated dirty files preserved.
