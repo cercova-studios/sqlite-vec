@@ -108,12 +108,6 @@ progress:
 evidence-of:
     @{{ python }} -c 'import random; print("EVIDENCE-OF: V%05d_%05d" % tuple(random.randrange(100000) for _ in range(2)))'
 
-site-dev:
-    npm --prefix site run dev
-
-site-build:
-    npm --prefix site run build
-
 clean:
     rm -rf dist
 

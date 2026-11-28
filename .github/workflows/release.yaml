@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yaml
+      - justfile
       - sqlite-dist.toml
       - VERSION
       - setup.py
@@ -12,6 +13,8 @@ on:
       - MANIFEST.in
       - bindings/python/**
       - bindings/rust/**
+      - scripts/build_native.py
+      - scripts/build_wasm.py
       - scripts/scope_npm.py
       - scripts/vendor.sh
       - tests/python-packaging.py
@@ -203,9 +206,9 @@ jobs:
           just-version: '1.59.0'
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: "latest"
+          # SQLite 3.45.3 uses this version's WebAssembly startup hooks.
+          version: "3.1.57"
       - run: ./scripts/vendor.sh
-      - run: just header
       - run: just wasm
       - uses: actions/upload-artifact@v7
         with:

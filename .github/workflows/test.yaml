@@ -139,7 +139,7 @@ jobs:
       - uses: android-actions/setup-android@v4
       - run: |
           sdkmanager --install "ndk;27.0.12077973"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
       - env:
           CC: ${{ matrix.platforms.cc }}
         run: |
@@ -195,9 +195,8 @@ jobs:
           just-version: '1.59.0'
       - uses: mymindstorm/setup-emsdk@v16
         with:
-          version: "latest"
+          version: "3.1.57"
       - run: ./scripts/vendor.sh
-      - run: just header
       - run: just wasm
       - uses: actions/upload-artifact@v7
         with:

@@ -29,7 +29,7 @@ def main():
         extra = []
         if not windows and source.stem.startswith('rescore-'):
             extra.append('-DSQLITE_VEC_ENABLE_RESCORE')
-        if not windows and source.stem == 'rescore-quantize':
+        if not windows and source.stem in ('rescore-quantize', 'rescore-quantize-edge'):
             extra.append('-DSQLITE_VEC_TEST')
         try:
             produce(target, [*SOURCES, HEADER, SQLITE, *VENDOR_HEADERS, source, Path(__file__)],
