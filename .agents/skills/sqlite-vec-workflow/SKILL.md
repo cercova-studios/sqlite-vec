@@ -36,12 +36,10 @@ Read callers and transaction behavior before changing the implementation. Preser
 the SQLite-only C dependency boundary and existing CLI/MCP/read-only contracts.
 
 Run relevant baseline/candidate checks. The bootstrap is a starting check, not
-the full profile-specific suite. Keep reusable micro-benchmarks under
-`experiments/` (do not recreate `benchmarks/` or `benchmarks-ann/`). Record
-experiment protocols, hashes, measurements, counterexamples and limitations on
-a GitHub Issue (`label:experiment`, `.github/ISSUE_TEMPLATE/experiment.yml`)
-with documents attached via `gh issue artifact create`, rather than committing
-experiment markdown trees into the codebase; distinguish negative outcomes from
+the full profile-specific suite. Keep reusable micro-benchmarks under `experiments/`. Record experiment
+protocols, hashes, measurements, counterexamples, and limitations on a GitHub
+Issue (`label:experiment`, `.github/ISSUE_TEMPLATE/experiment.yml`) with
+documents attached via `gh issue artifact create`; distinguish negative outcomes from
 failed verification. Do not alter gates to make a result pass.
 
 ## Leave portable context

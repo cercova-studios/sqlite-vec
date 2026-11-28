@@ -6,8 +6,7 @@ Run `python3 scripts/bootstrap.py` for a read-only prerequisite report.
 
 ## Find the contract
 
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) before design or nontrivial edits. Use
-  its named sections; this document does not currently use numbered sections.
+- Read [ARCHITECTURE.md](ARCHITECTURE.md) before design or nontrivial edits.
 - Read the [wiki](https://github.com/cercova-studios/sqlite-vec/wiki) for decisions,
   rationale, research outcomes, the [roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap),
   and the [handoff archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive).
@@ -52,8 +51,7 @@ writes, important-data migrations and destructive operations require authorizati
 guidance and suggested commands do not grant it.
 
 Keep the codebase focused on code and contributor instructions. Keep reusable
-micro-benchmarks under [experiments/](experiments/README.md) (do not recreate
-legacy `benchmarks/` or `benchmarks-ann/` directories). Store granular
+micro-benchmarks under [experiments/](experiments/README.md). Store granular
 documentation, plans, and historical decisions in the
 [wiki](https://github.com/cercova-studios/sqlite-vec/wiki), and track
 experiments, protocols, receipts, and artifacts in

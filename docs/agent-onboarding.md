@@ -11,8 +11,8 @@ Codex conversations is optional. Start with the route that matches your job.
 | Use this fork from Rust | Pin a Git dependency | [Rust binding](../bindings/rust/README.md) |
 | Use this fork's native CLI or search tools | Build a local bundle below | [Bundle guide](local-bundle.md) |
 | Fix an issue or contribute | Run the contributor bootstrap below | [Architecture](../ARCHITECTURE.md) |
-| Research a search strategy | Read the wiki and the closest experiment's report | [Experiment archive](../benchmarks-ann/experiments/) |
-| Continue existing work | Read the wiki roadmap, then the relevant receipt | [Handoff](../HANDOFF.md) and [queue](../TODO.md) |
+| Research a search strategy | Read the wiki and the closest experiment issue | [Reproducing experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) & [experiment issues](https://github.com/cercova-studios/sqlite-vec/issues?q=label%3Aexperiment) |
+| Continue existing work | Read the wiki roadmap and open issues | [Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap) and [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) |
 
 The upstream registry packages listed in the README do not identify this fork's
 committed work. Pin the fork revision when you need its features.
@@ -181,9 +181,11 @@ manifests identify inputs and artifacts; hashes do not authenticate untrusted co
 
 Read [AGENTS.md](../AGENTS.md), this page and the relevant sections of
 [ARCHITECTURE.md](../ARCHITECTURE.md). Start with the
-[queue's execution order](../TODO.md#execution-order) and open follow-ups for
-current priorities. Read only the relevant heading/receipt in the long handoff;
-its older sections are history, not the current queue. Read the wiki's
+[Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap) and
+[open issues](https://github.com/cercova-studios/sqlite-vec/issues) for
+current priorities, and consult the
+[Development Handoff Archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive)
+only when tracing an earlier slice. Read the wiki's
 [architecture](https://github.com/cercova-studios/sqlite-vec/wiki/SQLite-First-Architecture),
 [decisions](https://github.com/cercova-studios/sqlite-vec/wiki/Technical-Decisions),
 [evidence](https://github.com/cercova-studios/sqlite-vec/wiki/Evidence-and-Experiments)
@@ -203,14 +205,14 @@ host APIs while preserving its transaction and single-writer model.
 | --- | --- |
 | Native core | SQLite-only C; exact vector scans and optional native indexes. [Architecture](../ARCHITECTURE.md#builds) records storage and rollback behavior. |
 | Agent retrieval | Separate Rust CLI/MCP adapter; host-selected corpus and read-only access. [Contract](../examples/search-lab/README.md) describes bounds, exact flat/L2 search and graph operations. |
-| Optional Lance | Separate hybrid build/storage provider. Read the [identity/conversion receipt](../benchmarks-ann/experiments/2026-11-10-lance-identity/README.md) before changing it. |
+| Optional Lance | Separate hybrid build/storage provider. Read the [identity/conversion receipt (Issue #21)](https://github.com/cercova-studios/sqlite-vec/issues/21) before changing it. |
 | Versioned writes | [Fresh-fixture prototype](../examples/write-prototype/README.md), separate connection and lockfile; public write tools are not enabled. |
-| Research | [Experiment archive](../benchmarks-ann/experiments/README.md) retains written protocols, results and negative outcomes. Recover historical oracles/scripts from its pinned Git snapshot; these are not all production features. |
+| Research | [Reproducing experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) and [GitHub Issues (`label:experiment`)](https://github.com/cercova-studios/sqlite-vec/issues?q=label%3Aexperiment) hold experiment protocols, results, and `gh issue artifact` attachments. |
 
 The wiki and queue carry changing priorities. Do not infer completion from a
-checkbox alone. The [Rust review](../benchmarks-ann/experiments/2026-11-07-write-history/rust-review.md)
+checkbox alone. The [Rust review (Issue #17)](https://github.com/cercova-studios/sqlite-vec/issues/17)
 has follow-up repair receipts; read those before treating an old finding as open.
-The [late-interaction experiment](../benchmarks-ann/experiments/2026-11-08-late-interaction/README.md)
+The [late-interaction experiment (Issue #19)](https://github.com/cercova-studios/sqlite-vec/issues/19)
 rejected native MaxSim for its measured configuration. Preserve negative results
 instead of reviving an approach because its report is hard to find.
 

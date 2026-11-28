@@ -3,9 +3,9 @@
 Extends the dependency-free C vector extension into a **SQLite-first local datastore and hybrid search engine** — with native ANN indexes, bounded graph traversal, optional Lance storage, a multi-shard Rust search engine, and a zero-bundler WebAssembly browser search worker.
 
 > [!NOTE]
-> Upstream registry packages (`pip install sqlite-vec`, `cargo add sqlite-vec`, `npm install sqlite-vec`) do **not** include this fork's features. Pin a revision of `cercova-studios/sqlite-vec` or build a local bundle instead.
+> Public registry packages (`pip install sqlite-vec`, `cargo add sqlite-vec`, `npm install sqlite-vec`) track upstream `asg017/sqlite-vec`. Install directly from `cercova-studios/sqlite-vec` or build a local bundle for the components below.
 
-## What's in This Fork
+## Components
 
 | Layer | Location | Highlights |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Extends the dependency-free C vector extension into a **SQLite-first local datas
 
 ## Quick Start
 
-### 1. Native C Core (Contributors)
+### 1. Native C Core
 
 Check prerequisites (read-only) and run the native contributor bootstrap into a fresh directory:
 
@@ -33,7 +33,7 @@ python3 scripts/bootstrap.py dev --output /tmp/sqlite-vec-dev
 Or run C unit tests directly:
 
 ```sh
-python3 scripts/build_native.py --prefix /tmp/sqlite-vec-unit test-unit
+make test-unit
 ```
 
 ### 2. SQL Example (`vec0` + HNSW + RRF Hybrid)
@@ -70,18 +70,15 @@ See the [Hybrid Search Guide](https://github.com/cercova-studios/sqlite-vec/wiki
 cargo test --manifest-path engine/Cargo.toml --offline
 
 # Build the size-optimized zero-bundler WASM browser worker (~145 KiB gzip)
-cargo build --manifest-path engine/Cargo.toml -p vecsearch-wasm \
-  --target wasm32-unknown-unknown --profile wasm-release --offline
+cargo build --manifest-path engine/Cargo.toml -p vecsearch-wasm   --target wasm32-unknown-unknown --profile wasm-release --offline
 
 # Export a split text + int8 vector snapshot for browser search
-cargo run --manifest-path engine/Cargo.toml -p vecsearch-server -- \
-  export-snapshot <index> --fields kind,title,url,passage \
-  --out site.vsnap --vectors-out site-vec.vvec --quantize int8
+cargo run --manifest-path engine/Cargo.toml -p vecsearch-server --   export-snapshot <index> --fields kind,title,url,passage   --out site.vsnap --vectors-out site-vec.vvec --quantize int8
 ```
 
 ### 4. Hybrid Extension (`vec0` + `lance0`)
 
-Requires Rust and `protoc`. `just hybrid` builds `dist/vec0_lance`, letting `vec0`, `lance0`, and ordinary SQLite tables share one database and transaction:
+Requires Rust and `protoc`. `make hybrid` builds `dist/vec0_lance`, letting `vec0`, `lance0`, and ordinary SQLite tables share one database and transaction:
 
 ```sql
 CREATE VIRTUAL TABLE emb USING vec0(v float[768] indexed by hnsw());
@@ -94,24 +91,22 @@ WHERE e.v MATCH :query AND e.k = 10;
 
 See [lance/README.md](lance/README.md) for build and transaction details.
 
-### 5. Consuming the Fork
+### 5. Installation & Packaging
 
-- **Rust:** Pin this fork as a Git dependency — see [bindings/rust/README.md](bindings/rust/README.md).
-- **Python:** Install locally or from a pinned Git revision — see [bindings/python/README.md](bindings/python/README.md).
+- **Rust:** Pin `cercova-studios/sqlite-vec` as a Git dependency — see [bindings/rust/README.md](bindings/rust/README.md).
+- **Python:** Install from Artifact Registry, a wheel, or a pinned Git revision — see [bindings/python/README.md](bindings/python/README.md).
 - **Standalone CLI / MCP bundle:** Build a relocatable bundle from committed `HEAD` — see [docs/local-bundle.md](docs/local-bundle.md).
 
-## Documentation, Experiments & Hygiene
-
-This repository keeps **code and contributor instructions only**:
+## Documentation & Tracking
 
 | Resource | Purpose |
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Internal C/Rust/Lance boundaries, shadow tables, and build contracts |
 | [AGENTS.md](AGENTS.md) & [docs/agent-onboarding.md](docs/agent-onboarding.md) | Contributor setup, verification routes, and project skills (`.agents/skills/`) |
 | [Project Wiki](https://github.com/cercova-studios/sqlite-vec/wiki) | Design rationales (`Technical-Decisions`), [Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap), [Development Handoff Archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive), and [Reproducing Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) |
-| [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) (`gh issue artifact`) | Tracked experiments (`label:experiment`), fuzzing/bug queues (`label:bug`, `label:fuzzing`), and roadmap slices (`label:roadmap`) using `.github/ISSUE_TEMPLATE/` |
-| [experiments/](experiments/README.md) | Consolidated reusable micro-benchmarks (`experiments/micro/`) — no committed result dumps |
+| [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) (`gh issue artifact`) | Tracked experiments (`label:experiment`), bug/fuzzing queues (`label:bug`, `label:fuzzing`), and roadmap slices (`label:roadmap`) using `.github/ISSUE_TEMPLATE/` |
+| [experiments/](experiments/README.md) | Reusable micro-benchmarks (`experiments/micro/`) |
 
-## Upstream & License
+## License
 
-Forked from [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) by Alex Garcia. Dual-licensed under [Apache-2.0](LICENSE-APACHE) and [MIT](LICENSE-MIT).
+Dual-licensed under [Apache-2.0](LICENSE-APACHE) and [MIT](LICENSE-MIT). Derived from [`asg017/sqlite-vec`](https://github.com/asg017/sqlite-vec) by Alex Garcia.

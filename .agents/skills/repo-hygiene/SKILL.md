@@ -5,14 +5,14 @@ description: Enforce sqlite-vec fork repository hygiene: keep only code and cont
 
 # Repository Hygiene for `sqlite-vec`
 
-Keep this personal fork (`cercova-studios/sqlite-vec`) clean, navigable, and structurally sound. Every file committed to the codebase must be source code, tests, build/packaging configuration, or concise contributor instructions.
+Keep `cercova-studios/sqlite-vec` clean, navigable, and structurally sound. Every file committed to the codebase must be source code, tests, build/packaging configuration, or concise contributor instructions.
 
 ## 1. Where Every Artifact Belongs
 
 | Content type | Destination | Rule |
 | --- | --- | --- |
 | Source code, tests, build scripts, package manifests | Repository (`cercova-studios/sqlite-vec`) | Keep C core SQLite-only (`sqlite-vec.c`, `sqlite-vec-*.c`). |
-| Reusable micro-benchmarks / benchmark harnesses | Repository (`experiments/`) | Consolidated home (replaces legacy `benchmarks/` and `benchmarks-ann/`); keep code only, no dated report dumps or datasets. |
+| Reusable micro-benchmarks / benchmark harnesses | Repository (`experiments/`) | Keep runnable benchmark code only; put reports in GitHub Issues and datasets in ignored scratch. |
 | Contributor setup, architecture boundaries, skills | Repository (`README.md`, `AGENTS.md`, `ARCHITECTURE.md`, `docs/`, `.agents/skills/`, component `README.md`) | Update beside code when contracts change. |
 | Granular docs, design rationales, roadmaps, handoff archives | [GitHub Wiki](https://github.com/cercova-studios/sqlite-vec/wiki) (`sqlite-vec.wiki.git`) | Never commit `HANDOFF.md`, `TODO.md`, or multi-file design logs into the repo. |
 | Experiments, benchmarks, protocols, receipts, fuzzing/bug queues | [GitHub Issues](https://github.com/cercova-studios/sqlite-vec/issues) + `gh issue artifact` | Attach markdown/JSON/HTML reports to the issue; link from wiki `Reproducing-Experiments`. |
@@ -72,7 +72,7 @@ When `archgraph` MCP is available in the session, use it to prevent structural e
 
 ## Verification Checklist
 
-- [ ] No new granular markdown logs, `HANDOFF.md`, `TODO.md`, or dated experiment report trees (`experiments/2026-*`, `benchmarks/`, `benchmarks-ann/`) staged in git.
+- [ ] No granular markdown logs, handoff/TODO files, or experiment report directories staged in git.
 - [ ] All experiment/bug artifacts verified with `gh issue artifact list <N>`.
 - [ ] Wiki links updated and pushed (only if authorized), with `/tmp/` wiki clone removed.
 - [ ] Only explicit task paths staged; unrelated dirty files preserved.

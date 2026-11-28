@@ -171,15 +171,14 @@ the requested candidates using original vectors (`ef >= max(128, 4*k)`). Returne
 distances remain L2; indexed neighbor selection is approximate. Small tables and
 tables without a vector index continue to scan exactly.
 
-## Experiment archive
+## Experiments & benchmarks
 
-`benchmarks-ann/experiments/README.md` indexes written reproduction instructions
-and historical results. Completed experiment directories contain Markdown only;
-scripts, lockfiles, raw measurements and generated artifacts are recovered from
-the pinned pre-cleanup Git snapshot when needed. Current tests, application
-examples and reusable benchmark tools remain in their normal source locations.
-Active experiments keep their required scratch inputs isolated until completion;
-they are excluded from completed-experiment teardown.
+Reusable micro-benchmarks live under `experiments/` (for example `experiments/micro/`).
+Experiment reports, protocols, and receipts are tracked on
+[GitHub Issues (`label:experiment`)](https://github.com/cercova-studios/sqlite-vec/issues?q=label%3Aexperiment)
+with attachments managed via `gh issue artifact`, and indexed in the wiki's
+[Reproducing-Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments)
+page. Active experiments keep their scratch inputs outside tracked source directories.
 
 ## Optional search adapter
 

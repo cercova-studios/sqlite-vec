@@ -2696,7 +2696,7 @@ def test_vec_rrf_scoped_hybrid_recipe():
         d.execute("insert into doc_scope values (?,?,?,?,?,?)", row[:6])
         d.execute("insert into vec_docs(rowid,embedding) values (?,?)", [row[0], row[6]])
         d.execute("insert into fts_docs(rowid,body) values (?, 'deploy procedure')", [row[0]])
-    # Scoped hybrid query (archived in Wiki Hybrid-Search-Guide) verified so
+    # Scoped hybrid query (see Wiki Hybrid-Search-Guide) verified so
     # eligibility and branch limits cannot drift.
     sql = """
 with eligible as materialized (
