@@ -1,0 +1,24 @@
+.agents/skills/experiment-hygiene/SKILL.md
+  h_f55e8856ec8c19 25-26
+.agents/skills/repo-hygiene/SKILL.md
+  h_f55e8856ec8c19 22
+.github/ISSUE_TEMPLATE/bug-or-fuzz.yml
+  h_f55e8856ec8c19 1-53
+.github/ISSUE_TEMPLATE/config.yml
+  h_f55e8856ec8c19 1-8
+.github/ISSUE_TEMPLATE/experiment.yml
+  h_f55e8856ec8c19 1-87
+.github/ISSUE_TEMPLATE/roadmap-slice.yml
+  h_f55e8856ec8c19 1-34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8a1c6641401f43d2ffbfb5ab4e1113e5c94f37de",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
