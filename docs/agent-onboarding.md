@@ -131,6 +131,21 @@ wheel. The wheel test uses uv and setuptools 77+.
 For changes to the bootstrap itself, run `python3 tests/test-bootstrap.py -v` and
 exercise the `dev` command in an isolated checkout with a fresh output directory.
 
+## Fuzz C core changes before pushing
+
+On Linux or macOS, use the vendored SQLite sources and LLVM Clang with the
+libFuzzer and sanitizer runtimes. If the default compiler lacks these runtimes,
+set `FUZZ_CC` to the path of a Clang that provides them.
+
+Run the local check from the repository root before pushing C core changes.
+
+```sh
+just fuzz-quick
+```
+
+The command builds the fuzz targets and gives each target a 30-second fuzzing
+budget. It exits with an error if a build or fuzz target fails.
+
 ## Use the fork as a dependency
 
 For a Python application, install the root [Python package](../bindings/python/README.md)

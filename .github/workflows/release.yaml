@@ -100,30 +100,6 @@ jobs:
           name: ext-${{ matrix.name }}
           path: dist/*
 
-  windows:
-    needs: plan
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: extractions/setup-just@v4
-        with:
-          just-version: '1.59.0'
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: ./scripts/vendor.sh
-        shell: bash
-      - run: just loadable
-        shell: bash
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ext-windows-x86_64
-          path: dist/*
-
   android:
     needs: plan
     runs-on: ubuntu-latest
@@ -253,7 +229,6 @@ jobs:
           - { name: linux-aarch64, runner: ubuntu-22.04-arm }
           - { name: macos-x86_64, runner: macos-15-intel }
           - { name: macos-aarch64, runner: macos-15 }
-          - { name: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -268,14 +243,11 @@ jobs:
           CIBW_BUILD: "cp313-*"
           CIBW_ARCHS: native
           CIBW_SKIP: "*-musllinux_*"
-          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
         run: uvx cibuildwheel==4.3.5 --output-dir wheelhouse
       - run: |
           uv venv --managed-python --python 3.13 .probe
-          python=.probe/bin/python
-          [ "$RUNNER_OS" = Windows ] && python=.probe/Scripts/python.exe
-          uv pip install --python "$python" wheelhouse/*.whl
-          "$python" -I tests/python-packaging.py --probe-installed
+          uv pip install --python .probe/bin/python wheelhouse/*.whl
+          .probe/bin/python -I tests/python-packaging.py --probe-installed
       - uses: actions/upload-artifact@v7
         with:
           name: python-${{ matrix.name }}
@@ -297,7 +269,7 @@ jobs:
           path: sdist/*.tar.gz
 
   package:
-    needs: [plan, native, windows, android, ios, wasm, cosmopolitan, python-wheels, python-sdist]
+    needs: [plan, native, android, ios, wasm, cosmopolitan, python-wheels, python-sdist]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
