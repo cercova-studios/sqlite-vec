@@ -1,0 +1,21 @@
+.github/workflows/release.yaml
+  s_ec875d0bc852d6::t_f4a173d6ff1718 249-250,272
+bindings/python/README.md
+  s_ec875d0bc852d6::t_72f9223d45205b 87-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e9c43d1a53642781862fa62d006636fdb76f87c8",
+  "prompts": {},
+  "sessions": {
+    "s_ec875d0bc852d6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a223fe-447a-7612-bf0b-72385fa971a5",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
