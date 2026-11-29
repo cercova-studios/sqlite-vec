@@ -1,0 +1,19 @@
+sqlite-vec.c
+  s_05646968f2c025::t_2810c6c4677d32 5660,7014-7036,9150-9151,9708-9709,10047-10074,10092-10095,10099,10123-10126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a7a289b471fd8cef4b3467b8c0247695330411ec",
+  "prompts": {},
+  "sessions": {
+    "s_05646968f2c025": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a1ed22-ecad-78b3-9ff2-5a8176cfed77",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
