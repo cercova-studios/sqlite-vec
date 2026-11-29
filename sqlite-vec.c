@@ -5657,6 +5657,7 @@ struct vec0_query_knn_data {
   // Array of distances of size k. Must be freed with sqlite3_free().
   f32 *distances;
   i64 current_idx;
+  int prefetched;
 };
 void vec0_query_knn_data_clear(struct vec0_query_knn_data *knn_data) {
   if (!knn_data)
@@ -7008,6 +7009,29 @@ static int vec0_distance_constraints_satisfied(f32 distance, const char *idxStr,
     }
   }
   return 1;
+}
+
+/**
+ * Return 1 if idxStr/argc contains any lower-bound distance predicate (`>` or
+ * `>=`). Storage providers whose xSearch ABI cannot enforce lower bounds before
+ * top-k selection must fall back to xScan so closer ineligible rows do not
+ * crowd out qualifying matches.
+ */
+static int vec0_has_lower_bound_distance_constraint(const char *idxStr,
+                                                    int argc) {
+  for (int i = 0; i < argc; i++) {
+    int idx = 1 + (i * 4);
+    if (idxStr[idx + 0] != VEC0_IDXSTR_KIND_KNN_DISTANCE_CONSTRAINT) {
+      continue;
+    }
+    vec0_distance_constraint_operator op =
+        (vec0_distance_constraint_operator)idxStr[idx + 1];
+    if (op == VEC0_DISTANCE_CONSTRAINT_GT ||
+        op == VEC0_DISTANCE_CONSTRAINT_GE) {
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -9123,7 +9147,8 @@ static int vec0_knn_storage(vec0_vtab *p, int col, const void *query,
     sqlite3_free(s.distances);
     return SQLITE_NOMEM;
   }
-  if (p->storage->iVersion >= 3 && p->storage->xSearch) {
+  if (p->storage->iVersion >= 3 && p->storage->xSearch &&
+      !vec0_has_lower_bound_distance_constraint(idxStr, argc)) {
     int nOut = 0;
     const i64 *aAllow = rowidsIn ? (const i64 *)rowidsIn->z : NULL;
     int nAllow = rowidsIn ? (int)rowidsIn->length : -1;
@@ -9680,17 +9705,8 @@ static int vec0Filter(sqlite3_vtab_cursor *pVtabCursor, int idxNum,
   switch(query_plan) {
     case VEC0_QUERY_PLAN_FULLSCAN:
       return vec0Filter_fullscan(p, pCur);
-    case VEC0_QUERY_PLAN_KNN: {
-      int rc = vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
-      // The result rowids are known now: let the provider fetch them at once.
-      if (rc == SQLITE_OK && p->storage && p->storage->xPrefetch && pCur->knn_data &&
-          pCur->knn_data->k_used > 0) {
-        rc = vec0_storage_error(p, p->storage->xPrefetch(p->storageHandle,
-                                                         pCur->knn_data->rowids,
-                                                         (int)pCur->knn_data->k_used));
-      }
-      return rc;
-    }
+    case VEC0_QUERY_PLAN_KNN:
+      return vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_POINT:
       return vec0Filter_point(pCur, p, argc, argv);
     default:
@@ -10028,6 +10044,34 @@ static int vec0Column_point(vec0_vtab *pVtab, vec0_cursor *pCur,
   return SQLITE_OK;
 }
 
+/**
+ * Defer storage provider batch prefetch until SQLite first requests a
+ * provider-backed column value (vector or auxiliary) from the KNN cursor.
+ * Queries selecting only rowid, distance, partition, or metadata skip it.
+ */
+static int vec0_knn_ensure_prefetched(vec0_vtab *pVtab,
+                                      struct vec0_query_knn_data *knn,
+                                      sqlite3_context *context) {
+  if (knn->prefetched || !pVtab->storage || !pVtab->storage->xPrefetch) {
+    return SQLITE_OK;
+  }
+  knn->prefetched = 1;
+  if (knn->current_idx >= knn->k_used) {
+    return SQLITE_OK;
+  }
+  int rc = vec0_storage_error(
+      pVtab, pVtab->storage->xPrefetch(pVtab->storageHandle,
+                                       knn->rowids + knn->current_idx,
+                                       (int)(knn->k_used - knn->current_idx)));
+  if (rc != SQLITE_OK) {
+    if (pVtab->base.zErrMsg) {
+      sqlite3_result_error(context, pVtab->base.zErrMsg, -1);
+    }
+    sqlite3_result_error_code(context, rc);
+  }
+  return rc;
+}
+
 static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
                           sqlite3_context *context, int i) {
   if (!pCur->knn_data) {
@@ -10045,10 +10089,14 @@ static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
     return SQLITE_OK;
   }
   else if (vec0_column_idx_is_vector(pVtab, i)) {
+    int rc = vec0_knn_ensure_prefetched(pVtab, pCur->knn_data, context);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
     void *out;
     int sz;
     int vector_idx = vec0_column_idx_to_vector_idx(pVtab, i);
-    int rc = vec0_get_vector_data(
+    rc = vec0_get_vector_data(
         pVtab, pCur->knn_data->rowids[pCur->knn_data->current_idx], vector_idx,
         &out, &sz);
     if (rc != SQLITE_OK) {
@@ -10072,6 +10120,10 @@ static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
     }
   }
   else if(vec0_column_idx_is_auxiliary(pVtab, i)) {
+    int rc = vec0_knn_ensure_prefetched(pVtab, pCur->knn_data, context);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
     int auxiliary_idx = vec0_column_idx_to_auxiliary_idx(pVtab, i);
     i64 rowid = pCur->knn_data->rowids[pCur->knn_data->current_idx];
     vec0_result_auxiliary(pVtab, context, rowid, auxiliary_idx);
