@@ -195,5 +195,40 @@
       "minimum": 128,
       "maximum": 67108864
     }
+  },
+  "query": {
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["lexical", "dense", "hybrid"], "default": "hybrid" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "vector": { "type": "array", "items": { "type": "number" }, "minItems": 1, "maxItems": 4096 },
+        "embedding_id": { "type": "integer" },
+        "candidates": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 50 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
+        "exact": { "type": "boolean", "default": true }
+      }
+    },
+    "expand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "depth": { "type": "integer", "minimum": 0, "maximum": 8, "default": 1 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+        "direction": { "type": "string", "enum": ["out"], "default": "out" },
+        "max_edges": { "type": "integer", "minimum": 1, "maximum": 20000, "default": 20000 }
+      }
+    },
+    "fetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "targets": { "type": "string", "enum": ["search", "expand", "all"] },
+        "fields": { "type": "array", "items": { "type": "string", "enum": ["id", "document_id", "body", "source_id", "start_ms", "end_ms", "span"] }, "minItems": 1, "maxItems": 7 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 64, "default": 64 }
+      }
+    },
+    "explain": { "type": "boolean", "default": false }
   }
 }

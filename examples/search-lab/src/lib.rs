@@ -14,9 +14,10 @@ use std::{
 };
 
 mod cascade;
+mod query;
 
-pub const OPERATIONS: [&str; 6] = [
-    "describe", "search", "traverse", "fetch", "reach", "witness",
+pub const OPERATIONS: [&str; 7] = [
+    "describe", "search", "traverse", "fetch", "reach", "witness", "query",
 ];
 pub const INPUT_BYTES: usize = 65536;
 pub const OUTPUT_BYTES: usize = 262144;
@@ -238,6 +239,10 @@ impl Adapter {
             if *op == "fetch" {
                 schema["required"] = json!(["corpus", "args"]);
                 schema["properties"]["args"]["oneOf"] = json!([{"required":["ids"]},{"required":["spans"]}]);
+            }
+            if *op == "query" {
+                schema["required"] = json!(["corpus", "args"]);
+                schema["properties"]["args"]["required"] = json!(["search"]);
             }
             let mut annotations=ToolAnnotations::default();
             annotations.read_only_hint=Some(true);annotations.open_world_hint=Some(false);
@@ -465,7 +470,7 @@ impl Adapter {
             .ok_or_else(|| {
                 reject(
                     "unknown_operation",
-                    "supported operations: describe, search, traverse, fetch, reach, witness",
+                    "supported operations: describe, search, traverse, fetch, reach, witness, query",
                 )
             })?;
         let empty = json!({});
@@ -509,6 +514,7 @@ impl Adapter {
             "traverse" => self.traverse(c, args)?,
             "reach" => self.reach(c, args)?,
             "witness" => self.witness(c, args)?,
+            "query" => self.query(name, c, args)?,
             _ => unreachable!(),
         };
         if let Some(files) = &c.source_spans {

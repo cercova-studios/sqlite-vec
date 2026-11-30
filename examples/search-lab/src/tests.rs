@@ -458,3 +458,217 @@ fn keyword_membership_preserves_scores_and_transaction_visibility() {
             .all(|r| r["id"] != 1)
     );
 }
+
+fn setup_span_fixture(fixture: &Fixture) -> Connection {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let extension = repo
+        .join(if cfg!(target_os = "macos") {
+            "dist/vec0.dylib"
+        } else {
+            "dist/vec0.so"
+        })
+        .canonicalize()
+        .unwrap();
+    let db = Connection::open(&fixture.database).unwrap();
+    unsafe {
+        let _guard = LoadExtensionGuard::new(&db).unwrap();
+        db.load_extension(&extension, None::<&str>).unwrap();
+    }
+    db.execute_batch(
+        "pragma journal_mode=WAL;
+         create table files(id integer primary key, path text, revision text, content blob);
+         create table span_docs(
+             id integer primary key, document_id text, tenant text,
+             valid_from integer, valid_to integer, invalidated_at integer,
+             source_id text, file_id integer, byte_start integer, byte_end integer,
+             body text, start_ms integer, end_ms integer
+         );
+         create virtual table span_vectors using vec0(embedding float[2]);
+         create virtual table span_fts using fts5(body);
+         create table span_edges(src integer, dst integer);
+         insert into files values (1, 'src/lib.rs', 'rev-1', cast('fn alpha() { 1 }\nfn beta() { 2 }\n' as blob));
+         insert into files values (2, 'src/util.rs', 'rev-1', cast('fn gamma() { 3 }\n' as blob));
+         insert into span_docs values
+             (1, 'd:1', 'ours', 0, null, null, 's:1', 1, 0, 16, 'fn alpha() { 1 }', 0, 10),
+             (2, 'd:2', 'ours', 0, null, null, 's:2', 1, 17, 32, 'fn beta() { 2 }', 10, 20),
+             (3, 'd:3', 'ours', 0, null, null, 's:3', 2, 0, 16, 'fn gamma() { 3 }', 20, 30);
+         insert into span_vectors(rowid, embedding) values (1, '[1.0, 0.0]'), (2, '[0.0, 1.0]'), (3, '[0.5, 0.5]');
+         insert into span_fts(rowid, body) values (1, 'fn alpha() { 1 }'), (2, 'fn beta() { 2 }'), (3, 'fn gamma() { 3 }');
+         insert into span_edges values (1, 2), (2, 3);",
+    )
+    .unwrap();
+    std::fs::write(
+        &fixture.config,
+        json!({
+            "database": fixture.database,
+            "extension": extension,
+            "corpora": {
+                "demo": {
+                    "documents": "span_docs",
+                    "vectors": "span_vectors",
+                    "fts": "span_fts",
+                    "edges": "span_edges",
+                    "tenant": "ours",
+                    "as_of": 100,
+                    "dimensions": 2,
+                    "source_spans": {
+                        "repository": "cercova/sqlite-vec",
+                        "files": "files"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn composed_query_matches_three_call_flow_and_explains_plan() {
+    let fixture = Fixture::new();
+    let _writer = setup_span_fixture(&fixture);
+    let adapter = fixture.adapter();
+
+    // 1. Three-call flow: search -> traverse -> fetch(spans).
+    let s = adapter.call(&request(
+        "search",
+        json!({"mode": "hybrid", "text": "alpha", "vector": [1.0, 0.0], "candidates": 10, "limit": 2}),
+    ));
+    assert_eq!(s["ok"], true, "{s}");
+    let seed_ids: Vec<i64> = s["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    let t = adapter.call(&request(
+        "traverse",
+        json!({"ids": seed_ids, "depth": 1, "limit": 10}),
+    ));
+    assert_eq!(t["ok"], true, "{t}");
+
+    let mut spans = Vec::new();
+    let mut seen = HashSet::new();
+    for r in s["rows"].as_array().unwrap().iter().chain(t["rows"].as_array().unwrap()) {
+        let id = r["id"].as_i64().unwrap();
+        if seen.insert(id) {
+            spans.push(r["span"].clone());
+        }
+    }
+    let f = adapter.call(&request("fetch", json!({"spans": spans})));
+    assert_eq!(f["ok"], true, "{f}");
+
+    // 2. Single-call composed query with explain=true.
+    let q = adapter.call(&request(
+        "query",
+        json!({
+            "search": {"mode": "hybrid", "text": "alpha", "vector": [1.0, 0.0], "candidates": 10, "limit": 2, "exact": true},
+            "expand": {"depth": 1, "limit": 10, "direction": "out", "max_edges": 100},
+            "fetch": {"targets": "all", "fields": ["id", "span", "body"], "limit": 64},
+            "explain": true
+        }),
+    ));
+    assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(q["search"]["rows"], s["rows"]);
+    assert_eq!(q["expand"]["rows"], t["rows"]);
+    assert_eq!(q["fetch"]["rows"], f["rows"]);
+
+    // 3. Structured plan explanation checks.
+    assert_eq!(q["plan"]["operators"], json!(["search", "expand", "fetch"]));
+    assert_eq!(q["plan"]["snapshot"], "single_sqlite_read_transaction");
+    assert_eq!(q["plan"]["ranking"]["exact"], true);
+    assert_eq!(q["plan"]["fallbacks"], json!([]));
+    assert_eq!(
+        q["plan"]["filter_placement"]["vector"],
+        "rowid_in_eligible_cte"
+    );
+    assert_eq!(
+        q["plan"]["filter_placement"]["keyword"],
+        "exists_in_eligible_cte"
+    );
+    assert_eq!(
+        q["plan"]["access_paths"]["fetch"],
+        "same_snapshot_span_sha256_verify"
+    );
+
+    // 4. Explicit exact mode + budget + empty-search fallback checks.
+    let approx = adapter.call(&request(
+        "query",
+        json!({"search": {"mode": "dense", "vector": [1.0, 0.0], "exact": false}}),
+    ));
+    assert_eq!(approx["error"]["code"], "unsupported");
+
+    let over_edges = adapter.call(&request(
+        "query",
+        json!({
+            "search": {"mode": "dense", "vector": [1.0, 0.0]},
+            "expand": {"depth": 1, "limit": 10, "max_edges": 1}
+        }),
+    ));
+    assert_eq!(over_edges["error"]["code"], "workload_limit");
+
+    let empty = adapter.call(&request(
+        "query",
+        json!({
+            "search": {"mode": "lexical", "text": "nonexistenttoken"},
+            "expand": {"depth": 1, "limit": 10},
+            "explain": true
+        }),
+    ));
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["expand"]["returned"], 0);
+    assert_eq!(
+        empty["plan"]["fallbacks"],
+        json!(["expand_skipped_empty_search"])
+    );
+
+    // 5. MCP tools() exposes query as read-only.
+    assert!(
+        adapter
+            .tools()
+            .iter()
+            .any(|tool| tool.name == "query" && tool.annotations.as_ref().unwrap().read_only_hint == Some(true))
+    );
+}
+
+#[test]
+fn composed_query_snapshot_survives_concurrent_writer() {
+    let fixture = Fixture::new();
+    let writer = setup_span_fixture(&fixture);
+    let adapter = fixture.adapter();
+
+    // 3-call flow breaks with stale_span if a writer commits between search and fetch.
+    let s = adapter.call(&request(
+        "search",
+        json!({"mode": "hybrid", "text": "alpha", "vector": [1.0, 0.0], "limit": 1}),
+    ));
+    assert_eq!(s["ok"], true);
+    let span = s["rows"][0]["span"].clone();
+
+    writer
+        .execute_batch(
+            "begin;
+             update files set revision='rev-2', content=cast('fn alpha() { 9 }\nfn beta() { 2 }\n' as blob) where id=1;
+             update span_docs set body='fn alpha() { 9 }' where id=1;
+             commit;",
+        )
+        .unwrap();
+
+    let f = adapter.call(&request("fetch", json!({"spans": [span]})));
+    assert_eq!(f["ok"], false);
+    assert_eq!(f["error"]["code"], "stale_span");
+
+    // Single-call query reads search, expand, and span bytes from one snapshot.
+    let q = adapter.call(&request(
+        "query",
+        json!({
+            "search": {"mode": "dense", "vector": [1.0, 0.0], "limit": 1},
+            "expand": {"depth": 1, "limit": 5},
+            "fetch": {"targets": "all", "fields": ["id", "span", "body"]}
+        }),
+    ));
+    assert_eq!(q["ok"], true, "{q}");
+    assert_eq!(q["fetch"]["rows"][0]["span"]["revision"], "rev-2");
+    assert_eq!(q["fetch"]["rows"][0]["body"], "fn alpha() { 9 }");
+}
