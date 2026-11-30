@@ -1,0 +1,16 @@
+sqlite-vec.c
+  h_f55e8856ec8c19 263-326,8672-8688,8695-8717
+tests/test-unit.c
+  h_f55e8856ec8c19 3044-3120,3183
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "257ac5d842ffe436f3de5adf0db070ae84e62775",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
