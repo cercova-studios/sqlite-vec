@@ -2922,6 +2922,125 @@ static void test_storage_abi_v3_lazy_prefetch(void) {
   printf("  All storage ABI v3 lazy prefetch tests passed.\n");
 }
 
+static void test_graph_bfs_streaming(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmtA = NULL, *stmtB = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  // Build a 200-node tree/chain + cross-edges in table g0.
+  assert(sqlite3_exec(db, "CREATE TABLE g0(src INTEGER, dst INTEGER);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_stmt *ins = NULL;
+  assert(sqlite3_prepare_v2(db, "INSERT INTO g0 VALUES (?, ?)", -1, &ins, NULL) == SQLITE_OK);
+  for (int i = 1; i < 200; i++) {
+    sqlite3_bind_int(ins, 1, i);
+    sqlite3_bind_int(ins, 2, i + 1);
+    assert(sqlite3_step(ins) == SQLITE_DONE);
+    sqlite3_reset(ins);
+    if (i + 2 <= 200) {
+      sqlite3_bind_int(ins, 1, i);
+      sqlite3_bind_int(ins, 2, i + 2);
+      assert(sqlite3_step(ins) == SQLITE_DONE);
+      sqlite3_reset(ins);
+    }
+  }
+  sqlite3_finalize(ins);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  // Warm the CSR cache with a full scan.
+  assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM graph_bfs('g0','src','dst',1)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 200);
+  sqlite3_finalize(stmtA);
+  i64 full_edges = g_graph_bfs_edges_scanned;
+  assert(full_edges > 300);
+
+  // 1. LIMIT 1 scans 0 edges.
+  g_graph_bfs_edges_scanned = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1) LIMIT 1", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  assert(sqlite3_column_int64(stmtA, 1) == 0);
+  assert(sqlite3_step(stmtA) == SQLITE_DONE);
+  sqlite3_finalize(stmtA);
+  assert(g_graph_bfs_edges_scanned == 0);
+
+  // 2. EXISTS stops early once target is reached.
+  g_graph_bfs_edges_scanned = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT EXISTS(SELECT 1 FROM graph_bfs('g0','src','dst',1) WHERE node = 4)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  sqlite3_finalize(stmtA);
+  assert(g_graph_bfs_edges_scanned > 0 && g_graph_bfs_edges_scanned < 20);
+
+  // 3. Interleaved cursors on the same cached GraphCsr do not interfere.
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1,3)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',10,3)", -1, &stmtB, NULL) == SQLITE_OK);
+  i64 nodesA[16], depthsA[16], nodesB[16], depthsB[16];
+  int nA = 0, nB = 0, doneA = 0, doneB = 0;
+  while (!doneA || !doneB) {
+    if (!doneA) {
+      int rc = sqlite3_step(stmtA);
+      if (rc == SQLITE_ROW) {
+        nodesA[nA] = sqlite3_column_int64(stmtA, 0);
+        depthsA[nA] = sqlite3_column_int64(stmtA, 1);
+        nA++;
+      } else {
+        assert(rc == SQLITE_DONE);
+        doneA = 1;
+      }
+    }
+    if (!doneB) {
+      int rc = sqlite3_step(stmtB);
+      if (rc == SQLITE_ROW) {
+        nodesB[nB] = sqlite3_column_int64(stmtB, 0);
+        depthsB[nB] = sqlite3_column_int64(stmtB, 1);
+        nB++;
+      } else {
+        assert(rc == SQLITE_DONE);
+        doneB = 1;
+      }
+    }
+  }
+  sqlite3_finalize(stmtA);
+  sqlite3_finalize(stmtB);
+  assert(nA == 7 && nB == 7);
+  assert(nodesA[0] == 1 && depthsA[0] == 0 && nodesA[6] == 7 && depthsA[6] == 3);
+  assert(nodesB[0] == 10 && depthsB[0] == 0 && nodesB[6] == 16 && depthsB[6] == 3);
+
+  // 4. Cache eviction while a streaming cursor is open preserves GraphCsr via refcount.
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1,2)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  for (int t = 1; t <= 10; t++) {
+    char *sql = sqlite3_mprintf("CREATE TABLE g%d(src INTEGER, dst INTEGER); INSERT INTO g%d VALUES (1,2);", t, t);
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    sql = sqlite3_mprintf("SELECT count(*) FROM graph_bfs('g%d','src','dst',1)", t);
+    assert(sqlite3_prepare_v2(db, sql, -1, &stmtB, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    assert(sqlite3_step(stmtB) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmtB, 0) == 2);
+    sqlite3_finalize(stmtB);
+  }
+  int rest = 0;
+  while (sqlite3_step(stmtA) == SQLITE_ROW) rest++;
+  assert(rest == 4); // nodes 2, 3 (depth 1) and 4, 5 (depth 2)
+  sqlite3_finalize(stmtA);
+
+  // 5. sqlite3_interrupt cancels an active streaming cursor cleanly.
+  assert(sqlite3_prepare_v2(db, "SELECT node FROM graph_bfs('g0','src','dst',1)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  sqlite3_interrupt(db);
+  assert(sqlite3_step(stmtA) == SQLITE_INTERRUPT);
+  sqlite3_finalize(stmtA);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All streaming graph_bfs tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -2983,5 +3102,6 @@ int main() {
   test_storage_abi_v3_search_and_stats();
   test_storage_abi_v3_distance_eligibility();
   test_storage_abi_v3_lazy_prefetch();
+  test_graph_bfs_streaming();
   printf("All unit tests passed.\n");
 }
