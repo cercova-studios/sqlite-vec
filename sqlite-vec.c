@@ -260,6 +260,70 @@ static f32 l2_sqr_float_neon(const void *pVect1v, const void *pVect2v,
   return sqrt(sum_scalar);
 }
 
+#ifdef SQLITE_VEC_TEST
+static i64 g_l2_cutoff_vectors_skipped = 0;
+static i64 g_l2_cutoff_dims_skipped = 0;
+#endif
+
+static f32 l2_sqr_float_neon_cutoff(const void *pVect1v, const void *pVect2v,
+                                    size_t qty, f32 cutoff_sqr, int *pSkipped) {
+  const f32 *pVect1 = (const f32 *)pVect1v;
+  const f32 *pVect2 = (const f32 *)pVect2v;
+  size_t rem = qty;
+
+  float32x4_t sum0 = vdupq_n_f32(0);
+  float32x4_t sum1 = vdupq_n_f32(0);
+  float32x4_t sum2 = vdupq_n_f32(0);
+  float32x4_t sum3 = vdupq_n_f32(0);
+
+  while (rem >= 16) {
+    size_t blk = rem >= 64 ? 4 : (rem >> 4);
+    for (size_t b = 0; b < blk; b++) {
+      float32x4_t v1 = vld1q_f32(pVect1);
+      float32x4_t v2 = vld1q_f32(pVect2);
+      float32x4_t diff = vsubq_f32(v1, v2);
+      sum0 = vfmaq_f32(sum0, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum1 = vfmaq_f32(sum1, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum2 = vfmaq_f32(sum2, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum3 = vfmaq_f32(sum3, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+    }
+    rem -= blk << 4;
+    if (rem > 0) {
+      f32 partial =
+          vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+      if (partial > cutoff_sqr) {
+        *pSkipped = 1;
+#ifdef SQLITE_VEC_TEST
+        g_l2_cutoff_vectors_skipped++;
+        g_l2_cutoff_dims_skipped += (i64)rem;
+#endif
+        return FLT_MAX;
+      }
+    }
+  }
+
+  f32 sum_scalar =
+      vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+  for (size_t i = 0; i < rem; i++) {
+    f32 diff = pVect1[i] - pVect2[i];
+    sum_scalar += diff * diff;
+  }
+  return sqrt(sum_scalar);
+}
+
 // Sums are kept in double, as distance_cosine_float() keeps them: each
 // float32x4 load is widened to two float64x2 halves before it is multiplied
 // and added.
@@ -8605,16 +8669,52 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       goto cleanup;
     }
 
+    int use_l2_cutoff =
+        (vector_column->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
+         vector_column->distance_metric == VEC0_DISTANCE_METRIC_L2 &&
+         vector_column->dimensions > 64 &&
+         k_used == k &&
+         isfinite(topk_distances[k - 1]));
+    f32 cutoff_sqr = FLT_MAX;
+    if (use_l2_cutoff) {
+      double c_hi = (double)topk_distances[k - 1] * (1.0 + 1e-5) + 1e-12;
+      double c_sq = c_hi * c_hi;
+      if (isfinite(c_sq) && c_sq < (double)FLT_MAX) {
+        cutoff_sqr = (f32)c_sq;
+      } else {
+        use_l2_cutoff = 0;
+      }
+    }
+
     for (int i = 0; i < p->chunk_size; i++) {
       if (!bitmap_get(b, i)) {
         continue;
       };
 
       size_t stride = vector_column_byte_size(*vector_column);
-      f32 result = vec0_distance_full((const u8 *)baseVectors + i * stride,
-                                      queryVector, vector_column->dimensions,
-                                      vector_column->element_type,
-                                      vector_column->distance_metric);
+      f32 result;
+      if (use_l2_cutoff) {
+        int skipped = 0;
+#ifdef SQLITE_VEC_ENABLE_NEON
+        result = l2_sqr_float_neon_cutoff((const u8 *)baseVectors + i * stride,
+                                          queryVector, vector_column->dimensions,
+                                          cutoff_sqr, &skipped);
+#else
+        result = vec0_distance_full((const u8 *)baseVectors + i * stride,
+                                    queryVector, vector_column->dimensions,
+                                    vector_column->element_type,
+                                    vector_column->distance_metric);
+#endif
+        if (skipped) {
+          bitmap_set(b, i, 0);
+          continue;
+        }
+      } else {
+        result = vec0_distance_full((const u8 *)baseVectors + i * stride,
+                                    queryVector, vector_column->dimensions,
+                                    vector_column->element_type,
+                                    vector_column->distance_metric);
+      }
 
       chunk_distances[i] = result;
     }

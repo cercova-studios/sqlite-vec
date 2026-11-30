@@ -3041,6 +3041,83 @@ static void test_graph_bfs_streaming(void) {
   printf("  All streaming graph_bfs tests passed.\n");
 }
 
+static void test_l2_cutoff_early_exit(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  // 1. Multi-chunk table (2200 rows -> 3 chunks at default chunk_size=1024), dim=384.
+  // Chunk 1 has k=5 close hits (d=1.0) and a tie at d=2.0; Chunk 2 has far rows (d=20.0)
+  // that must be skipped, plus a lower-rowid/equal-distance tie at d=2.0.
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tl2 USING vec0(v float[384]);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "INSERT INTO tl2(rowid, v) VALUES (?, ?)", -1, &stmt, NULL) == SQLITE_OK);
+
+  float buf[384];
+  for (int row = 1; row <= 2200; row++) {
+    memset(buf, 0, sizeof(buf));
+    if (row <= 4) {
+      buf[0] = 1.0f; // distance = 1.0
+    } else if (row == 5 || row == 1500) {
+      buf[0] = 2.0f; // cutoff tie at distance = 2.0
+    } else {
+      // Spread energy across all 384 dims so first 64 dims already exceed cutoff^2 = 4.0
+      for (int d = 0; d < 384; d++) buf[d] = 1.0f;
+    }
+    sqlite3_bind_int64(stmt, 1, row);
+    sqlite3_bind_blob(stmt, 2, buf, sizeof(buf), SQLITE_STATIC);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  memset(buf, 0, sizeof(buf)); // query = zero vector
+  g_l2_cutoff_vectors_skipped = 0;
+  g_l2_cutoff_dims_skipped = 0;
+
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tl2 WHERE v MATCH ? AND k = 5", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, buf, sizeof(buf), SQLITE_STATIC);
+  sqlite3_int64 got_ids[5];
+  double got_d[5];
+  int n = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    assert(n < 5);
+    got_ids[n] = sqlite3_column_int64(stmt, 0);
+    got_d[n] = sqlite3_column_double(stmt, 1);
+    n++;
+  }
+  sqlite3_finalize(stmt);
+  assert(n == 5);
+  int seen14 = 0;
+  for (int i = 0; i < 4; i++) {
+    assert(got_ids[i] >= 1 && got_ids[i] <= 4);
+    seen14 |= 1 << (int)(got_ids[i] - 1);
+    assert(fabs(got_d[i] - 1.0) < 1e-6);
+  }
+  assert(seen14 == 0xF);
+  // Row 5 / 1500 tie at distance 2.0 must be preserved.
+  assert((got_ids[4] == 5 || got_ids[4] == 1500) && fabs(got_d[4] - 2.0) < 1e-6);
+#ifdef SQLITE_VEC_ENABLE_NEON
+  assert(g_l2_cutoff_vectors_skipped > 1000);
+  assert(g_l2_cutoff_dims_skipped > 1000 * 320);
+#endif
+
+  // 2. Small dimension (dim=32 <= 64) does not trigger cutoff early-exit.
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tl2s USING vec0(v float[32]);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "INSERT INTO tl2s(rowid, v) VALUES (1, zeroblob(128)), (2, zeroblob(128));", NULL, NULL, NULL) == SQLITE_OK);
+  g_l2_cutoff_vectors_skipped = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tl2s WHERE v MATCH zeroblob(128) AND k = 1", -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  sqlite3_finalize(stmt);
+  assert(g_l2_cutoff_vectors_skipped == 0);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All L2 cutoff early-exit tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -3103,5 +3180,6 @@ int main() {
   test_storage_abi_v3_distance_eligibility();
   test_storage_abi_v3_lazy_prefetch();
   test_graph_bfs_streaming();
+  test_l2_cutoff_early_exit();
   printf("All unit tests passed.\n");
 }
