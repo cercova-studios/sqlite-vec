@@ -1,0 +1,19 @@
+examples/search-lab/src/lib.rs
+  s_5f182b958166e1::t_46833dc1426c94 17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f5021510476e368b0bdf61276fc0e0e893102bf0",
+  "prompts": {},
+  "sessions": {
+    "s_5f182b958166e1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1ed22-ecad-78b3-9ff2-5a8176cfed77",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
