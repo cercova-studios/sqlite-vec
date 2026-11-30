@@ -15,6 +15,7 @@ use std::{
 
 mod cascade;
 mod query;
+mod revision_repair;
 
 pub const OPERATIONS: [&str; 7] = [
     "describe", "search", "traverse", "fetch", "reach", "witness", "query",
@@ -161,6 +162,7 @@ struct Corpus {
     #[serde(default)]
     cascade: Option<cascade::Config>,
     source_spans: Option<SourceFiles>,
+    revision_repair: Option<revision_repair::Config>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -229,8 +231,15 @@ pub struct Adapter {
 impl Adapter {
     pub fn tools(&self) -> Vec<rmcp::model::Tool> {
         use rmcp::model::{Tool, ToolAnnotations};
-        let properties: Value = serde_json::from_str(include_str!("tool-arguments.json"))
+        let mut properties: Value = serde_json::from_str(include_str!("tool-arguments.json"))
             .expect("embedded tool schemas");
+        if !self.corpora.iter().any(|(_, c)| c.revision_repair.is_some()) {
+            properties["search"]["preset"]["enum"] = json!(["rrf", "cascade15"]);
+            if let Some(search) = properties["search"].as_object_mut() {
+                search.remove("revision_intent");
+                search.remove("evictable_span_ids");
+            }
+        }
         OPERATIONS.iter().map(|op| {
             let mut schema=json!({"type":"object","properties":{
                 "corpus":{"type":"string","enum":self.corpora.iter().map(|(n,_)|n).collect::<Vec<_>>()},
@@ -270,7 +279,7 @@ impl Adapter {
         let mut corpora = Vec::new();
         for (name, value) in config.corpora {
             identifier(&name)?;
-            let c: Corpus = serde_json::from_value(value)
+            let mut c: Corpus = serde_json::from_value(value)
                 .map_err(|e| reject("configuration", e.to_string()))?;
             for table in c.tables() {
                 identifier(table)?;
@@ -293,6 +302,12 @@ impl Adapter {
             }
             if let Some(cascade) = &c.cascade {
                 cascade.validate()?;
+            }
+            if let Some(repair) = &mut c.revision_repair {
+                let source = c.source_spans.as_ref().ok_or_else(|| {
+                    reject("configuration", "revision_repair requires source_spans")
+                })?;
+                repair.load(parent, &source.repository)?;
             }
             if c.tenant.is_empty() || c.tenant.chars().count() > 128 {
                 return Err(reject(
@@ -320,7 +335,14 @@ impl Adapter {
             db.load_extension(extension, None::<&str>)?;
         }
         db.execute_batch("pragma query_only=on")?;
-        for (_, c) in &corpora {
+        for (name, c) in &corpora {
+            if let Some(repair) = &c.revision_repair {
+                let edges = revision_repair::edge_corpus(&corpora, name, c, repair)?;
+                db.prepare(&format!(
+                    "select id, src, dst from {} limit 0",
+                    identifier(&edges.edges)?
+                ))?;
+            }
             for name in c.tables() {
                 db.prepare(&format!("select * from {} limit 0", identifier(name)?))?
                     .query([])?
@@ -490,22 +512,12 @@ impl Adapter {
                 "database exceeds 64 MiB logical page limit",
             ));
         }
-        for (field, table) in ["documents", "vectors", "fts"].iter().zip(c.tables()) {
-            let count: i64 = transaction.query_row(
-                &format!("select count(*) from (select 1 from \"{table}\" limit 10001)"),
-                [],
-                |r| r.get(0),
-            )?;
-            if count > 10000 {
-                return Err(reject(
-                    "workload_limit",
-                    format!("{field} exceeds 10000 rows"),
-                ));
-            }
-        }
+        self.check_corpus_size(c)?;
         let mut pending = None;
+        let revision = op == "search" && args.get("preset").is_some_and(|v| v == "revision_repair");
         let mut result = match op {
             "describe" => self.describe(c, args)?,
+            "search" if revision => self.search_revisions(name, c, args)?,
             "search" => self.search(c, args, &mut pending)?,
             "fetch" => match &c.source_spans {
                 Some(files) => self.fetch_spans(name, c, files, args)?,
@@ -523,7 +535,7 @@ impl Adapter {
                     result["source_spans"] =
                         json!({"repository": files.repository, "fetch_argument": "spans"})
                 }
-                "search" | "traverse" | "reach" => {
+                "search" | "traverse" | "reach" if !revision => {
                     for row in result["rows"]
                         .as_array_mut()
                         .expect("operation returns rows")
@@ -553,6 +565,23 @@ impl Adapter {
         Ok(result)
     }
 
+    fn check_corpus_size(&self, c: &Corpus) -> Result<()> {
+        for (field, table) in ["documents", "vectors", "fts"].iter().zip(c.tables()) {
+            let count: i64 = self.db.query_row(
+                &format!("select count(*) from (select 1 from \"{table}\" limit 10001)"),
+                [],
+                |r| r.get(0),
+            )?;
+            if count > 10000 {
+                return Err(reject(
+                    "workload_limit",
+                    format!("{field} exceeds 10000 rows"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn describe(&self, c: &Corpus, a: &Map<String, Value>) -> Result<Value> {
         if !a.is_empty() {
             return Err(reject("invalid_input", "describe takes no arguments"));
@@ -568,8 +597,16 @@ impl Adapter {
             "cancellation":false,"native_work_budget":false,"native_memory_budget":false,
             "witness_limits":{"work_max":1000000000,"bytes_max":67108864,"native_work_budget":true,"native_memory_budget":true,"cancellation":true},
             "continuation":false,"edge_witnesses":c.graph.as_ref().is_some_and(|g|g.edge_id.is_some()),"cross_call_snapshot":false});
+        let mut presets = vec!["rrf"];
         if c.cascade.is_some() {
-            result["search_presets"] = json!(["rrf", "cascade15"]);
+            presets.push("cascade15");
+        }
+        if c.revision_repair.is_some() {
+            presets.push("revision_repair");
+            result["revision_repair_limits"] = revision_repair::limits();
+        }
+        if presets.len() > 1 {
+            result["search_presets"] = json!(presets);
         }
         Ok(result)
     }
@@ -669,7 +706,7 @@ impl Adapter {
             Some(v) if v == "rrf" => None,
             Some(v) if v == "cascade15" => Some(c.cascade.as_ref().ok_or_else(||
                 reject("preset_unavailable", "configure cascade for this corpus"))?),
-            _ => return Err(reject("invalid_input", "preset must be rrf or cascade15")),
+            _ => return Err(reject("invalid_input", "preset must be rrf, cascade15 or revision_repair")),
         };
         let query = if cascade.is_some() {
             if mode != "hybrid" {

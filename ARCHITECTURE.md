@@ -251,6 +251,24 @@ each returned document. Fetch checks the complete span and current eligibility
 in its own read transaction. It returns the cited bytes or rejects the batch.
 The adapter reads source bytes only from the index.
 
+Corpora with source spans can configure the opt-in `revision_repair` search
+preset. It packs the first four hybrid document hits in rank order (up to four
+spans and 128 tokens) before consulting a separately configured edge corpus
+with the same scope and embedding space; edge hits never reserve packet slots.
+Callers must set explicit `revision_intent` (`current` or `compare`), with
+optional `evictable_span_ids` (up to four) in `compare` mode. A top-six edge
+qualifies only when registered, its subject or configured `subject_aliases`
+matches a contiguous sequence of whole query tokens, and its verified anchor
+matches repository, path, revision, full-file SHA-256 and byte containment.
+In `current` mode, the adapter replaces matched obsolete spans in place with
+the full approved passage or registered anchor excerpt (or drops obsolete spans
+on overflow). In `compare` mode, it preserves both sides or returns the base
+packet with `comparison_incomplete` after trying allowed evictions from lowest
+to highest base rank. Supplemental counterpart reads use the same source
+validation, eligibility, per-transaction digest cache and SQLite snapshot as
+search, and return `stale_span` with no partial packet on mismatch.
+See the [preset contract](examples/search-lab/README.md#opt-in-to-revision-repair).
+
 ## Experimental task writer
 
 `examples/write-prototype` is a separate Rust library over fresh ordinary SQLite
