@@ -1,0 +1,16 @@
+examples/search-lab/search_receipt.py
+  h_f55e8856ec8c19 1-380
+examples/search-lab/test_search_receipt.py
+  h_f55e8856ec8c19 1-151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f0ab037b0b2ac10c2abc58fdca5a9513e11835ae",
+  "prompts": {},
+  "humans": {
+    "h_f55e8856ec8c19": {
+      "author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
