@@ -8399,6 +8399,10 @@ static int vec0_zonemap_excludes(vec0_vtab *p, i64 chunk, const char *idxStr,
   return SQLITE_OK;
 }
 
+#ifdef SQLITE_VEC_TEST
+static i64 g_vec0_blob_bytes_read = 0;
+#endif
+
 /* Keep each vector at its normal chunk offset so distance/ranking uses the
  * same filtered bitmap for whole-chunk and selective reads. */
 static int vec0_read_vector_chunk(sqlite3_blob *blob, u8 *data, u8 *selected,
@@ -8411,14 +8415,21 @@ static int vec0_read_vector_chunk(sqlite3_blob *blob, u8 *data, u8 *selected,
     kept += current;
     runs += current && !previous;
     if (kept > count / 8 ||
-        (i64)kept * stride + (i64)runs * 65536 >= (i64)count * stride)
+        (i64)kept * stride + (i64)runs * 65536 >= (i64)count * stride) {
+#ifdef SQLITE_VEC_TEST
+      g_vec0_blob_bytes_read += (i64)count * stride;
+#endif
       return sqlite3_blob_read(blob, data, count * stride, 0);
+    }
     previous = current;
   }
   for (int i = 0; i < count;) {
     if (!bitmap_get(selected, i)) { i++; continue; }
     int start = i++;
     while (i < count && bitmap_get(selected, i)) i++;
+#ifdef SQLITE_VEC_TEST
+    g_vec0_blob_bytes_read += (i64)(i - start) * stride;
+#endif
     int rc = sqlite3_blob_read(blob, data + start * stride,
                                (i - start) * stride, start * stride);
     if (rc != SQLITE_OK) return rc;
@@ -12456,6 +12467,8 @@ static sqlite3_module vec0Module = {
   "Commit: " SQLITE_VEC_SOURCE "\n"                                            \
   "Build flags: " SQLITE_VEC_DEBUG_BUILD
 
+#include "sqlite-vec-batch.c"
+
 SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
                                     const sqlite3_api_routines *pApi) {
 #ifndef SQLITE_CORE
@@ -12549,7 +12562,9 @@ SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
     }
   }
 
-  return graph_register(db, pzErrMsg);
+  rc = graph_register(db, pzErrMsg);
+  if (rc != SQLITE_OK) return rc;
+  return batch_register(db, pzErrMsg);
 }
 
 

@@ -3118,6 +3118,111 @@ static void test_l2_cutoff_early_exit(void) {
   printf("  All L2 cutoff early-exit tests passed.\n");
 }
 
+static void test_knn_batch_shared_scan(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tb USING vec0(emb float[16], chunk_size=256);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "INSERT INTO tb(rowid, emb) VALUES (?, ?)", -1, &stmt, NULL) == SQLITE_OK);
+  float v[16];
+  for (int i = 1; i <= 800; i++) {
+    for (int d = 0; d < 16; d++) v[d] = (float)((i * 7 + d * 13) % 1009) / 1009.0f;
+    sqlite3_bind_int64(stmt, 1, i);
+    sqlite3_bind_blob(stmt, 2, v, sizeof(v), SQLITE_STATIC);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  assert(sqlite3_exec(db, "DELETE FROM tb WHERE rowid IN (5, 100, 300);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  // Build 8 packed queries.
+  const int B = 8, K = 5;
+  float queries[8][16];
+  for (int q = 0; q < B; q++) {
+    for (int d = 0; d < 16; d++) queries[q][d] = (float)((q * 11 + d * 3) % 50) / 50.0f;
+  }
+
+  // 1. Measure 8 repeated individual vec0 queries and record expected results.
+  i64 exp_ids[8][5];
+  double exp_dists[8][5];
+  g_vec0_blob_bytes_read = 0;
+  for (int q = 0; q < B; q++) {
+    assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tb WHERE emb MATCH ? AND k = 5", -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_blob(stmt, 1, queries[q], sizeof(queries[q]), SQLITE_STATIC);
+    int r = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      assert(r < K);
+      exp_ids[q][r] = sqlite3_column_int64(stmt, 0);
+      exp_dists[q][r] = sqlite3_column_double(stmt, 1);
+      r++;
+    }
+    assert(r == K);
+    sqlite3_finalize(stmt);
+  }
+  i64 repeated_bytes = g_vec0_blob_bytes_read;
+
+  // 2. Run 1 shared-scan vec_knn_batch call and verify parity + 8x fewer BLOB bytes.
+  g_vec0_blob_bytes_read = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT query_idx, rowid, distance FROM vec_knn_batch('tb','emb',?,5)", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, queries, sizeof(queries), SQLITE_STATIC);
+  int total = 0;
+  int step_rc;
+  while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    int q = (int)sqlite3_column_int64(stmt, 0);
+    i64 rowid = sqlite3_column_int64(stmt, 1);
+    double d = sqlite3_column_double(stmt, 2);
+    int r = total % K;
+    assert(q == total / K);
+    assert(rowid == exp_ids[q][r]);
+    assert(fabs(d - exp_dists[q][r]) < 1e-6);
+    total++;
+  }
+  if (step_rc != SQLITE_DONE) {
+    fprintf(stderr, "batch step error (%d): %s\n", step_rc, sqlite3_errmsg(db));
+  }
+  assert(step_rc == SQLITE_DONE);
+  assert(total == B * K);
+  sqlite3_finalize(stmt);
+  i64 batch_bytes = g_vec0_blob_bytes_read;
+  assert(batch_bytes > 0 && batch_bytes * B == repeated_bytes);
+
+  // 3. Shared allow_rowids eligibility filter matches repeated filtered queries.
+  assert(sqlite3_prepare_v2(db, "SELECT query_idx, rowid FROM vec_knn_batch('tb','emb',?,2,'[10,20,30]')", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, queries, sizeof(queries), SQLITE_STATIC);
+  int cnt = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    i64 rowid = sqlite3_column_int64(stmt, 1);
+    assert(rowid == 10 || rowid == 20 || rowid == 30);
+    cnt++;
+  }
+  assert(cnt == B * 2);
+  sqlite3_finalize(stmt);
+
+  // 4. Bounds enforcement: B > 64 or B * k > 8192 rejected.
+  float big_q[65][16];
+  memset(big_q, 0, sizeof(big_q));
+  assert(sqlite3_prepare_v2(db, "SELECT * FROM vec_knn_batch('tb','emb',?,1)", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, big_q, sizeof(big_q), SQLITE_STATIC);
+  assert(sqlite3_step(stmt) == SQLITE_ERROR);
+  sqlite3_finalize(stmt);
+
+  assert(sqlite3_prepare_v2(db, "SELECT * FROM vec_knn_batch('tb','emb',?,513)", -1, &stmt, NULL) == SQLITE_OK);
+  // 32 * 513 = 16416 > 8192
+  float q32[32][16];
+  memset(q32, 0, sizeof(q32));
+  sqlite3_bind_blob(stmt, 1, q32, sizeof(q32), SQLITE_STATIC);
+  assert(sqlite3_step(stmt) == SQLITE_ERROR);
+  sqlite3_finalize(stmt);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All vec_knn_batch shared-scan tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -3181,5 +3286,6 @@ int main() {
   test_storage_abi_v3_lazy_prefetch();
   test_graph_bfs_streaming();
   test_l2_cutoff_early_exit();
+  test_knn_batch_shared_scan();
   printf("All unit tests passed.\n");
 }
