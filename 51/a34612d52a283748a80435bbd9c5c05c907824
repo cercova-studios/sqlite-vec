@@ -1,0 +1,19 @@
+tests/test-unit.c
+  s_05646968f2c025::t_f2d61ecd6f5f0f 2925-3043,3105
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "51a34612d52a283748a80435bbd9c5c05c907824",
+  "prompts": {},
+  "sessions": {
+    "s_05646968f2c025": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a1ed22-ecad-78b3-9ff2-5a8176cfed77",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
