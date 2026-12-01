@@ -12,6 +12,7 @@ regex = "1"
 rmcp = { version = "3", default-features = false, features = ["server", "transport-io"] }
 tokio = { version = "1", features = ["rt", "macros", "io-std"] }
 tempfile = "3"
+tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
 
 [dev-dependencies]
 rusqlite = { version = "0.41", features = ["trace"] }

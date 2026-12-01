@@ -35,6 +35,7 @@
 
 typedef struct GraphCsr GraphCsr;
 struct GraphCsr {
+  int refs;      // cache + open streaming cursors
   char *zKey;    // "table\x1fsrc\x1fdst"
   u32 dataVersion;
   i64 changes;
@@ -78,7 +79,7 @@ static void graph_cache_memory(sqlite3_context *ctx, int argc, sqlite3_value **a
 }
 
 static void graph_csr_free(GraphCsr *g) {
-  if (!g) return;
+  if (!g || --g->refs > 0) return;
   sqlite3_free(g->zKey);
   sqlite3_free(g->ids);
   sqlite3_free(g->off);
@@ -193,6 +194,7 @@ static int graph_build(sqlite3 *db, const char *zTable, const char *zSrc,
   GraphCsr *g = sqlite3_malloc(sizeof(*g));
   if (!g) return SQLITE_NOMEM;
   memset(g, 0, sizeof(*g));
+  g->refs = 1;
 
   if (!graph_has_column(db, zTable, zSrc) || !graph_has_column(db, zTable, zDst)) {
     *pzErr = sqlite3_mprintf("graph: cannot read edges %s(%s, %s): no such table or column",
@@ -384,11 +386,31 @@ struct graph_vtab {
 typedef struct graph_cursor graph_cursor;
 struct graph_cursor {
   sqlite3_vtab_cursor base;
-  i64 *a;  // output column 0 (bfs: node, path: step)
-  i64 *b;  // output column 1 (bfs: depth, path: node)
+  i64 *a;  // output column 0 (path: step)
+  i64 *b;  // output column 1 (path: node)
   i64 n;
   i64 i;
+  // Streaming state for graph_bfs so LIMIT / EXISTS can stop early.
+  int streaming;
+  int eof;
+  i64 curNode;
+  i64 curDepth;
+  i64 rowid;
+  sqlite3 *db;
+  GraphCsr *g;
+  u32 *bfsQ;
+  u64 *bfsVisited;
+  u64 bfsHead;
+  u64 bfsTail;
+  u64 bfsLevelEnd;
+  u32 bfsEdge;
+  i64 bfsDepth;
+  i64 bfsMaxDepth;
 };
+
+#ifdef SQLITE_VEC_TEST
+static i64 g_graph_bfs_edges_scanned = 0;
+#endif
 
 static int graph_connect_kind(sqlite3 *db, void *pAux, sqlite3_vtab **ppVtab,
                               int kind) {
@@ -437,10 +459,27 @@ static int graphOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor) {
   return SQLITE_OK;
 }
 
-static int graphClose(sqlite3_vtab_cursor *cur) {
-  graph_cursor *c = (graph_cursor *)cur;
+static void graph_cursor_reset(graph_cursor *c) {
   sqlite3_free(c->a);
   sqlite3_free(c->b);
+  c->a = NULL;
+  c->b = NULL;
+  c->n = 0;
+  c->i = 0;
+  sqlite3_free(c->bfsQ);
+  sqlite3_free(c->bfsVisited);
+  c->bfsQ = NULL;
+  c->bfsVisited = NULL;
+  graph_csr_free(c->g);
+  c->g = NULL;
+  c->streaming = 0;
+  c->eof = 0;
+  c->rowid = 0;
+}
+
+static int graphClose(sqlite3_vtab_cursor *cur) {
+  graph_cursor *c = (graph_cursor *)cur;
+  graph_cursor_reset(c);
   sqlite3_free(c);
   return SQLITE_OK;
 }
@@ -491,35 +530,85 @@ static int graph_push(graph_cursor *c, i64 *cap, i64 a, i64 b) {
   return SQLITE_OK;
 }
 
-/** Level-synchronous BFS; rows are (node, depth) in visit order. */
-static int graph_run_bfs(graph_cursor *c, GraphCsr *g, i64 start, i64 maxDepth) {
-  i64 cap = 0;
-  int rc = graph_push(c, &cap, start, 0);
+/** Initialize streaming level-synchronous BFS; row 0 (start, 0) needs no edge scan. */
+static int graph_start_bfs(graph_cursor *c, sqlite3 *db, GraphCsr *g, int fresh,
+                           i64 start, i64 maxDepth) {
+  c->streaming = 1;
+  c->eof = 0;
+  c->curNode = start;
+  c->curDepth = 0;
+  c->rowid = 0;
+  c->db = db;
+  c->g = g;
+  if (!fresh) g->refs++;
+  c->bfsMaxDepth = maxDepth;
+  if (maxDepth == 0) return SQLITE_OK;
   i64 s = graph_find(g, start);
-  if (rc != SQLITE_OK || s < 0) return rc;
-  u32 gen = graph_next_gen(g);
-  g->tag[s] = gen;
-  // The output rows double as the queue: each level is a contiguous range.
-  u32 *q = sqlite3_malloc64(((u64)g->nNode + 1) * sizeof(u32));
-  if (!q) return SQLITE_NOMEM;
-  u64 head = 0, tail = 0;
-  q[tail++] = (u32)s;
-  for (i64 depth = 1; head < tail && (maxDepth < 0 || depth <= maxDepth); depth++) {
-    u64 end = tail;
-    for (; head < end; head++) {
-      u32 u = q[head];
-      for (u32 e = g->off[u]; e < g->off[u + 1]; e++) {
-        u32 v = g->adj[e];
-        if (g->tag[v] == gen) continue;
-        g->tag[v] = gen;
-        q[tail++] = v;
-        if ((rc = graph_push(c, &cap, g->ids[v], depth)) != SQLITE_OK) goto done;
+  if (s < 0) {
+    c->bfsMaxDepth = 0;
+    return SQLITE_OK;
+  }
+  u64 words = ((u64)g->nNode + 63) / 64;
+  c->bfsQ = sqlite3_malloc64(((u64)g->nNode + 1) * sizeof(u32));
+  c->bfsVisited = sqlite3_malloc64((words ? words : 1) * sizeof(u64));
+  if (!c->bfsQ || !c->bfsVisited) return SQLITE_NOMEM;
+  memset(c->bfsVisited, 0, (words ? words : 1) * sizeof(u64));
+  c->bfsVisited[(u32)s >> 6] |= 1ull << ((u32)s & 63);
+  c->bfsQ[0] = (u32)s;
+  c->bfsHead = 0;
+  c->bfsTail = 1;
+  c->bfsLevelEnd = 1;
+  c->bfsEdge = g->off[(u32)s];
+  c->bfsDepth = 1;
+  return SQLITE_OK;
+}
+
+static int graph_bfs_step(graph_cursor *c) {
+  if (c->bfsMaxDepth == 0 || !c->bfsQ) {
+    c->eof = 1;
+    return SQLITE_OK;
+  }
+  GraphCsr *g = c->g;
+  u64 *vis = c->bfsVisited;
+  u32 scanned = 0;
+  while (c->bfsHead < c->bfsTail) {
+    if (c->bfsHead == c->bfsLevelEnd) {
+      c->bfsDepth++;
+      if (c->bfsMaxDepth >= 0 && c->bfsDepth > c->bfsMaxDepth) {
+        c->eof = 1;
+        return SQLITE_OK;
       }
+      c->bfsLevelEnd = c->bfsTail;
+      c->bfsEdge = g->off[c->bfsQ[c->bfsHead]];
+    }
+    u32 u = c->bfsQ[c->bfsHead];
+    u32 end = g->off[u + 1];
+    while (c->bfsEdge < end) {
+#if SQLITE_VERSION_NUMBER >= 3041000
+      if ((scanned++ & 255u) == 0 && sqlite3_is_interrupted(c->db)) {
+        return SQLITE_INTERRUPT;
+      }
+#endif
+      u32 v = g->adj[c->bfsEdge++];
+#ifdef SQLITE_VEC_TEST
+      g_graph_bfs_edges_scanned++;
+#endif
+      u64 mask = 1ull << (v & 63);
+      if (vis[v >> 6] & mask) continue;
+      vis[v >> 6] |= mask;
+      c->bfsQ[c->bfsTail++] = v;
+      c->curNode = g->ids[v];
+      c->curDepth = c->bfsDepth;
+      c->rowid++;
+      return SQLITE_OK;
+    }
+    c->bfsHead++;
+    if (c->bfsHead < c->bfsLevelEnd) {
+      c->bfsEdge = g->off[c->bfsQ[c->bfsHead]];
     }
   }
-done:
-  sqlite3_free(q);
-  return rc;
+  c->eof = 1;
+  return SQLITE_OK;
 }
 
 /** BFS from source until target; rows are (step, node) from source to target. */
@@ -575,7 +664,7 @@ static int graphFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
   UNUSED_PARAMETER(idxStr);
   graph_cursor *c = (graph_cursor *)cur;
   graph_vtab *p = (graph_vtab *)cur->pVtab;
-  c->n = c->i = 0;
+  graph_cursor_reset(c);
   sqlite3_value *arg[GRAPH_NCOL] = {0};
   int j = 0;
   for (int col = GRAPH_COL_TABLE; col < GRAPH_NCOL && j < argc; col++)
@@ -609,28 +698,42 @@ static int graphFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
     p->base.zErrMsg = zErr ? zErr : sqlite3_mprintf("graph: %s", sqlite3_errstr(rc));
     return rc == SQLITE_NOMEM ? rc : SQLITE_ERROR;
   }
-  rc = p->kind == GRAPH_BFS ? graph_run_bfs(c, g, x, y) : graph_run_path(c, g, x, y);
+  if (p->kind == GRAPH_BFS) {
+    rc = graph_start_bfs(c, p->db, g, fresh, x, y);
+    if (rc != SQLITE_OK) graph_cursor_reset(c);
+    return rc;
+  }
+  rc = graph_run_path(c, g, x, y);
   if (fresh) graph_csr_free(g);
   return rc;
 }
 
 static int graphNext(sqlite3_vtab_cursor *cur) {
-  ((graph_cursor *)cur)->i++;
+  graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) return graph_bfs_step(c);
+  c->i++;
   return SQLITE_OK;
 }
 
 static int graphEof(sqlite3_vtab_cursor *cur) {
   graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) return c->eof;
   return c->i >= c->n;
 }
 
 static int graphRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid) {
-  *pRowid = ((graph_cursor *)cur)->i;
+  graph_cursor *c = (graph_cursor *)cur;
+  *pRowid = c->streaming ? c->rowid : c->i;
   return SQLITE_OK;
 }
 
 static int graphColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int i) {
   graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) {
+    if (i == GRAPH_COL_OUT0) sqlite3_result_int64(ctx, c->curNode);
+    else if (i == GRAPH_COL_OUT1) sqlite3_result_int64(ctx, c->curDepth);
+    return SQLITE_OK;
+  }
   if (i == GRAPH_COL_OUT0) sqlite3_result_int64(ctx, c->a[c->i]);
   else if (i == GRAPH_COL_OUT1) sqlite3_result_int64(ctx, c->b[c->i]);
   return SQLITE_OK;

@@ -3,9 +3,26 @@
   "search": {
     "preset": {
       "type": "string",
-      "enum": ["rrf", "cascade15"],
+      "enum": ["rrf", "cascade15", "revision_repair"],
       "default": "rrf",
-      "description": "cascade15 requires host configuration, hybrid mode, and rerank_query. It uses 25 candidates per branch and supports limit 1 through 15."
+      "description": "cascade15 uses 25 candidates per branch and requires rerank_query. revision_repair returns a source-backed evidence packet, uses 12 candidates per branch, at most 4 evidence spans, and requires revision_intent. Both require host configuration and hybrid mode."
+    },
+    "revision_intent": {
+      "type": "string",
+      "enum": ["current", "compare"],
+      "description": "Required for revision_repair. Use current for latest-value questions or compare to preserve both sides of a revision."
+    },
+    "evictable_span_ids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": -9223372036854775808,
+        "maximum": 9223372036854775807
+      },
+      "minItems": 0,
+      "maxItems": 4,
+      "uniqueItems": true,
+      "description": "Optional dispensable base span IDs for revision_repair in compare mode. Evicted from lowest to highest base rank only when needed to fit a pair."
     },
     "rerank_query": {
       "type": "string",
@@ -195,5 +212,40 @@
       "minimum": 128,
       "maximum": 67108864
     }
+  },
+  "query": {
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["lexical", "dense", "hybrid"], "default": "hybrid" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2048 },
+        "vector": { "type": "array", "items": { "type": "number" }, "minItems": 1, "maxItems": 4096 },
+        "embedding_id": { "type": "integer" },
+        "candidates": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 50 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
+        "exact": { "type": "boolean", "default": true }
+      }
+    },
+    "expand": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "depth": { "type": "integer", "minimum": 0, "maximum": 8, "default": 1 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+        "direction": { "type": "string", "enum": ["out"], "default": "out" },
+        "max_edges": { "type": "integer", "minimum": 1, "maximum": 20000, "default": 20000 }
+      }
+    },
+    "fetch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "targets": { "type": "string", "enum": ["search", "expand", "all"] },
+        "fields": { "type": "array", "items": { "type": "string", "enum": ["id", "document_id", "body", "source_id", "start_ms", "end_ms", "span"] }, "minItems": 1, "maxItems": 7 },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 64, "default": 64 }
+      }
+    },
+    "explain": { "type": "boolean", "default": false }
   }
 }
