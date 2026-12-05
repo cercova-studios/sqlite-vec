@@ -141,6 +141,7 @@ MODULES = [
     "vec0",
     "vec_each",
     "vec_file_each",
+    "vec_knn_batch",
     "vec_sparse_each",
 ]
 
