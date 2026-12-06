@@ -1,0 +1,83 @@
+examples/search-lab/src/lib.rs
+  s_81fc9b5e5c2c47::t_4503e4971adb01 18
+examples/search-lab/src/bin/search-lab-fixture.rs
+  s_81fc9b5e5c2c47::t_05c317b07d5a1a 88
+  s_f55f118a0afc27::t_aa5b66f273c817 1-8,10,12-87,89-115,117-134,136-160,162-167
+examples/search-lab/tests/conformance/graph.rs
+  s_81fc9b5e5c2c47::t_d0bc7698d927f9 1-677
+examples/search-lab/src/bin/minilm-cascade/main.rs
+  s_81fc9b5e5c2c47::t_48ab3e390d1332 17,151-153,156
+  s_81fc9b5e5c2c47::t_15caad2d818248 142-149,154-155,159-162,179-182
+  s_81fc9b5e5c2c47::t_e2dd948bee0925 51
+  s_81fc9b5e5c2c47::t_c2e5b6613d1f45 157-158
+  s_f55f118a0afc27::t_ed6265c8d03e26 1-16,18-50,52-141,150,163-178,183-218,223-290
+  s_f55f118a0afc27::t_477e54b41c919e 219-222
+examples/search-lab/src/receipt.rs
+  s_81fc9b5e5c2c47::t_47d4b58b4964e1 83-85,187-190,204-207
+  s_81fc9b5e5c2c47::t_1b882511424d10 9,16,33,39-42,53-60,68-82,86
+  s_f55f118a0afc27::t_477e54b41c919e 1-8,10-15,17-32,34-38,43-52,61-67,87-186,191-203,208-397
+examples/search-lab/src/bin/minilm-cascade/case_fold.rs
+  s_f55f118a0afc27::t_ed6265c8d03e26 1,302-304,308-311
+  s_f55f118a0afc27::t_b0ae158b53d09f 2-301,305-307
+.github/workflows/test.yaml
+  s_81fc9b5e5c2c47::t_fddaac4d3477b4 57-78
+examples/search-lab/src/bin/search-lab-receipt.rs
+  s_f55f118a0afc27::t_477e54b41c919e 1,4-5,51
+  s_81fc9b5e5c2c47::t_44e290bbd37219 2-3,6-50,52-67
+examples/search-lab/tests/conformance/adapter.rs
+  s_81fc9b5e5c2c47::t_d0bc7698d927f9 183-192
+  s_81fc9b5e5c2c47::t_c36a8a508b9fcc 58-59,71,80,82,136,141,143,193-194,205-206,215,226,228,313-314,316,354,356,375,388,404,411,413,415,417,432,447,449,463,474-475,479-574
+  s_f55f118a0afc27::t_dd864b192c51f0 1-57,60-70,72-79,81,83-135,137-140,142,144-182,195-204,207-214,216-225,227,229-312,315,317-353,355,357-374,376-387,389-403,405-410,412,414,416,418-431,433-446,448,450-462,464-473,476-478
+examples/search-lab/tests/conformance/cascade.rs
+  s_81fc9b5e5c2c47::t_86afd18b5dda43 1-4,6-28,34-42,45-53,55-84,118,120-448
+  s_f55f118a0afc27::t_b0ae158b53d09f 54,85-117,119
+  s_81fc9b5e5c2c47::t_fdc089318d92b1 5,29-33,43-44
+examples/search-lab/tests/conformance.rs
+  s_81fc9b5e5c2c47::t_86afd18b5dda43 45,49,55,61,65,80,88,103-132,141,146,151,162,167,174,219-221
+  s_81fc9b5e5c2c47::t_d0bc7698d927f9 211-213
+  s_f55f118a0afc27::t_1393987cbbaf6b 1-44,46-48,50-54,56-60,62-64,66-79,81-87,89-102,133-140,142-145,147-150,152-161,163-166,168-173,175-210,214-218
+examples/search-lab/graph-semantics.md
+  s_81fc9b5e5c2c47::t_9877736fd6501c 8-9,15-17
+tests/test-graph.py
+  s_81fc9b5e5c2c47::t_62495e9677040a 265-280,283,286,319,331,374,393
+ARCHITECTURE.md
+  s_81fc9b5e5c2c47::t_f7ae4a39c055f2 236-237,240-241,249-252
+  s_81fc9b5e5c2c47::t_da29115809a0eb 323-325
+  s_81fc9b5e5c2c47::t_143f120136c196 253
+examples/search-lab/Cargo.toml
+  s_81fc9b5e5c2c47::t_1535b738ffbe79 5-12,24
+  s_81fc9b5e5c2c47::t_4ddedb2f2ce9eb 17
+examples/search-lab/README.md
+  s_81fc9b5e5c2c47::t_15d0d8ac42bc8b 14-16,20,110,116-124,400-404,421-439,447
+  s_81fc9b5e5c2c47::t_53e1619ebd4fc2 115
+examples/search-lab/Cargo.lock
+  s_81fc9b5e5c2c47::t_6796f6545f4c85 552-561,601-610,656-670,681-698,736-754,779-793,862-867,1156
+examples/search-lab/tests/conformance/revision.rs
+  s_81fc9b5e5c2c47::t_c9c89e01028a3c 1-12,15-22,24-27,29-51,53-107,109-110,112,114-117,119-131,133,135-136,138,140-143,145-156,158-160,162-164,166-167,170-182,184-185,187,189-194,196-208,210-217,219-223,225-234,236-241,243-305,307-364,366-378,380-409,411-418,420-436,438-485,487-505,507-571,573-581
+examples/search-lab/tests/conformance/source_spans.rs
+  s_81fc9b5e5c2c47::t_476e0b785c1fd6 1-207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "4c0db513c15d4bfde2bb8355bcbc69d8b49098b7",
+  "prompts": {},
+  "sessions": {
+    "s_81fc9b5e5c2c47": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a249b8-41d4-7ba0-b0b3-ebf9df177197",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_f55f118a0afc27": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a249b8-41d4-7ba0-b0b3-ebf9df177197",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
