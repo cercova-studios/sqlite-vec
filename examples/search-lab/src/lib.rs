@@ -16,6 +16,7 @@ use std::{
 mod cascade;
 mod query;
 mod revision_repair;
+mod semantic_match;
 
 pub const OPERATIONS: [&str; 7] = [
     "describe", "search", "traverse", "fetch", "reach", "witness", "query",
@@ -233,11 +234,38 @@ impl Adapter {
         use rmcp::model::{Tool, ToolAnnotations};
         let mut properties: Value = serde_json::from_str(include_str!("tool-arguments.json"))
             .expect("embedded tool schemas");
-        if !self.corpora.iter().any(|(_, c)| c.revision_repair.is_some()) {
-            properties["search"]["preset"]["enum"] = json!(["rrf", "cascade15"]);
-            if let Some(search) = properties["search"].as_object_mut() {
+        let has_repair = self.corpora.iter().any(|(_, c)| c.revision_repair.is_some());
+        let has_match = self
+            .corpora
+            .iter()
+            .any(|(_, c)| c.graph.as_ref().is_some_and(|g| g.edge_id.is_some()));
+        let mut presets = vec!["rrf", "cascade15"];
+        if has_repair {
+            presets.push("revision_repair");
+        }
+        if has_match {
+            presets.push("semantic_match");
+        }
+        properties["search"]["preset"]["enum"] = json!(presets);
+        if let Some(search) = properties["search"].as_object_mut() {
+            if !has_repair {
                 search.remove("revision_intent");
                 search.remove("evictable_span_ids");
+                search.remove("enrich_signature");
+            }
+            if !has_match {
+                for key in [
+                    "target_text",
+                    "target_vector",
+                    "target_embedding_id",
+                    "max_pairs",
+                    "max_matches",
+                    "max_hops",
+                    "work",
+                    "bytes",
+                ] {
+                    search.remove(key);
+                }
             }
         }
         OPERATIONS.iter().map(|op| {
@@ -515,9 +543,12 @@ impl Adapter {
         self.check_corpus_size(c)?;
         let mut pending = None;
         let revision = op == "search" && args.get("preset").is_some_and(|v| v == "revision_repair");
+        let semantic_match =
+            op == "search" && args.get("preset").is_some_and(|v| v == "semantic_match");
         let mut result = match op {
             "describe" => self.describe(c, args)?,
             "search" if revision => self.search_revisions(name, c, args)?,
+            "search" if semantic_match => self.search_semantic_match(c, args)?,
             "search" => self.search(c, args, &mut pending)?,
             "fetch" => match &c.source_spans {
                 Some(files) => self.fetch_spans(name, c, files, args)?,
@@ -604,6 +635,10 @@ impl Adapter {
         if c.revision_repair.is_some() {
             presets.push("revision_repair");
             result["revision_repair_limits"] = revision_repair::limits();
+        }
+        if c.graph.as_ref().is_some_and(|g| g.edge_id.is_some()) {
+            presets.push("semantic_match");
+            result["semantic_match_limits"] = semantic_match::limits();
         }
         if presets.len() > 1 {
             result["search_presets"] = json!(presets);
@@ -706,7 +741,12 @@ impl Adapter {
             Some(v) if v == "rrf" => None,
             Some(v) if v == "cascade15" => Some(c.cascade.as_ref().ok_or_else(||
                 reject("preset_unavailable", "configure cascade for this corpus"))?),
-            _ => return Err(reject("invalid_input", "preset must be rrf, cascade15 or revision_repair")),
+            _ => {
+                return Err(reject(
+                    "invalid_input",
+                    "preset must be rrf, cascade15, revision_repair or semantic_match",
+                ));
+            }
         };
         let query = if cascade.is_some() {
             if mode != "hybrid" {

@@ -672,3 +672,145 @@ fn composed_query_snapshot_survives_concurrent_writer() {
     assert_eq!(q["fetch"]["rows"][0]["span"]["revision"], "rev-2");
     assert_eq!(q["fetch"]["rows"][0]["body"], "fn alpha() { 9 }");
 }
+
+#[test]
+fn semantic_match_recovers_multihop_enforces_max_hops_and_abstains() {
+    let fixture = Fixture::new();
+    let writer = Connection::open(&fixture.database).unwrap();
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fixture.config).unwrap()).unwrap();
+    let ext = cfg["extension"].as_str().unwrap().to_owned();
+    unsafe {
+        writer.load_extension_enable().unwrap();
+        writer.load_extension(&ext, None::<&str>).unwrap();
+        writer.load_extension_disable().unwrap();
+    }
+    writer
+        .execute_batch(
+            "delete from documents; delete from vectors; delete from lexical; delete from edges;
+             create table id_edges(id integer primary key, src integer, dst integer);
+             insert into documents values
+               (1,'d1','ours',0,null,null,'s1','planner derive rules',0,1),
+               (2,'d2','ours',0,null,null,'s2','region scheduler',0,1),
+               (3,'d3','ours',0,null,null,'s3','executor pipeline',0,1),
+               (4,'d4','ours',0,null,null,'s4','kernel flash attention',0,1),
+               (5,'d5','ours',0,null,null,'s5','telemetry metrics log',0,1),
+               (6,'d6','ours',0,null,null,'s6','isolated backup tool',0,1);
+             insert into lexical(rowid,body) select id, body from documents;
+             insert into id_edges values (10,1,2),(11,2,3),(12,3,4),(13,1,5);",
+        )
+        .unwrap();
+    for (id, vec) in [
+        (1, "[1.0, 0.0]"),
+        (2, "[0.7, 0.3]"),
+        (3, "[0.3, 0.7]"),
+        (4, "[0.0, 1.0]"),
+        (5, "[0.9, 0.1]"),
+        (6, "[-1.0, 0.0]"),
+    ] {
+        writer
+            .execute(
+                "insert into vectors(rowid, embedding) values (?1, ?2)",
+                rusqlite::params![id, vec],
+            )
+            .unwrap();
+    }
+    cfg["corpora"]["demo"]["edges"] = json!("id_edges");
+    cfg["corpora"]["demo"]["graph"] = json!({
+        "node_type": "Component",
+        "edge_type": "DEPENDS_ON",
+        "edge_id": "id"
+    });
+    std::fs::write(&fixture.config, serde_json::to_string(&cfg).unwrap()).unwrap();
+
+    let adapter = fixture.adapter();
+    let desc = adapter.call(&request("describe", json!({})));
+    assert_eq!(desc["ok"], true, "{desc}");
+    assert!(
+        desc["search_presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "semantic_match")
+    );
+    assert!(desc["semantic_match_limits"]["hops_max"] == 8);
+
+    // 1. Multi-hop path 1 -> 2 -> 3 -> 4 recovered without fanout noise (5).
+    let res = adapter.call(&request(
+        "search",
+        json!({
+            "preset": "semantic_match",
+            "text": "planner",
+            "vector": [1.0, 0.0],
+            "target_text": "kernel",
+            "target_vector": [0.0, 1.0],
+            "limit": 2,
+            "max_pairs": 4,
+            "max_matches": 1,
+            "max_hops": 4
+        }),
+    ));
+    assert_eq!(res["ok"], true, "{res}");
+    assert_eq!(res["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(res["matches"][0]["nodes"], json!([1, 2, 3, 4]));
+    assert_eq!(res["matches"][0]["edge_ids"], json!([10, 11, 12]));
+    assert_eq!(res["matches"][0]["hops"], 3);
+    assert_eq!(
+        res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4]
+    );
+
+    // 2. max_hops=2 rejects the 3-hop path cleanly.
+    let capped = adapter.call(&request(
+        "search",
+        json!({
+            "preset": "semantic_match",
+            "text": "planner",
+            "vector": [1.0, 0.0],
+            "target_text": "kernel",
+            "target_vector": [0.0, 1.0],
+            "limit": 1,
+            "max_pairs": 1,
+            "max_matches": 1,
+            "max_hops": 2
+        }),
+    ));
+    assert_eq!(capped["ok"], true, "{capped}");
+    assert_eq!(capped["matches"], json!([]));
+    assert_eq!(capped["rows"], json!([]));
+
+    // 3. Unconnected pair abstains cleanly.
+    let unconnected = adapter.call(&request(
+        "search",
+        json!({
+            "preset": "semantic_match",
+            "text": "isolated",
+            "vector": [-1.0, 0.0],
+            "target_text": "kernel",
+            "target_vector": [0.0, 1.0],
+            "limit": 1,
+            "max_pairs": 1
+        }),
+    ));
+    assert_eq!(unconnected["ok"], true, "{unconnected}");
+    assert_eq!(unconnected["matches"], json!([]));
+    assert_eq!(unconnected["witness_calls"], 1);
+
+    // 4. target_text without target_vector/target_embedding_id is rejected.
+    let bad = adapter.call(&request(
+        "search",
+        json!({
+            "preset": "semantic_match",
+            "text": "planner",
+            "vector": [1.0, 0.0],
+            "target_text": "kernel"
+        }),
+    ));
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["code"], "invalid_input");
+}

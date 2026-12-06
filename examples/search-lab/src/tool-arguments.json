@@ -3,9 +3,9 @@
   "search": {
     "preset": {
       "type": "string",
-      "enum": ["rrf", "cascade15", "revision_repair"],
+      "enum": ["rrf", "cascade15", "revision_repair", "semantic_match"],
       "default": "rrf",
-      "description": "cascade15 uses 25 candidates per branch and requires rerank_query. revision_repair returns a source-backed evidence packet, uses 12 candidates per branch, at most 4 evidence spans, and requires revision_intent. Both require host configuration and hybrid mode."
+      "description": "cascade15 uses 25 candidates per branch and requires rerank_query. revision_repair returns a source-backed evidence packet and requires revision_intent. semantic_match anchors hybrid hits and verifies bounded witness paths. All require host configuration and hybrid mode."
     },
     "revision_intent": {
       "type": "string",
@@ -23,6 +23,11 @@
       "maxItems": 4,
       "uniqueItems": true,
       "description": "Optional dispensable base span IDs for revision_repair in compare mode. Evicted from lowest to highest base rank only when needed to fit a pair."
+    },
+    "enrich_signature": {
+      "type": "boolean",
+      "default": false,
+      "description": "For revision_repair, prepend the verified approved signature after repair if the existing evidence still fits."
     },
     "rerank_query": {
       "type": "string",
@@ -72,6 +77,58 @@
       "minimum": 1,
       "maximum": 100,
       "default": 10
+    },
+    "target_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "description": "Optional target FTS5 query for semantic_match; requires target_vector or target_embedding_id."
+    },
+    "target_vector": {
+      "type": "array",
+      "items": {
+        "type": "number",
+        "minimum": -10000000000.0,
+        "maximum": 10000000000.0
+      },
+      "minItems": 1,
+      "maxItems": 4096,
+      "description": "Optional target vector for semantic_match; must match configured dimensions."
+    },
+    "target_embedding_id": {
+      "type": "integer",
+      "minimum": -9223372036854775808,
+      "maximum": 9223372036854775807
+    },
+    "max_pairs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16,
+      "default": 6
+    },
+    "max_matches": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8,
+      "default": 2
+    },
+    "max_hops": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 8,
+      "default": 4
+    },
+    "work": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000,
+      "default": 100000
+    },
+    "bytes": {
+      "type": "integer",
+      "minimum": 128,
+      "maximum": 67108864,
+      "default": 262144
     }
   },
   "traverse": {
