@@ -20660,6 +20660,22 @@ static int batchFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
   }
   memset(topkUsed, 0, (size_t)bCount * sizeof(i64));
 
+  // vec0 buffers recent vector writes in memory and flushes them when one of
+  // its own cursors filters. This scan reads the shadow tables directly, so
+  // route one empty lookup through vec0 to keep read-your-writes.
+  char *zFlushSql = sqlite3_mprintf("SELECT rowid FROM \"%w\" WHERE rowid = -1", zTable);
+  if (!zFlushSql) {
+    rc = SQLITE_NOMEM;
+    goto cleanup;
+  }
+  rc = sqlite3_exec(p->db, zFlushSql, NULL, NULL, NULL);
+  sqlite3_free(zFlushSql);
+  if (rc != SQLITE_OK) {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: cannot flush pending writes for %s: %s",
+                                      zTable, sqlite3_errmsg(p->db));
+    goto cleanup;
+  }
+
   char *zVecShadow = sqlite3_mprintf("%s_vector_chunks%02d", zTable, vecIdx);
   char *zChunksSql = sqlite3_mprintf(
       "SELECT rowid, size, validity, rowids FROM \"%w_chunks\"", zTable);
