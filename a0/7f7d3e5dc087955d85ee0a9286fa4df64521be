@@ -1,0 +1,30 @@
+.agents/skills/sqlite-vec-fast-path-review/SKILL.md
+  s_19f8391ebfce7d::t_ff48c2de700f4a 1-35,40-54,56-65
+  s_16b231b3ca078c::t_30670b3cc4a6c6 36-39,55
+.agents/skills/sqlite-vec-workflow/SKILL.md
+  s_19f8391ebfce7d::t_ff48c2de700f4a 38-41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a07f7d3e5dc087955d85ee0a9286fa4df64521be",
+  "prompts": {},
+  "sessions": {
+    "s_16b231b3ca078c": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22562-c8d2-7c63-a0db-3bf29da08e6a",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_19f8391ebfce7d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a22562-c8d2-7c63-a0db-3bf29da08e6a",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
