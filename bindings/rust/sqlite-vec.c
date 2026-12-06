@@ -260,6 +260,70 @@ static f32 l2_sqr_float_neon(const void *pVect1v, const void *pVect2v,
   return sqrt(sum_scalar);
 }
 
+#ifdef SQLITE_VEC_TEST
+static i64 g_l2_cutoff_vectors_skipped = 0;
+static i64 g_l2_cutoff_dims_skipped = 0;
+#endif
+
+static f32 l2_sqr_float_neon_cutoff(const void *pVect1v, const void *pVect2v,
+                                    size_t qty, f32 cutoff_sqr, int *pSkipped) {
+  const f32 *pVect1 = (const f32 *)pVect1v;
+  const f32 *pVect2 = (const f32 *)pVect2v;
+  size_t rem = qty;
+
+  float32x4_t sum0 = vdupq_n_f32(0);
+  float32x4_t sum1 = vdupq_n_f32(0);
+  float32x4_t sum2 = vdupq_n_f32(0);
+  float32x4_t sum3 = vdupq_n_f32(0);
+
+  while (rem >= 16) {
+    size_t blk = rem >= 64 ? 4 : (rem >> 4);
+    for (size_t b = 0; b < blk; b++) {
+      float32x4_t v1 = vld1q_f32(pVect1);
+      float32x4_t v2 = vld1q_f32(pVect2);
+      float32x4_t diff = vsubq_f32(v1, v2);
+      sum0 = vfmaq_f32(sum0, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum1 = vfmaq_f32(sum1, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum2 = vfmaq_f32(sum2, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+
+      v1 = vld1q_f32(pVect1); v2 = vld1q_f32(pVect2);
+      diff = vsubq_f32(v1, v2);
+      sum3 = vfmaq_f32(sum3, diff, diff);
+      pVect1 += 4; pVect2 += 4;
+    }
+    rem -= blk << 4;
+    if (rem > 0) {
+      f32 partial =
+          vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+      if (partial > cutoff_sqr) {
+        *pSkipped = 1;
+#ifdef SQLITE_VEC_TEST
+        g_l2_cutoff_vectors_skipped++;
+        g_l2_cutoff_dims_skipped += (i64)rem;
+#endif
+        return FLT_MAX;
+      }
+    }
+  }
+
+  f32 sum_scalar =
+      vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
+  for (size_t i = 0; i < rem; i++) {
+    f32 diff = pVect1[i] - pVect2[i];
+    sum_scalar += diff * diff;
+  }
+  return sqrt(sum_scalar);
+}
+
 // Sums are kept in double, as distance_cosine_float() keeps them: each
 // float32x4 load is widened to two float64x2 halves before it is multiplied
 // and added.
@@ -8065,6 +8129,7 @@ struct vec0_query_knn_data {
   // Array of distances of size k. Must be freed with sqlite3_free().
   f32 *distances;
   i64 current_idx;
+  int prefetched;
 };
 void vec0_query_knn_data_clear(struct vec0_query_knn_data *knn_data) {
   if (!knn_data)
@@ -11864,6 +11929,7 @@ static int hnsw_handle_command(vec0_vtab *p, const char *command) {
 
 typedef struct GraphCsr GraphCsr;
 struct GraphCsr {
+  int refs;      // cache + open streaming cursors
   char *zKey;    // "table\x1fsrc\x1fdst"
   u32 dataVersion;
   i64 changes;
@@ -11907,7 +11973,7 @@ static void graph_cache_memory(sqlite3_context *ctx, int argc, sqlite3_value **a
 }
 
 static void graph_csr_free(GraphCsr *g) {
-  if (!g) return;
+  if (!g || --g->refs > 0) return;
   sqlite3_free(g->zKey);
   sqlite3_free(g->ids);
   sqlite3_free(g->off);
@@ -12022,6 +12088,7 @@ static int graph_build(sqlite3 *db, const char *zTable, const char *zSrc,
   GraphCsr *g = sqlite3_malloc(sizeof(*g));
   if (!g) return SQLITE_NOMEM;
   memset(g, 0, sizeof(*g));
+  g->refs = 1;
 
   if (!graph_has_column(db, zTable, zSrc) || !graph_has_column(db, zTable, zDst)) {
     *pzErr = sqlite3_mprintf("graph: cannot read edges %s(%s, %s): no such table or column",
@@ -12213,11 +12280,31 @@ struct graph_vtab {
 typedef struct graph_cursor graph_cursor;
 struct graph_cursor {
   sqlite3_vtab_cursor base;
-  i64 *a;  // output column 0 (bfs: node, path: step)
-  i64 *b;  // output column 1 (bfs: depth, path: node)
+  i64 *a;  // output column 0 (path: step)
+  i64 *b;  // output column 1 (path: node)
   i64 n;
   i64 i;
+  // Streaming state for graph_bfs so LIMIT / EXISTS can stop early.
+  int streaming;
+  int eof;
+  i64 curNode;
+  i64 curDepth;
+  i64 rowid;
+  sqlite3 *db;
+  GraphCsr *g;
+  u32 *bfsQ;
+  u64 *bfsVisited;
+  u64 bfsHead;
+  u64 bfsTail;
+  u64 bfsLevelEnd;
+  u32 bfsEdge;
+  i64 bfsDepth;
+  i64 bfsMaxDepth;
 };
+
+#ifdef SQLITE_VEC_TEST
+static i64 g_graph_bfs_edges_scanned = 0;
+#endif
 
 static int graph_connect_kind(sqlite3 *db, void *pAux, sqlite3_vtab **ppVtab,
                               int kind) {
@@ -12266,10 +12353,27 @@ static int graphOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor) {
   return SQLITE_OK;
 }
 
-static int graphClose(sqlite3_vtab_cursor *cur) {
-  graph_cursor *c = (graph_cursor *)cur;
+static void graph_cursor_reset(graph_cursor *c) {
   sqlite3_free(c->a);
   sqlite3_free(c->b);
+  c->a = NULL;
+  c->b = NULL;
+  c->n = 0;
+  c->i = 0;
+  sqlite3_free(c->bfsQ);
+  sqlite3_free(c->bfsVisited);
+  c->bfsQ = NULL;
+  c->bfsVisited = NULL;
+  graph_csr_free(c->g);
+  c->g = NULL;
+  c->streaming = 0;
+  c->eof = 0;
+  c->rowid = 0;
+}
+
+static int graphClose(sqlite3_vtab_cursor *cur) {
+  graph_cursor *c = (graph_cursor *)cur;
+  graph_cursor_reset(c);
   sqlite3_free(c);
   return SQLITE_OK;
 }
@@ -12320,35 +12424,85 @@ static int graph_push(graph_cursor *c, i64 *cap, i64 a, i64 b) {
   return SQLITE_OK;
 }
 
-/** Level-synchronous BFS; rows are (node, depth) in visit order. */
-static int graph_run_bfs(graph_cursor *c, GraphCsr *g, i64 start, i64 maxDepth) {
-  i64 cap = 0;
-  int rc = graph_push(c, &cap, start, 0);
+/** Initialize streaming level-synchronous BFS; row 0 (start, 0) needs no edge scan. */
+static int graph_start_bfs(graph_cursor *c, sqlite3 *db, GraphCsr *g, int fresh,
+                           i64 start, i64 maxDepth) {
+  c->streaming = 1;
+  c->eof = 0;
+  c->curNode = start;
+  c->curDepth = 0;
+  c->rowid = 0;
+  c->db = db;
+  c->g = g;
+  if (!fresh) g->refs++;
+  c->bfsMaxDepth = maxDepth;
+  if (maxDepth == 0) return SQLITE_OK;
   i64 s = graph_find(g, start);
-  if (rc != SQLITE_OK || s < 0) return rc;
-  u32 gen = graph_next_gen(g);
-  g->tag[s] = gen;
-  // The output rows double as the queue: each level is a contiguous range.
-  u32 *q = sqlite3_malloc64(((u64)g->nNode + 1) * sizeof(u32));
-  if (!q) return SQLITE_NOMEM;
-  u64 head = 0, tail = 0;
-  q[tail++] = (u32)s;
-  for (i64 depth = 1; head < tail && (maxDepth < 0 || depth <= maxDepth); depth++) {
-    u64 end = tail;
-    for (; head < end; head++) {
-      u32 u = q[head];
-      for (u32 e = g->off[u]; e < g->off[u + 1]; e++) {
-        u32 v = g->adj[e];
-        if (g->tag[v] == gen) continue;
-        g->tag[v] = gen;
-        q[tail++] = v;
-        if ((rc = graph_push(c, &cap, g->ids[v], depth)) != SQLITE_OK) goto done;
+  if (s < 0) {
+    c->bfsMaxDepth = 0;
+    return SQLITE_OK;
+  }
+  u64 words = ((u64)g->nNode + 63) / 64;
+  c->bfsQ = sqlite3_malloc64(((u64)g->nNode + 1) * sizeof(u32));
+  c->bfsVisited = sqlite3_malloc64((words ? words : 1) * sizeof(u64));
+  if (!c->bfsQ || !c->bfsVisited) return SQLITE_NOMEM;
+  memset(c->bfsVisited, 0, (words ? words : 1) * sizeof(u64));
+  c->bfsVisited[(u32)s >> 6] |= 1ull << ((u32)s & 63);
+  c->bfsQ[0] = (u32)s;
+  c->bfsHead = 0;
+  c->bfsTail = 1;
+  c->bfsLevelEnd = 1;
+  c->bfsEdge = g->off[(u32)s];
+  c->bfsDepth = 1;
+  return SQLITE_OK;
+}
+
+static int graph_bfs_step(graph_cursor *c) {
+  if (c->bfsMaxDepth == 0 || !c->bfsQ) {
+    c->eof = 1;
+    return SQLITE_OK;
+  }
+  GraphCsr *g = c->g;
+  u64 *vis = c->bfsVisited;
+  u32 scanned = 0;
+  while (c->bfsHead < c->bfsTail) {
+    if (c->bfsHead == c->bfsLevelEnd) {
+      c->bfsDepth++;
+      if (c->bfsMaxDepth >= 0 && c->bfsDepth > c->bfsMaxDepth) {
+        c->eof = 1;
+        return SQLITE_OK;
       }
+      c->bfsLevelEnd = c->bfsTail;
+      c->bfsEdge = g->off[c->bfsQ[c->bfsHead]];
+    }
+    u32 u = c->bfsQ[c->bfsHead];
+    u32 end = g->off[u + 1];
+    while (c->bfsEdge < end) {
+#if SQLITE_VERSION_NUMBER >= 3041000
+      if ((scanned++ & 255u) == 0 && sqlite3_is_interrupted(c->db)) {
+        return SQLITE_INTERRUPT;
+      }
+#endif
+      u32 v = g->adj[c->bfsEdge++];
+#ifdef SQLITE_VEC_TEST
+      g_graph_bfs_edges_scanned++;
+#endif
+      u64 mask = 1ull << (v & 63);
+      if (vis[v >> 6] & mask) continue;
+      vis[v >> 6] |= mask;
+      c->bfsQ[c->bfsTail++] = v;
+      c->curNode = g->ids[v];
+      c->curDepth = c->bfsDepth;
+      c->rowid++;
+      return SQLITE_OK;
+    }
+    c->bfsHead++;
+    if (c->bfsHead < c->bfsLevelEnd) {
+      c->bfsEdge = g->off[c->bfsQ[c->bfsHead]];
     }
   }
-done:
-  sqlite3_free(q);
-  return rc;
+  c->eof = 1;
+  return SQLITE_OK;
 }
 
 /** BFS from source until target; rows are (step, node) from source to target. */
@@ -12404,7 +12558,7 @@ static int graphFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
   UNUSED_PARAMETER(idxStr);
   graph_cursor *c = (graph_cursor *)cur;
   graph_vtab *p = (graph_vtab *)cur->pVtab;
-  c->n = c->i = 0;
+  graph_cursor_reset(c);
   sqlite3_value *arg[GRAPH_NCOL] = {0};
   int j = 0;
   for (int col = GRAPH_COL_TABLE; col < GRAPH_NCOL && j < argc; col++)
@@ -12438,28 +12592,42 @@ static int graphFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
     p->base.zErrMsg = zErr ? zErr : sqlite3_mprintf("graph: %s", sqlite3_errstr(rc));
     return rc == SQLITE_NOMEM ? rc : SQLITE_ERROR;
   }
-  rc = p->kind == GRAPH_BFS ? graph_run_bfs(c, g, x, y) : graph_run_path(c, g, x, y);
+  if (p->kind == GRAPH_BFS) {
+    rc = graph_start_bfs(c, p->db, g, fresh, x, y);
+    if (rc != SQLITE_OK) graph_cursor_reset(c);
+    return rc;
+  }
+  rc = graph_run_path(c, g, x, y);
   if (fresh) graph_csr_free(g);
   return rc;
 }
 
 static int graphNext(sqlite3_vtab_cursor *cur) {
-  ((graph_cursor *)cur)->i++;
+  graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) return graph_bfs_step(c);
+  c->i++;
   return SQLITE_OK;
 }
 
 static int graphEof(sqlite3_vtab_cursor *cur) {
   graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) return c->eof;
   return c->i >= c->n;
 }
 
 static int graphRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid) {
-  *pRowid = ((graph_cursor *)cur)->i;
+  graph_cursor *c = (graph_cursor *)cur;
+  *pRowid = c->streaming ? c->rowid : c->i;
   return SQLITE_OK;
 }
 
 static int graphColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int i) {
   graph_cursor *c = (graph_cursor *)cur;
+  if (c->streaming) {
+    if (i == GRAPH_COL_OUT0) sqlite3_result_int64(ctx, c->curNode);
+    else if (i == GRAPH_COL_OUT1) sqlite3_result_int64(ctx, c->curDepth);
+    return SQLITE_OK;
+  }
   if (i == GRAPH_COL_OUT0) sqlite3_result_int64(ctx, c->a[c->i]);
   else if (i == GRAPH_COL_OUT1) sqlite3_result_int64(ctx, c->b[c->i]);
   return SQLITE_OK;
@@ -13959,6 +14127,29 @@ static int vec0_distance_constraints_satisfied(f32 distance, const char *idxStr,
 }
 
 /**
+ * Return 1 if idxStr/argc contains any lower-bound distance predicate (`>` or
+ * `>=`). Storage providers whose xSearch ABI cannot enforce lower bounds before
+ * top-k selection must fall back to xScan so closer ineligible rows do not
+ * crowd out qualifying matches.
+ */
+static int vec0_has_lower_bound_distance_constraint(const char *idxStr,
+                                                    int argc) {
+  for (int i = 0; i < argc; i++) {
+    int idx = 1 + (i * 4);
+    if (idxStr[idx + 0] != VEC0_IDXSTR_KIND_KNN_DISTANCE_CONSTRAINT) {
+      continue;
+    }
+    vec0_distance_constraint_operator op =
+        (vec0_distance_constraint_operator)idxStr[idx + 1];
+    if (op == VEC0_DISTANCE_CONSTRAINT_GT ||
+        op == VEC0_DISTANCE_CONSTRAINT_GE) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/**
  * Drop the rows of an index backend's KNN result that fail the query's
  * `distance` constraints, keeping the order. vec0BestIndex() omits these
  * constraints from the plan, so SQLite will not re-check them.
@@ -15259,6 +15450,10 @@ static int vec0_zonemap_excludes(vec0_vtab *p, i64 chunk, const char *idxStr,
   return SQLITE_OK;
 }
 
+#ifdef SQLITE_VEC_TEST
+static i64 g_vec0_blob_bytes_read = 0;
+#endif
+
 /* Keep each vector at its normal chunk offset so distance/ranking uses the
  * same filtered bitmap for whole-chunk and selective reads. */
 static int vec0_read_vector_chunk(sqlite3_blob *blob, u8 *data, u8 *selected,
@@ -15271,14 +15466,21 @@ static int vec0_read_vector_chunk(sqlite3_blob *blob, u8 *data, u8 *selected,
     kept += current;
     runs += current && !previous;
     if (kept > count / 8 ||
-        (i64)kept * stride + (i64)runs * 65536 >= (i64)count * stride)
+        (i64)kept * stride + (i64)runs * 65536 >= (i64)count * stride) {
+#ifdef SQLITE_VEC_TEST
+      g_vec0_blob_bytes_read += (i64)count * stride;
+#endif
       return sqlite3_blob_read(blob, data, count * stride, 0);
+    }
     previous = current;
   }
   for (int i = 0; i < count;) {
     if (!bitmap_get(selected, i)) { i++; continue; }
     int start = i++;
     while (i < count && bitmap_get(selected, i)) i++;
+#ifdef SQLITE_VEC_TEST
+    g_vec0_blob_bytes_read += (i64)(i - start) * stride;
+#endif
     int rc = sqlite3_blob_read(blob, data + start * stride,
                                (i - start) * stride, start * stride);
     if (rc != SQLITE_OK) return rc;
@@ -15529,16 +15731,52 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       goto cleanup;
     }
 
+    int use_l2_cutoff =
+        (vector_column->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
+         vector_column->distance_metric == VEC0_DISTANCE_METRIC_L2 &&
+         vector_column->dimensions > 64 &&
+         k_used == k &&
+         isfinite(topk_distances[k - 1]));
+    f32 cutoff_sqr = FLT_MAX;
+    if (use_l2_cutoff) {
+      double c_hi = (double)topk_distances[k - 1] * (1.0 + 1e-5) + 1e-12;
+      double c_sq = c_hi * c_hi;
+      if (isfinite(c_sq) && c_sq < (double)FLT_MAX) {
+        cutoff_sqr = (f32)c_sq;
+      } else {
+        use_l2_cutoff = 0;
+      }
+    }
+
     for (int i = 0; i < p->chunk_size; i++) {
       if (!bitmap_get(b, i)) {
         continue;
       };
 
       size_t stride = vector_column_byte_size(*vector_column);
-      f32 result = vec0_distance_full((const u8 *)baseVectors + i * stride,
-                                      queryVector, vector_column->dimensions,
-                                      vector_column->element_type,
-                                      vector_column->distance_metric);
+      f32 result;
+      if (use_l2_cutoff) {
+        int skipped = 0;
+#ifdef SQLITE_VEC_ENABLE_NEON
+        result = l2_sqr_float_neon_cutoff((const u8 *)baseVectors + i * stride,
+                                          queryVector, vector_column->dimensions,
+                                          cutoff_sqr, &skipped);
+#else
+        result = vec0_distance_full((const u8 *)baseVectors + i * stride,
+                                    queryVector, vector_column->dimensions,
+                                    vector_column->element_type,
+                                    vector_column->distance_metric);
+#endif
+        if (skipped) {
+          bitmap_set(b, i, 0);
+          continue;
+        }
+      } else {
+        result = vec0_distance_full((const u8 *)baseVectors + i * stride,
+                                    queryVector, vector_column->dimensions,
+                                    vector_column->element_type,
+                                    vector_column->distance_metric);
+      }
 
       chunk_distances[i] = result;
     }
@@ -16777,7 +17015,8 @@ static int vec0_knn_storage(vec0_vtab *p, int col, const void *query,
     sqlite3_free(s.distances);
     return SQLITE_NOMEM;
   }
-  if (p->storage->iVersion >= 3 && p->storage->xSearch) {
+  if (p->storage->iVersion >= 3 && p->storage->xSearch &&
+      !vec0_has_lower_bound_distance_constraint(idxStr, argc)) {
     int nOut = 0;
     const i64 *aAllow = rowidsIn ? (const i64 *)rowidsIn->z : NULL;
     int nAllow = rowidsIn ? (int)rowidsIn->length : -1;
@@ -17334,17 +17573,8 @@ static int vec0Filter(sqlite3_vtab_cursor *pVtabCursor, int idxNum,
   switch(query_plan) {
     case VEC0_QUERY_PLAN_FULLSCAN:
       return vec0Filter_fullscan(p, pCur);
-    case VEC0_QUERY_PLAN_KNN: {
-      int rc = vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
-      // The result rowids are known now: let the provider fetch them at once.
-      if (rc == SQLITE_OK && p->storage && p->storage->xPrefetch && pCur->knn_data &&
-          pCur->knn_data->k_used > 0) {
-        rc = vec0_storage_error(p, p->storage->xPrefetch(p->storageHandle,
-                                                         pCur->knn_data->rowids,
-                                                         (int)pCur->knn_data->k_used));
-      }
-      return rc;
-    }
+    case VEC0_QUERY_PLAN_KNN:
+      return vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_POINT:
       return vec0Filter_point(pCur, p, argc, argv);
     default:
@@ -17682,6 +17912,34 @@ static int vec0Column_point(vec0_vtab *pVtab, vec0_cursor *pCur,
   return SQLITE_OK;
 }
 
+/**
+ * Defer storage provider batch prefetch until SQLite first requests a
+ * provider-backed column value (vector or auxiliary) from the KNN cursor.
+ * Queries selecting only rowid, distance, partition, or metadata skip it.
+ */
+static int vec0_knn_ensure_prefetched(vec0_vtab *pVtab,
+                                      struct vec0_query_knn_data *knn,
+                                      sqlite3_context *context) {
+  if (knn->prefetched || !pVtab->storage || !pVtab->storage->xPrefetch) {
+    return SQLITE_OK;
+  }
+  knn->prefetched = 1;
+  if (knn->current_idx >= knn->k_used) {
+    return SQLITE_OK;
+  }
+  int rc = vec0_storage_error(
+      pVtab, pVtab->storage->xPrefetch(pVtab->storageHandle,
+                                       knn->rowids + knn->current_idx,
+                                       (int)(knn->k_used - knn->current_idx)));
+  if (rc != SQLITE_OK) {
+    if (pVtab->base.zErrMsg) {
+      sqlite3_result_error(context, pVtab->base.zErrMsg, -1);
+    }
+    sqlite3_result_error_code(context, rc);
+  }
+  return rc;
+}
+
 static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
                           sqlite3_context *context, int i) {
   if (!pCur->knn_data) {
@@ -17699,10 +17957,14 @@ static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
     return SQLITE_OK;
   }
   else if (vec0_column_idx_is_vector(pVtab, i)) {
+    int rc = vec0_knn_ensure_prefetched(pVtab, pCur->knn_data, context);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
     void *out;
     int sz;
     int vector_idx = vec0_column_idx_to_vector_idx(pVtab, i);
-    int rc = vec0_get_vector_data(
+    rc = vec0_get_vector_data(
         pVtab, pCur->knn_data->rowids[pCur->knn_data->current_idx], vector_idx,
         &out, &sz);
     if (rc != SQLITE_OK) {
@@ -17726,6 +17988,10 @@ static int vec0Column_knn(vec0_vtab *pVtab, vec0_cursor *pCur,
     }
   }
   else if(vec0_column_idx_is_auxiliary(pVtab, i)) {
+    int rc = vec0_knn_ensure_prefetched(pVtab, pCur->knn_data, context);
+    if (rc != SQLITE_OK) {
+      return rc;
+    }
     int auxiliary_idx = vec0_column_idx_to_auxiliary_idx(pVtab, i);
     i64 rowid = pCur->knn_data->rowids[pCur->knn_data->current_idx];
     vec0_result_auxiliary(pVtab, context, rowid, auxiliary_idx);
@@ -19958,6 +20224,609 @@ static sqlite3_module vec0Module = {
   "Commit: " SQLITE_VEC_SOURCE "\n"                                            \
   "Build flags: " SQLITE_VEC_DEBUG_BUILD
 
+
+//////////////////////////////////////////////////////////////////////////////
+// Begin inlined: sqlite-vec-batch.c
+//////////////////////////////////////////////////////////////////////////////
+
+/**
+ * sqlite-vec-batch.c — bounded shared-scan exact KNN batching over vec0 flat
+ * vector columns. #include'd into sqlite-vec.c; batch_register() runs from
+ * sqlite3_vec_init().
+ *
+ *   SELECT query_idx, rowid, distance
+ *   FROM vec_knn_batch('t', 'emb', :queries_blob_or_json, :k [, :allow_rowids_json]);
+ */
+#define VEC_KNN_BATCH_MAX_QUERIES 64
+#define VEC_KNN_BATCH_MAX_K 1024
+#define VEC_KNN_BATCH_MAX_RESULTS 8192
+
+enum {
+  BATCH_COL_QUERY_IDX = 0,
+  BATCH_COL_ROWID = 1,
+  BATCH_COL_DISTANCE = 2,
+  BATCH_COL_TABLE = 3,
+  BATCH_COL_COLUMN = 4,
+  BATCH_COL_QUERIES = 5,
+  BATCH_COL_K = 6,
+  BATCH_COL_ALLOW = 7,
+  BATCH_NCOL = 8
+};
+
+typedef struct batch_vtab batch_vtab;
+struct batch_vtab {
+  sqlite3_vtab base;
+  sqlite3 *db;
+};
+
+typedef struct batch_cursor batch_cursor;
+struct batch_cursor {
+  sqlite3_vtab_cursor base;
+  i64 *q_idx;
+  i64 *rowids;
+  f32 *dists;
+  i64 n;
+  i64 i;
+};
+
+static int batch_i64_cmp(const void *a, const void *b) {
+  i64 va = *(const i64 *)a;
+  i64 vb = *(const i64 *)b;
+  return (va > vb) - (va < vb);
+}
+
+static int batch_i64_contains(const i64 *arr, size_t n, i64 target) {
+  size_t lo = 0, hi = n;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (arr[mid] < target) lo = mid + 1;
+    else if (arr[mid] > target) hi = mid;
+    else return 1;
+  }
+  return 0;
+}
+
+static int batch_parse_i64_json_array(const char *z, i64 **out, size_t *out_n) {
+  *out = NULL;
+  *out_n = 0;
+  const char *p = z;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+  if (*p != '[') return SQLITE_ERROR;
+  p++;
+  size_t cap = 16, n = 0;
+  i64 *arr = sqlite3_malloc64(cap * sizeof(i64));
+  if (!arr) return SQLITE_NOMEM;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == ']') {
+      p++;
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+      if (*p != '\0') { sqlite3_free(arr); return SQLITE_ERROR; }
+      qsort(arr, n, sizeof(i64), batch_i64_cmp);
+      *out = arr;
+      *out_n = n;
+      return SQLITE_OK;
+    }
+    if (n > 0) {
+      if (*p != ',') { sqlite3_free(arr); return SQLITE_ERROR; }
+      p++;
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    }
+    char *end = NULL;
+    long long val = strtoll(p, &end, 10);
+    if (end == p) { sqlite3_free(arr); return SQLITE_ERROR; }
+    p = end;
+    if (n == cap) {
+      cap *= 2;
+      i64 *tmp = sqlite3_realloc64(arr, cap * sizeof(i64));
+      if (!tmp) { sqlite3_free(arr); return SQLITE_NOMEM; }
+      arr = tmp;
+    }
+    arr[n++] = (i64)val;
+  }
+  sqlite3_free(arr);
+  return SQLITE_ERROR;
+}
+
+static int batch_parse_f32_queries_json(const char *z, size_t dims,
+                                        u8 **out_buf, i64 *out_b) {
+  *out_buf = NULL;
+  *out_b = 0;
+  const char *p = z;
+  while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+  if (*p != '[') return SQLITE_ERROR;
+  p++;
+  size_t stride = dims * sizeof(f32);
+  u8 *buf = sqlite3_malloc64(VEC_KNN_BATCH_MAX_QUERIES * stride);
+  if (!buf) return SQLITE_NOMEM;
+  i64 b = 0;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p == ']') {
+      if (b == 0) { sqlite3_free(buf); return SQLITE_ERROR; }
+      *out_buf = buf;
+      *out_b = b;
+      return SQLITE_OK;
+    }
+    if (b > 0) {
+      if (*p != ',') { sqlite3_free(buf); return SQLITE_ERROR; }
+      p++;
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    }
+    if (b >= VEC_KNN_BATCH_MAX_QUERIES || *p != '[') {
+      sqlite3_free(buf);
+      return SQLITE_ERROR;
+    }
+    p++;
+    f32 *dst = (f32 *)(buf + (size_t)b * stride);
+    for (size_t d = 0; d < dims; d++) {
+      while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+      if (d > 0) {
+        if (*p != ',') { sqlite3_free(buf); return SQLITE_ERROR; }
+        p++;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+      }
+      char *end = NULL;
+      double v = strtod(p, &end);
+      if (end == p || !isfinite(v)) { sqlite3_free(buf); return SQLITE_ERROR; }
+      dst[d] = (f32)v;
+      p = end;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ']') { sqlite3_free(buf); return SQLITE_ERROR; }
+    p++;
+    b++;
+  }
+  sqlite3_free(buf);
+  return SQLITE_ERROR;
+}
+
+static int batch_resolve_vec0_column(sqlite3 *db, const char *zTable,
+                                     const char *zCol,
+                                     struct VectorColumnDefinition *outDef,
+                                     int *outVecIdx, int *outChunkSize,
+                                     char **pzErr) {
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(
+      db, "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
+      -1, &stmt, NULL);
+  if (rc != SQLITE_OK) return rc;
+  sqlite3_bind_text(stmt, 1, zTable, -1, SQLITE_STATIC);
+  rc = sqlite3_step(stmt);
+  if (rc != SQLITE_ROW) {
+    sqlite3_finalize(stmt);
+    *pzErr = sqlite3_mprintf("vec_knn_batch: table '%s' not found", zTable);
+    return SQLITE_ERROR;
+  }
+  const char *sql = (const char *)sqlite3_column_text(stmt, 0);
+  const char *lparen = sql ? strchr(sql, '(') : NULL;
+  const char *rparen = sql ? strrchr(sql, ')') : NULL;
+  if (!lparen || !rparen || rparen <= lparen) {
+    sqlite3_finalize(stmt);
+    *pzErr = sqlite3_mprintf("vec_knn_batch: '%s' is not a vec0 table", zTable);
+    return SQLITE_ERROR;
+  }
+
+  int found = 0, vecIdx = 0;
+  int chunkSize = 1024;
+  const char *cur = lparen + 1;
+  while (cur < rparen) {
+    int depth = 0;
+    const char *start = cur;
+    while (cur < rparen && (*cur != ',' || depth > 0)) {
+      if (*cur == '(') depth++;
+      else if (*cur == ')' && depth > 0) depth--;
+      cur++;
+    }
+    struct VectorColumnDefinition def;
+    memset(&def, 0, sizeof(def));
+    if (vec0_parse_vector_column(start, (int)(cur - start), &def) == SQLITE_OK) {
+      if ((size_t)def.name_length == strlen(zCol) &&
+          sqlite3_strnicmp(def.name, zCol, def.name_length) == 0) {
+        *outDef = def;
+        *outVecIdx = vecIdx;
+        found = 1;
+      } else {
+        sqlite3_free(def.name);
+      }
+      vecIdx++;
+    } else {
+      const char *s = start;
+      while (s < cur && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r')) s++;
+      if ((size_t)(cur - s) > 10 && sqlite3_strnicmp(s, "chunk_size", 10) == 0) {
+        const char *eq = s + 10;
+        while (eq < cur && (*eq == ' ' || *eq == '\t')) eq++;
+        if (eq < cur && *eq == '=') {
+          int cs = atoi(eq + 1);
+          if (cs > 0) chunkSize = cs;
+        }
+      }
+    }
+    if (cur < rparen && *cur == ',') cur++;
+  }
+  sqlite3_finalize(stmt);
+  if (!found) {
+    *pzErr = sqlite3_mprintf("vec_knn_batch: vector column '%s.%s' not found", zTable, zCol);
+    return SQLITE_ERROR;
+  }
+  if (outDef->index_type != VEC0_INDEX_TYPE_FLAT) {
+    sqlite3_free(outDef->name);
+    *pzErr = sqlite3_mprintf("vec_knn_batch: only flat vector columns are supported");
+    return SQLITE_ERROR;
+  }
+  *outChunkSize = chunkSize;
+  return SQLITE_OK;
+}
+
+static int batchConnect(sqlite3 *db, void *pAux, int argc,
+                        const char *const *argv, sqlite3_vtab **ppVtab,
+                        char **pzErr) {
+  UNUSED_PARAMETER(pAux); UNUSED_PARAMETER(argc);
+  UNUSED_PARAMETER(argv); UNUSED_PARAMETER(pzErr);
+  int rc = sqlite3_declare_vtab(
+      db,
+      "CREATE TABLE x(query_idx, rowid, distance, table_name hidden,"
+      " column_name hidden, queries hidden, k hidden, allow_rowids hidden)");
+  if (rc != SQLITE_OK) return rc;
+  batch_vtab *p = sqlite3_malloc(sizeof(*p));
+  if (!p) return SQLITE_NOMEM;
+  memset(p, 0, sizeof(*p));
+  p->db = db;
+  *ppVtab = &p->base;
+  return SQLITE_OK;
+}
+
+static int batchDisconnect(sqlite3_vtab *pVtab) {
+  sqlite3_free(pVtab);
+  return SQLITE_OK;
+}
+
+static int batchOpen(sqlite3_vtab *p, sqlite3_vtab_cursor **ppCursor) {
+  UNUSED_PARAMETER(p);
+  batch_cursor *c = sqlite3_malloc(sizeof(*c));
+  if (!c) return SQLITE_NOMEM;
+  memset(c, 0, sizeof(*c));
+  *ppCursor = &c->base;
+  return SQLITE_OK;
+}
+
+static void batch_cursor_reset(batch_cursor *c) {
+  sqlite3_free(c->q_idx);
+  sqlite3_free(c->rowids);
+  sqlite3_free(c->dists);
+  c->q_idx = NULL;
+  c->rowids = NULL;
+  c->dists = NULL;
+  c->n = 0;
+  c->i = 0;
+}
+
+static int batchClose(sqlite3_vtab_cursor *cur) {
+  batch_cursor *c = (batch_cursor *)cur;
+  batch_cursor_reset(c);
+  sqlite3_free(c);
+  return SQLITE_OK;
+}
+
+static int batchBestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *info) {
+  UNUSED_PARAMETER(pVTab);
+  int seen[BATCH_NCOL] = {0};
+  int mask = 0;
+  for (int i = 0; i < info->nConstraint; i++) {
+    const struct sqlite3_index_constraint *c = &info->aConstraint[i];
+    if (c->iColumn < BATCH_COL_TABLE || c->op != SQLITE_INDEX_CONSTRAINT_EQ) continue;
+    if (!c->usable) return SQLITE_CONSTRAINT;
+    if (seen[c->iColumn]) continue;
+    seen[c->iColumn] = i + 1;
+    mask |= 1 << c->iColumn;
+  }
+  int required = (1 << BATCH_COL_TABLE) | (1 << BATCH_COL_COLUMN) |
+                 (1 << BATCH_COL_QUERIES) | (1 << BATCH_COL_K);
+  if ((mask & required) != required) return SQLITE_CONSTRAINT;
+  int argv = 0;
+  for (int col = BATCH_COL_TABLE; col < BATCH_NCOL; col++) {
+    if (!seen[col]) continue;
+    info->aConstraintUsage[seen[col] - 1].argvIndex = ++argv;
+    info->aConstraintUsage[seen[col] - 1].omit = 1;
+  }
+  info->idxNum = mask;
+  info->estimatedCost = 500;
+  info->estimatedRows = 100;
+  return SQLITE_OK;
+}
+
+static void batch_topk_insert(i64 *rowids, f32 *dists, i64 *used, i64 k,
+                              i64 rowid, f32 d) {
+  i64 n = *used;
+  if (n == k && (d > dists[n - 1] || (d == dists[n - 1] && rowid >= rowids[n - 1]))) {
+    return;
+  }
+  i64 pos = n < k ? (*used)++ : n - 1;
+  while (pos > 0 &&
+         (dists[pos - 1] > d || (dists[pos - 1] == d && rowids[pos - 1] > rowid))) {
+    rowids[pos] = rowids[pos - 1];
+    dists[pos] = dists[pos - 1];
+    pos--;
+  }
+  rowids[pos] = rowid;
+  dists[pos] = d;
+}
+
+static int batchFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
+                       int argc, sqlite3_value **argv) {
+  UNUSED_PARAMETER(idxStr);
+  batch_cursor *c = (batch_cursor *)cur;
+  batch_vtab *p = (batch_vtab *)cur->pVtab;
+  batch_cursor_reset(c);
+
+  sqlite3_value *arg[BATCH_NCOL] = {0};
+  int j = 0;
+  for (int col = BATCH_COL_TABLE; col < BATCH_NCOL && j < argc; col++) {
+    if (idxNum & (1 << col)) arg[col] = argv[j++];
+  }
+  const char *zTable = (const char *)sqlite3_value_text(arg[BATCH_COL_TABLE]);
+  const char *zCol = (const char *)sqlite3_value_text(arg[BATCH_COL_COLUMN]);
+  if (!zTable || sqlite3_value_type(arg[BATCH_COL_TABLE]) != SQLITE_TEXT ||
+      !zCol || sqlite3_value_type(arg[BATCH_COL_COLUMN]) != SQLITE_TEXT) {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: table_name and column_name must be text");
+    return SQLITE_ERROR;
+  }
+  if (sqlite3_value_type(arg[BATCH_COL_K]) != SQLITE_INTEGER) {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: k must be an integer");
+    return SQLITE_ERROR;
+  }
+  i64 k = sqlite3_value_int64(arg[BATCH_COL_K]);
+  if (k < 1 || k > VEC_KNN_BATCH_MAX_K) {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: k must be in [1, %d]", VEC_KNN_BATCH_MAX_K);
+    return SQLITE_ERROR;
+  }
+
+  struct VectorColumnDefinition colDef;
+  int vecIdx = 0, chunkSize = 0;
+  char *zErr = NULL;
+  int rc = batch_resolve_vec0_column(p->db, zTable, zCol, &colDef, &vecIdx,
+                                     &chunkSize, &zErr);
+  if (rc != SQLITE_OK) {
+    p->base.zErrMsg = zErr;
+    return rc == SQLITE_NOMEM ? rc : SQLITE_ERROR;
+  }
+
+  size_t stride = vector_column_byte_size(colDef);
+  u8 *qBuf = NULL;
+  int ownQBuf = 0;
+  const u8 *queries = NULL;
+  i64 bCount = 0;
+  int qType = sqlite3_value_type(arg[BATCH_COL_QUERIES]);
+  if (qType == SQLITE_BLOB) {
+    int nBytes = sqlite3_value_bytes(arg[BATCH_COL_QUERIES]);
+    if (nBytes <= 0 || (size_t)nBytes % stride != 0) {
+      p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: queries blob size must be a positive multiple of %zu", stride);
+      return SQLITE_ERROR;
+    }
+    bCount = (i64)((size_t)nBytes / stride);
+    queries = (const u8 *)sqlite3_value_blob(arg[BATCH_COL_QUERIES]);
+  } else if (qType == SQLITE_TEXT &&
+             colDef.element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
+    const char *zQ = (const char *)sqlite3_value_text(arg[BATCH_COL_QUERIES]);
+    if (!zQ || batch_parse_f32_queries_json(zQ, colDef.dimensions, &qBuf, &bCount) != SQLITE_OK) {
+      p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: invalid JSON queries array");
+      return SQLITE_ERROR;
+    }
+    ownQBuf = 1;
+    queries = qBuf;
+  } else {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: queries must be a packed BLOB or float32 JSON array");
+    return SQLITE_ERROR;
+  }
+
+  if (bCount < 1 || bCount > VEC_KNN_BATCH_MAX_QUERIES ||
+      bCount * k > VEC_KNN_BATCH_MAX_RESULTS) {
+    if (ownQBuf) sqlite3_free(qBuf);
+    p->base.zErrMsg = sqlite3_mprintf(
+        "vec_knn_batch: batch size %lld and total results %lld exceed limits (%d queries, %d results)",
+        bCount, bCount * k, VEC_KNN_BATCH_MAX_QUERIES, VEC_KNN_BATCH_MAX_RESULTS);
+    return SQLITE_ERROR;
+  }
+
+  i64 *allowRowids = NULL;
+  size_t nAllow = 0;
+  int hasAllow = 0;
+  if (arg[BATCH_COL_ALLOW] && sqlite3_value_type(arg[BATCH_COL_ALLOW]) != SQLITE_NULL) {
+    if (sqlite3_value_type(arg[BATCH_COL_ALLOW]) != SQLITE_TEXT) {
+      if (ownQBuf) sqlite3_free(qBuf);
+      p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: allow_rowids must be a JSON integer array");
+      return SQLITE_ERROR;
+    }
+    const char *zAllow = (const char *)sqlite3_value_text(arg[BATCH_COL_ALLOW]);
+    int arc = batch_parse_i64_json_array(zAllow, &allowRowids, &nAllow);
+    if (arc != SQLITE_OK) {
+      if (ownQBuf) sqlite3_free(qBuf);
+      p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: invalid allow_rowids JSON array");
+      return arc == SQLITE_NOMEM ? arc : SQLITE_ERROR;
+    }
+    hasAllow = 1;
+  }
+
+  i64 *topkRowids = sqlite3_malloc64((size_t)(bCount * k) * sizeof(i64));
+  f32 *topkDists = sqlite3_malloc64((size_t)(bCount * k) * sizeof(f32));
+  i64 *topkUsed = sqlite3_malloc64((size_t)bCount * sizeof(i64));
+  u8 *baseVectors = sqlite3_malloc64((size_t)chunkSize * stride);
+  u8 *bm = sqlite3_malloc64((size_t)(chunkSize / 8 + 1));
+  sqlite3_stmt *stmtChunks = NULL;
+  sqlite3_blob *blobVectors = NULL;
+  if (!topkRowids || !topkDists || !topkUsed || !baseVectors || !bm) {
+    rc = SQLITE_NOMEM;
+    goto cleanup;
+  }
+  memset(topkUsed, 0, (size_t)bCount * sizeof(i64));
+
+  // vec0 buffers recent vector writes in memory and flushes them when one of
+  // its own cursors filters. This scan reads the shadow tables directly, so
+  // route one empty lookup through vec0 to keep read-your-writes.
+  char *zFlushSql = sqlite3_mprintf("SELECT rowid FROM \"%w\" WHERE rowid = -1", zTable);
+  if (!zFlushSql) {
+    rc = SQLITE_NOMEM;
+    goto cleanup;
+  }
+  rc = sqlite3_exec(p->db, zFlushSql, NULL, NULL, NULL);
+  sqlite3_free(zFlushSql);
+  if (rc != SQLITE_OK) {
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: cannot flush pending writes for %s: %s",
+                                      zTable, sqlite3_errmsg(p->db));
+    goto cleanup;
+  }
+
+  char *zVecShadow = sqlite3_mprintf("%s_vector_chunks%02d", zTable, vecIdx);
+  char *zChunksSql = sqlite3_mprintf(
+      "SELECT rowid, size, validity, rowids FROM \"%w_chunks\"", zTable);
+  if (!zVecShadow || !zChunksSql) {
+    sqlite3_free(zVecShadow);
+    sqlite3_free(zChunksSql);
+    rc = SQLITE_NOMEM;
+    goto cleanup;
+  }
+  rc = sqlite3_prepare_v2(p->db, zChunksSql, -1, &stmtChunks, NULL);
+  sqlite3_free(zChunksSql);
+  if (rc != SQLITE_OK) {
+    sqlite3_free(zVecShadow);
+    p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: cannot read %s_chunks", zTable);
+    goto cleanup;
+  }
+
+  vec0_distance_fn distFn = vec0_distance_resolve(colDef.element_type, colDef.distance_metric);
+  while ((rc = sqlite3_step(stmtChunks)) == SQLITE_ROW) {
+    i64 chunkId = sqlite3_column_int64(stmtChunks, 0);
+    i64 rowCount = sqlite3_column_int64(stmtChunks, 1);
+    const u8 *validity = sqlite3_column_blob(stmtChunks, 2);
+    const i64 *chunkRowids = (const i64 *)sqlite3_column_blob(stmtChunks, 3);
+    if (!validity || !chunkRowids || rowCount <= 0) continue;
+
+    memset(bm, 0, (size_t)(chunkSize / 8 + 1));
+    int any = 0;
+    for (int i = 0; i < chunkSize; i++) {
+      if (!bitmap_get((u8 *)validity, i)) continue;
+      if (hasAllow && !batch_i64_contains(allowRowids, nAllow, chunkRowids[i])) continue;
+      bitmap_set(bm, i, 1);
+      any = 1;
+    }
+    if (!any) continue;
+
+    rc = sqlite3_blob_open(p->db, "main", zVecShadow, "vectors", chunkId, 0, &blobVectors);
+    if (rc != SQLITE_OK) {
+      p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: cannot open vectors blob for chunk %lld", chunkId);
+      goto cleanup_shadow;
+    }
+    rc = vec0_read_vector_chunk(blobVectors, baseVectors, bm, chunkSize, (int)stride);
+    sqlite3_blob_close(blobVectors);
+    blobVectors = NULL;
+    if (rc != SQLITE_OK) goto cleanup_shadow;
+
+    for (int i = 0; i < chunkSize; i++) {
+      if (!bitmap_get(bm, i)) continue;
+      const u8 *vec = baseVectors + (size_t)i * stride;
+      i64 rowid = chunkRowids[i];
+      for (i64 q = 0; q < bCount; q++) {
+        f32 d = distFn(vec, queries + (size_t)q * stride, &colDef.dimensions);
+        batch_topk_insert(topkRowids + q * k, topkDists + q * k, &topkUsed[q], k, rowid, d);
+      }
+    }
+  }
+  if (rc != SQLITE_DONE) goto cleanup_shadow;
+  rc = SQLITE_OK;
+
+  i64 total = 0;
+  for (i64 q = 0; q < bCount; q++) total += topkUsed[q];
+  if (total > 0) {
+    c->q_idx = sqlite3_malloc64((size_t)total * sizeof(i64));
+    c->rowids = sqlite3_malloc64((size_t)total * sizeof(i64));
+    c->dists = sqlite3_malloc64((size_t)total * sizeof(f32));
+    if (!c->q_idx || !c->rowids || !c->dists) {
+      batch_cursor_reset(c);
+      rc = SQLITE_NOMEM;
+      goto cleanup_shadow;
+    }
+    i64 out = 0;
+    for (i64 q = 0; q < bCount; q++) {
+      for (i64 r = 0; r < topkUsed[q]; r++) {
+        c->q_idx[out] = q;
+        c->rowids[out] = topkRowids[q * k + r];
+        c->dists[out] = topkDists[q * k + r];
+        out++;
+      }
+    }
+    c->n = total;
+  }
+
+cleanup_shadow:
+  sqlite3_free(zVecShadow);
+cleanup:
+  if (blobVectors) sqlite3_blob_close(blobVectors);
+  sqlite3_finalize(stmtChunks);
+  sqlite3_free(topkRowids);
+  sqlite3_free(topkDists);
+  sqlite3_free(topkUsed);
+  sqlite3_free(baseVectors);
+  sqlite3_free(bm);
+  sqlite3_free(allowRowids);
+  if (ownQBuf) sqlite3_free(qBuf);
+  sqlite3_free(colDef.name);
+  return rc;
+}
+
+static int batchNext(sqlite3_vtab_cursor *cur) {
+  ((batch_cursor *)cur)->i++;
+  return SQLITE_OK;
+}
+
+static int batchEof(sqlite3_vtab_cursor *cur) {
+  batch_cursor *c = (batch_cursor *)cur;
+  return c->i >= c->n;
+}
+
+static int batchRowid(sqlite3_vtab_cursor *cur, sqlite_int64 *pRowid) {
+  *pRowid = ((batch_cursor *)cur)->i;
+  return SQLITE_OK;
+}
+
+static int batchColumn(sqlite3_vtab_cursor *cur, sqlite3_context *ctx, int i) {
+  batch_cursor *c = (batch_cursor *)cur;
+  if (i == BATCH_COL_QUERY_IDX) sqlite3_result_int64(ctx, c->q_idx[c->i]);
+  else if (i == BATCH_COL_ROWID) sqlite3_result_int64(ctx, c->rowids[c->i]);
+  else if (i == BATCH_COL_DISTANCE) sqlite3_result_double(ctx, c->dists[c->i]);
+  return SQLITE_OK;
+}
+
+#if SQLITE_VERSION_NUMBER >= 3044000
+#define BATCH_MODULE_TAIL 0, 0
+#else
+#define BATCH_MODULE_TAIL 0
+#endif
+
+static sqlite3_module vec_knn_batchModule = {
+  /* iVersion    */ 0,
+  /* xCreate     */ 0,
+  /* xConnect    */ batchConnect,
+  /* xBestIndex  */ batchBestIndex,
+  /* xDisconnect */ batchDisconnect,
+  /* xDestroy    */ 0,
+  /* xOpen       */ batchOpen,
+  /* xClose      */ batchClose,
+  /* xFilter     */ batchFilter,
+  /* xNext       */ batchNext,
+  /* xEof        */ batchEof,
+  /* xColumn     */ batchColumn,
+  /* xRowid      */ batchRowid,
+  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, BATCH_MODULE_TAIL
+};
+
+static int batch_register(sqlite3 *db, char **pzErrMsg) {
+  UNUSED_PARAMETER(pzErrMsg);
+  return sqlite3_create_module(db, "vec_knn_batch", &vec_knn_batchModule, NULL);
+}
+//////////////////////////////////////////////////////////////////////////////
+// End inlined: sqlite-vec-batch.c
+//////////////////////////////////////////////////////////////////////////////
+
 SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
                                     const sqlite3_api_routines *pApi) {
 #ifndef SQLITE_CORE
@@ -20051,7 +20920,9 @@ SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
     }
   }
 
-  return graph_register(db, pzErrMsg);
+  rc = graph_register(db, pzErrMsg);
+  if (rc != SQLITE_OK) return rc;
+  return batch_register(db, pzErrMsg);
 }
 
 

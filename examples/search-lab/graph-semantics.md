@@ -5,17 +5,16 @@ catalog/scope rules. Run them before changing graph execution or the host adapte
 They establish G0's baseline for the limited G1 `reach` operation.
 
 ```sh
-cargo build --release --locked --manifest-path examples/search-lab/Cargo.toml
-uv run --project examples/search-lab --group dev pytest -q \
-  examples/search-lab/test_graph_semantics.py
+cargo test --release --locked --manifest-path examples/search-lab/Cargo.toml \
+  --test conformance graph::
 ```
 
 The tests require a built `dist/vec0.dylib` or `dist/vec0.so`, as described in the
 [adapter setup](README.md#run-the-fixture). The
 [JSON fixtures](graph-fixtures.json) contain graph data and handwritten expected
-rows. The test-only [oracle](graph_oracle.py) computes shortest distances with
-Floyd-Warshall all-pairs relaxation. It imports neither SQLite nor adapter/native
-traversal code. Its cubic cost is appropriate only for these tiny test graphs.
+rows. The test-only [oracle](tests/conformance/graph.rs) computes shortest distances
+with Floyd–Warshall all-pairs relaxation over the fixture edges. Its cubic cost
+is appropriate only for these tiny test graphs.
 
 ## Identity and multiplicity
 

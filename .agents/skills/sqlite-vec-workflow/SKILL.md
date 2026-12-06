@@ -35,6 +35,10 @@ regression; for research, state a question, fixed inputs and an independent orac
 Read callers and transaction behavior before changing the implementation. Preserve
 the SQLite-only C dependency boundary and existing CLI/MCP/read-only contracts.
 
+For query pruning, selective reads, kernel changes or top-k optimization,
+use the [fast-path review](../sqlite-vec-fast-path-review/SKILL.md) to check
+results, path selection, and performance separately.
+
 Run relevant baseline/candidate checks. The bootstrap is a starting check, not
 the full profile-specific suite. Keep reusable micro-benchmarks under `experiments/`. Record experiment
 protocols, hashes, measurements, counterexamples, and limitations on a GitHub

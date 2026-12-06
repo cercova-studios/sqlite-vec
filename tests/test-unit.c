@@ -2470,6 +2470,759 @@ static void test_storage_abi_v3_search_and_stats(void) {
   printf("  All storage ABI v3 tests passed.\n");
 }
 
+typedef struct MockV3ExactStore {
+  int n_rows;
+  float vecs[5][2];
+  const char *payloads[5];
+  int search_calls;
+  int scan_calls;
+  int prefetch_calls;
+  int prefetched_rows;
+  int column_calls;
+  int read_calls;
+  int fail_prefetch_rc;
+  int fail_column_rc;
+  int fail_read_rc;
+  const char *last_err;
+} MockV3ExactStore;
+
+static MockV3ExactStore g_mock_v3_exact;
+
+static void mock_v3_exact_reset_counters(void) {
+  g_mock_v3_exact.search_calls = 0;
+  g_mock_v3_exact.scan_calls = 0;
+  g_mock_v3_exact.prefetch_calls = 0;
+  g_mock_v3_exact.prefetched_rows = 0;
+  g_mock_v3_exact.column_calls = 0;
+  g_mock_v3_exact.read_calls = 0;
+  g_mock_v3_exact.fail_prefetch_rc = SQLITE_OK;
+  g_mock_v3_exact.fail_column_rc = SQLITE_OK;
+  g_mock_v3_exact.fail_read_rc = SQLITE_OK;
+  g_mock_v3_exact.last_err = "";
+}
+
+static int mock_v3_exact_open(sqlite3 *db, const char *zSchema, const char *zTable,
+                              const char *zUri, int bCreate, int nAux,
+                              const char *const *azAux, const int *aAuxType, int nVec,
+                              const char *const *azVec, const int *aVecBytes,
+                              const int *aVecDims, sqlite3_vec_storage **ppStore,
+                              char **pzErr) {
+  (void)db; (void)zSchema; (void)zTable; (void)zUri; (void)bCreate;
+  (void)nAux; (void)azAux; (void)aAuxType; (void)nVec; (void)azVec;
+  (void)aVecBytes; (void)aVecDims; (void)pzErr;
+  mock_v3_exact_reset_counters();
+  *ppStore = (sqlite3_vec_storage *)&g_mock_v3_exact;
+  return SQLITE_OK;
+}
+
+static int mock_v3_exact_column(sqlite3_vec_storage *p, sqlite3_int64 r, int c,
+                                sqlite3_context *ctx) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  (void)c;
+  m->column_calls++;
+  if (m->fail_column_rc != SQLITE_OK) {
+    m->last_err = "mock column read error";
+    return m->fail_column_rc;
+  }
+  if (r < 1 || r > m->n_rows) {
+    sqlite3_result_null(ctx);
+    return SQLITE_OK;
+  }
+  sqlite3_result_text(ctx, m->payloads[r - 1], -1, SQLITE_STATIC);
+  return SQLITE_OK;
+}
+
+static int mock_v3_exact_read(sqlite3_vec_storage *p, sqlite3_int64 r, int c,
+                              const void **pp, int *pn) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  (void)c;
+  m->read_calls++;
+  if (m->fail_read_rc != SQLITE_OK) {
+    m->last_err = "mock vector read error";
+    return m->fail_read_rc;
+  }
+  if (r < 1 || r > m->n_rows) {
+    *pp = NULL;
+    *pn = 0;
+    return SQLITE_OK;
+  }
+  *pp = m->vecs[r - 1];
+  *pn = (int)sizeof(m->vecs[0]);
+  return SQLITE_OK;
+}
+
+static int mock_v3_exact_scan(sqlite3_vec_storage *p, int c,
+                              int (*cb)(void *, sqlite3_int64, const void *, int),
+                              void *arg) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  (void)c;
+  m->scan_calls++;
+  for (int i = 0; i < m->n_rows; i++) {
+    int rc = cb(arg, i + 1, m->vecs[i], (int)sizeof(m->vecs[i]));
+    if (rc != SQLITE_OK) return rc;
+  }
+  return SQLITE_OK;
+}
+
+static int mock_v3_exact_prefetch(sqlite3_vec_storage *p, const sqlite3_int64 *a, int n) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  (void)a;
+  m->prefetch_calls++;
+  m->prefetched_rows += n;
+  if (m->fail_prefetch_rc != SQLITE_OK) {
+    m->last_err = "mock prefetch io error";
+    return m->fail_prefetch_rc;
+  }
+  return SQLITE_OK;
+}
+
+static const char *mock_v3_exact_errmsg(sqlite3_vec_storage *p) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  return m->last_err ? m->last_err : "";
+}
+
+static float mock_l2_2d(const float *a, const float *b) {
+  float dx = a[0] - b[0];
+  float dy = a[1] - b[1];
+  return sqrtf(dx * dx + dy * dy);
+}
+
+static int mock_v3_exact_search(sqlite3_vec_storage *p, int iVec, const void *pQuery,
+                                int nQueryBytes, int metric, sqlite3_int64 k,
+                                const sqlite3_int64 *aAllow, int nAllow,
+                                sqlite3_int64 *aOutRowids, float *aOutDistances,
+                                int *pnOut) {
+  MockV3ExactStore *m = (MockV3ExactStore *)p;
+  (void)iVec; (void)nQueryBytes; (void)metric;
+  m->search_calls++;
+  const float *q = (const float *)pQuery;
+  sqlite3_int64 ids[5];
+  float dists[5];
+  int n = 0;
+  for (int i = 0; i < m->n_rows; i++) {
+    sqlite3_int64 rowid = i + 1;
+    if (aAllow && nAllow >= 0) {
+      int ok = 0;
+      for (int j = 0; j < nAllow; j++) {
+        if (aAllow[j] == rowid) { ok = 1; break; }
+      }
+      if (!ok) continue;
+    }
+    float d = mock_l2_2d(q, m->vecs[i]);
+    int pos = n++;
+    while (pos > 0 && dists[pos - 1] > d) {
+      ids[pos] = ids[pos - 1];
+      dists[pos] = dists[pos - 1];
+      pos--;
+    }
+    ids[pos] = rowid;
+    dists[pos] = d;
+  }
+  int out = n < (int)k ? n : (int)k;
+  for (int i = 0; i < out; i++) {
+    aOutRowids[i] = ids[i];
+    aOutDistances[i] = dists[i];
+  }
+  *pnOut = out;
+  return SQLITE_OK;
+}
+
+static const sqlite3_vec_storage_methods g_mock_v3_exact_methods = {
+  SQLITE_VEC_STORAGE_VERSION,
+  mock_v3_exact_open, mock_v3_close, mock_v3_destroy, mock_v3_rename,
+  mock_v3_put, mock_v3_set, mock_v3_set_vec, mock_v3_delete,
+  mock_v3_exact_column, mock_v3_exact_read, mock_v3_exact_scan, mock_v3_exact_prefetch,
+  mock_v3_tx0, mock_v3_tx0, mock_v3_tx0, mock_v3_tx1, mock_v3_tx1, mock_v3_tx1,
+  mock_v3_exact_errmsg, mock_v3_command, mock_v3_exact_search, mock_v3_stats
+};
+
+typedef struct ExactBounds {
+  int has_gt; float gt_val;
+  int has_ge; float ge_val;
+  int has_lt; float lt_val;
+  int has_le; float le_val;
+} ExactBounds;
+
+static int exact_ref_rowid_allowed(sqlite3_int64 rowid,
+                                   const sqlite3_int64 *allow, int n_allow) {
+  if (!allow || n_allow < 0) return 1;
+  for (int j = 0; j < n_allow; j++) {
+    if (allow[j] == rowid) return 1;
+  }
+  return 0;
+}
+
+static int exact_ref_dist_matches(float d, const ExactBounds *b) {
+  if (b->has_gt && !(d > b->gt_val)) return 0;
+  if (b->has_ge && !(d >= b->ge_val)) return 0;
+  if (b->has_lt && !(d < b->lt_val)) return 0;
+  if (b->has_le && !(d <= b->le_val)) return 0;
+  return 1;
+}
+
+static int exact_ref_query(const float *q, int k, const ExactBounds *b,
+                           const sqlite3_int64 *allow, int n_allow,
+                           sqlite3_int64 *out_ids, float *out_dists) {
+  sqlite3_int64 ids[5];
+  float dists[5];
+  int n = 0;
+  for (int i = 0; i < g_mock_v3_exact.n_rows; i++) {
+    sqlite3_int64 rowid = i + 1;
+    if (!exact_ref_rowid_allowed(rowid, allow, n_allow)) continue;
+    float d = mock_l2_2d(q, g_mock_v3_exact.vecs[i]);
+    if (!exact_ref_dist_matches(d, b)) continue;
+    int pos = n++;
+    while (pos > 0 && dists[pos - 1] > d) {
+      ids[pos] = ids[pos - 1];
+      dists[pos] = dists[pos - 1];
+      pos--;
+    }
+    ids[pos] = rowid;
+    dists[pos] = d;
+  }
+  int out = n < k ? n : k;
+  for (int i = 0; i < out; i++) {
+    out_ids[i] = ids[i];
+    out_dists[i] = dists[i];
+  }
+  return out;
+}
+
+static void assert_query_matches_exact(sqlite3 *db, const char *sql,
+                                       const float *q, int k,
+                                       int has_gt, float gt_val,
+                                       int has_ge, float ge_val,
+                                       int has_lt, float lt_val,
+                                       int has_le, float le_val,
+                                       const sqlite3_int64 *allow, int n_allow,
+                                       int expect_search, int expect_scan) {
+  ExactBounds b = {has_gt, gt_val, has_ge, ge_val, has_lt, lt_val, has_le, le_val};
+  sqlite3_int64 ref_ids[5];
+  float ref_dists[5];
+  int ref_n = exact_ref_query(q, k, &b, allow, n_allow, ref_ids, ref_dists);
+  mock_v3_exact_reset_counters();
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK);
+  int got_n = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    assert(got_n < ref_n);
+    assert(sqlite3_column_int64(stmt, 0) == ref_ids[got_n]);
+    double got_d = sqlite3_column_double(stmt, 1);
+    assert(fabs(got_d - (double)ref_dists[got_n]) < 1e-5);
+    got_n++;
+  }
+  assert(got_n == ref_n);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.search_calls == expect_search);
+  assert(g_mock_v3_exact.scan_calls == expect_scan);
+}
+
+static void test_storage_abi_v3_distance_eligibility(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_set_clientdata(db, SQLITE_VEC_STORAGE_KEY_PREFIX "mockv3exact",
+                                (void *)&g_mock_v3_exact_methods, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tv3d USING vec0(v float[2], storage=mockv3exact);",
+                      NULL, NULL, NULL) == SQLITE_OK);
+
+  // Issue #38 repro: query [0,1], row 1 [1,0], row 2 [0,1], k = 1 AND distance > 0.5 -> row 1.
+  g_mock_v3_exact.n_rows = 2;
+  g_mock_v3_exact.vecs[0][0] = 1.0f; g_mock_v3_exact.vecs[0][1] = 0.0f;
+  g_mock_v3_exact.vecs[1][0] = 0.0f; g_mock_v3_exact.vecs[1][1] = 1.0f;
+  float q_repro[2] = {0.0f, 1.0f};
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,1]' AND k = 1 AND distance > 0.5",
+      q_repro, 1, 1, 0.5f, 0, 0, 0, 0, 0, 0, NULL, -1, 0, 1);
+
+  // 5-row fixture at exact L2 distances 0.0, 0.5, 1.0, 1.5, 2.0 from [0,0].
+  g_mock_v3_exact.n_rows = 5;
+  for (int i = 0; i < 5; i++) {
+    g_mock_v3_exact.vecs[i][0] = 0.5f * (float)i;
+    g_mock_v3_exact.vecs[i][1] = 0.0f;
+  }
+  float q0[2] = {0.0f, 0.0f};
+
+  // Unconstrained and upper-bound-only queries stay on xSearch fast path.
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2",
+      q0, 2, 0, 0, 0, 0, 0, 0, 0, 0, NULL, -1, 1, 0);
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 3 AND distance < 1.0",
+      q0, 3, 0, 0, 0, 0, 1, 1.0f, 0, 0, NULL, -1, 1, 0);
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 3 AND distance <= 1.0",
+      q0, 3, 0, 0, 0, 0, 0, 0, 1, 1.0f, NULL, -1, 1, 0);
+
+  // Lower-bound predicates (> and >=) including cutoff equality fall back to xScan.
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 1 AND distance > 0.5",
+      q0, 1, 1, 0.5f, 0, 0, 0, 0, 0, 0, NULL, -1, 0, 1);
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2 AND distance >= 0.5",
+      q0, 2, 0, 0, 1, 0.5f, 0, 0, 0, 0, NULL, -1, 0, 1);
+
+  // Combined lower + upper bounds fall back to xScan.
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2 AND distance >= 0.5 AND distance <= 1.5",
+      q0, 2, 0, 0, 1, 0.5f, 0, 0, 1, 1.5f, NULL, -1, 0, 1);
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2 AND distance > 0.5 AND distance < 1.5",
+      q0, 2, 1, 0.5f, 0, 0, 1, 1.5f, 0, 0, NULL, -1, 0, 1);
+
+  // Rowid allowlists combined with upper, lower, and combined bounds.
+  sqlite3_int64 allow1[3] = {2, 3, 4};
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2 AND rowid IN (2, 3, 4) AND distance <= 1.0",
+      q0, 2, 0, 0, 0, 0, 0, 0, 1, 1.0f, allow1, 3, 1, 0);
+  sqlite3_int64 allow2[3] = {1, 3, 5};
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 1 AND rowid IN (1, 3, 5) AND distance > 0.5",
+      q0, 1, 1, 0.5f, 0, 0, 0, 0, 0, 0, allow2, 3, 0, 1);
+  sqlite3_int64 allow3[4] = {1, 2, 3, 5};
+  assert_query_matches_exact(
+      db, "SELECT rowid, distance FROM tv3d WHERE v MATCH '[0,0]' AND k = 2 AND rowid IN (1, 2, 3, 5) AND distance >= 1.0 AND distance < 2.0",
+      q0, 2, 0, 0, 1, 1.0f, 1, 2.0f, 0, 0, allow3, 4, 0, 1);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All storage ABI v3 distance eligibility tests passed.\n");
+}
+
+static void test_storage_abi_v3_lazy_prefetch(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_set_clientdata(db, SQLITE_VEC_STORAGE_KEY_PREFIX "mockv3exact",
+                                (void *)&g_mock_v3_exact_methods, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tv3p USING vec0(v float[2], +payload text, storage=mockv3exact);",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db,
+                      "INSERT INTO tv3p(rowid, v, payload) VALUES "
+                      "(1, '[0,0]', 'row-1'), "
+                      "(2, '[1,0]', 'row-2'), "
+                      "(3, '[2,0]', 'row-3');",
+                      NULL, NULL, NULL) == SQLITE_OK);
+
+  g_mock_v3_exact.n_rows = 3;
+  g_mock_v3_exact.vecs[0][0] = 0.0f; g_mock_v3_exact.vecs[0][1] = 0.0f;
+  g_mock_v3_exact.vecs[1][0] = 1.0f; g_mock_v3_exact.vecs[1][1] = 0.0f;
+  g_mock_v3_exact.vecs[2][0] = 2.0f; g_mock_v3_exact.vecs[2][1] = 0.0f;
+  g_mock_v3_exact.payloads[0] = "row-1";
+  g_mock_v3_exact.payloads[1] = "row-2";
+  g_mock_v3_exact.payloads[2] = "row-3";
+
+  // 1. IDs-only query triggers zero prefetch and zero payload reads.
+  mock_v3_exact_reset_counters();
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tv3p WHERE v MATCH '[0,0]' AND k = 3",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  for (int i = 1; i <= 3; i++) {
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) == i);
+  }
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 0);
+  assert(g_mock_v3_exact.prefetched_rows == 0);
+  assert(g_mock_v3_exact.column_calls == 0);
+  assert(g_mock_v3_exact.read_calls == 0);
+
+  // 2. IDs-plus-distance query triggers zero prefetch and zero payload reads.
+  mock_v3_exact_reset_counters();
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tv3p WHERE v MATCH '[0,0]' AND k = 3",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  for (int i = 1; i <= 3; i++) {
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) == i);
+  }
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 0);
+  assert(g_mock_v3_exact.prefetched_rows == 0);
+  assert(g_mock_v3_exact.column_calls == 0);
+  assert(g_mock_v3_exact.read_calls == 0);
+
+  // 3. Auxiliary payload query batches prefetch once on first payload read.
+  mock_v3_exact_reset_counters();
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, payload FROM tv3p WHERE v MATCH '[0,0]' AND k = 3",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  const char *expected[3] = {"row-1", "row-2", "row-3"};
+  for (int i = 0; i < 3; i++) {
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) == i + 1);
+    assert(strcmp((const char *)sqlite3_column_text(stmt, 1), expected[i]) == 0);
+  }
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 1);
+  assert(g_mock_v3_exact.prefetched_rows == 3);
+  assert(g_mock_v3_exact.column_calls == 3);
+  assert(g_mock_v3_exact.read_calls == 0);
+
+  // 4. Vector + payload query shares a single batched prefetch.
+  mock_v3_exact_reset_counters();
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, payload, v FROM tv3p WHERE v MATCH '[0,0]' AND k = 2",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  for (int i = 0; i < 2; i++) {
+    assert(sqlite3_step(stmt) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmt, 0) == i + 1);
+    assert(strcmp((const char *)sqlite3_column_text(stmt, 1), expected[i]) == 0);
+    assert(sqlite3_column_bytes(stmt, 2) == (int)(2 * sizeof(float)));
+  }
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 1);
+  assert(g_mock_v3_exact.prefetched_rows == 2);
+  assert(g_mock_v3_exact.column_calls == 2);
+  assert(g_mock_v3_exact.read_calls == 2);
+
+  // 5. Prefetch errors are skipped by IDs-only queries and propagated on payload queries.
+  mock_v3_exact_reset_counters();
+  g_mock_v3_exact.fail_prefetch_rc = SQLITE_IOERR;
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tv3p WHERE v MATCH '[0,0]' AND k = 2",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  assert(sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 0);
+
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, payload FROM tv3p WHERE v MATCH '[0,0]' AND k = 2",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_IOERR);
+  assert(strstr(sqlite3_errmsg(db), "mock prefetch io error") != NULL);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 1);
+  assert(g_mock_v3_exact.column_calls == 0);
+
+  // 6. Real xColumn and xRead errors propagate after prefetch succeeds.
+  mock_v3_exact_reset_counters();
+  g_mock_v3_exact.fail_column_rc = SQLITE_IOERR;
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, payload FROM tv3p WHERE v MATCH '[0,0]' AND k = 2",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) != SQLITE_ROW);
+  assert(strstr(sqlite3_errmsg(db), "mock column read error") != NULL);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 1);
+  assert(g_mock_v3_exact.column_calls == 1);
+
+  mock_v3_exact_reset_counters();
+  g_mock_v3_exact.fail_read_rc = SQLITE_IOERR;
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, v FROM tv3p WHERE v MATCH '[0,0]' AND k = 2",
+                            -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_IOERR);
+  assert(strstr(sqlite3_errmsg(db), "mock vector read error") != NULL);
+  sqlite3_finalize(stmt);
+  assert(g_mock_v3_exact.prefetch_calls == 1);
+  assert(g_mock_v3_exact.read_calls == 1);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All storage ABI v3 lazy prefetch tests passed.\n");
+}
+
+static void test_graph_bfs_streaming(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmtA = NULL, *stmtB = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  // Build a 200-node tree/chain + cross-edges in table g0.
+  assert(sqlite3_exec(db, "CREATE TABLE g0(src INTEGER, dst INTEGER);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_stmt *ins = NULL;
+  assert(sqlite3_prepare_v2(db, "INSERT INTO g0 VALUES (?, ?)", -1, &ins, NULL) == SQLITE_OK);
+  for (int i = 1; i < 200; i++) {
+    sqlite3_bind_int(ins, 1, i);
+    sqlite3_bind_int(ins, 2, i + 1);
+    assert(sqlite3_step(ins) == SQLITE_DONE);
+    sqlite3_reset(ins);
+    if (i + 2 <= 200) {
+      sqlite3_bind_int(ins, 1, i);
+      sqlite3_bind_int(ins, 2, i + 2);
+      assert(sqlite3_step(ins) == SQLITE_DONE);
+      sqlite3_reset(ins);
+    }
+  }
+  sqlite3_finalize(ins);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  // Warm the CSR cache with a full scan.
+  assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM graph_bfs('g0','src','dst',1)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 200);
+  sqlite3_finalize(stmtA);
+  i64 full_edges = g_graph_bfs_edges_scanned;
+  assert(full_edges > 300);
+
+  // 1. LIMIT 1 scans 0 edges.
+  g_graph_bfs_edges_scanned = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1) LIMIT 1", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  assert(sqlite3_column_int64(stmtA, 1) == 0);
+  assert(sqlite3_step(stmtA) == SQLITE_DONE);
+  sqlite3_finalize(stmtA);
+  assert(g_graph_bfs_edges_scanned == 0);
+
+  // 2. EXISTS stops early once target is reached.
+  g_graph_bfs_edges_scanned = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT EXISTS(SELECT 1 FROM graph_bfs('g0','src','dst',1) WHERE node = 4)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  sqlite3_finalize(stmtA);
+  assert(g_graph_bfs_edges_scanned > 0 && g_graph_bfs_edges_scanned < 20);
+
+  // 3. Interleaved cursors on the same cached GraphCsr do not interfere.
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1,3)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',10,3)", -1, &stmtB, NULL) == SQLITE_OK);
+  i64 nodesA[16], depthsA[16], nodesB[16], depthsB[16];
+  int nA = 0, nB = 0, doneA = 0, doneB = 0;
+  while (!doneA || !doneB) {
+    if (!doneA) {
+      int rc = sqlite3_step(stmtA);
+      if (rc == SQLITE_ROW) {
+        nodesA[nA] = sqlite3_column_int64(stmtA, 0);
+        depthsA[nA] = sqlite3_column_int64(stmtA, 1);
+        nA++;
+      } else {
+        assert(rc == SQLITE_DONE);
+        doneA = 1;
+      }
+    }
+    if (!doneB) {
+      int rc = sqlite3_step(stmtB);
+      if (rc == SQLITE_ROW) {
+        nodesB[nB] = sqlite3_column_int64(stmtB, 0);
+        depthsB[nB] = sqlite3_column_int64(stmtB, 1);
+        nB++;
+      } else {
+        assert(rc == SQLITE_DONE);
+        doneB = 1;
+      }
+    }
+  }
+  sqlite3_finalize(stmtA);
+  sqlite3_finalize(stmtB);
+  assert(nA == 7 && nB == 7);
+  assert(nodesA[0] == 1 && depthsA[0] == 0 && nodesA[6] == 7 && depthsA[6] == 3);
+  assert(nodesB[0] == 10 && depthsB[0] == 0 && nodesB[6] == 16 && depthsB[6] == 3);
+
+  // 4. Cache eviction while a streaming cursor is open preserves GraphCsr via refcount.
+  assert(sqlite3_prepare_v2(db, "SELECT node, depth FROM graph_bfs('g0','src','dst',1,2)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  assert(sqlite3_column_int64(stmtA, 0) == 1);
+  for (int t = 1; t <= 10; t++) {
+    char *sql = sqlite3_mprintf("CREATE TABLE g%d(src INTEGER, dst INTEGER); INSERT INTO g%d VALUES (1,2);", t, t);
+    assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    sql = sqlite3_mprintf("SELECT count(*) FROM graph_bfs('g%d','src','dst',1)", t);
+    assert(sqlite3_prepare_v2(db, sql, -1, &stmtB, NULL) == SQLITE_OK);
+    sqlite3_free(sql);
+    assert(sqlite3_step(stmtB) == SQLITE_ROW);
+    assert(sqlite3_column_int64(stmtB, 0) == 2);
+    sqlite3_finalize(stmtB);
+  }
+  int rest = 0;
+  while (sqlite3_step(stmtA) == SQLITE_ROW) rest++;
+  assert(rest == 4); // nodes 2, 3 (depth 1) and 4, 5 (depth 2)
+  sqlite3_finalize(stmtA);
+
+  // 5. sqlite3_interrupt cancels an active streaming cursor cleanly.
+  assert(sqlite3_prepare_v2(db, "SELECT node FROM graph_bfs('g0','src','dst',1)", -1, &stmtA, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmtA) == SQLITE_ROW);
+  sqlite3_interrupt(db);
+  assert(sqlite3_step(stmtA) == SQLITE_INTERRUPT);
+  sqlite3_finalize(stmtA);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All streaming graph_bfs tests passed.\n");
+}
+
+static void test_l2_cutoff_early_exit(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  // 1. Multi-chunk table (2200 rows -> 3 chunks at default chunk_size=1024), dim=384.
+  // Chunk 1 has k=5 close hits (d=1.0) and a tie at d=2.0; Chunk 2 has far rows (d=20.0)
+  // that must be skipped, plus a lower-rowid/equal-distance tie at d=2.0.
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tl2 USING vec0(v float[384]);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "INSERT INTO tl2(rowid, v) VALUES (?, ?)", -1, &stmt, NULL) == SQLITE_OK);
+
+  float buf[384];
+  for (int row = 1; row <= 2200; row++) {
+    memset(buf, 0, sizeof(buf));
+    if (row <= 4) {
+      buf[0] = 1.0f; // distance = 1.0
+    } else if (row == 5 || row == 1500) {
+      buf[0] = 2.0f; // cutoff tie at distance = 2.0
+    } else {
+      // Spread energy across all 384 dims so first 64 dims already exceed cutoff^2 = 4.0
+      for (int d = 0; d < 384; d++) buf[d] = 1.0f;
+    }
+    sqlite3_bind_int64(stmt, 1, row);
+    sqlite3_bind_blob(stmt, 2, buf, sizeof(buf), SQLITE_STATIC);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  memset(buf, 0, sizeof(buf)); // query = zero vector
+  g_l2_cutoff_vectors_skipped = 0;
+  g_l2_cutoff_dims_skipped = 0;
+
+  assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tl2 WHERE v MATCH ? AND k = 5", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, buf, sizeof(buf), SQLITE_STATIC);
+  sqlite3_int64 got_ids[5];
+  double got_d[5];
+  int n = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    assert(n < 5);
+    got_ids[n] = sqlite3_column_int64(stmt, 0);
+    got_d[n] = sqlite3_column_double(stmt, 1);
+    n++;
+  }
+  sqlite3_finalize(stmt);
+  assert(n == 5);
+  int seen14 = 0;
+  for (int i = 0; i < 4; i++) {
+    assert(got_ids[i] >= 1 && got_ids[i] <= 4);
+    seen14 |= 1 << (int)(got_ids[i] - 1);
+    assert(fabs(got_d[i] - 1.0) < 1e-6);
+  }
+  assert(seen14 == 0xF);
+  // Row 5 / 1500 tie at distance 2.0 must be preserved.
+  assert((got_ids[4] == 5 || got_ids[4] == 1500) && fabs(got_d[4] - 2.0) < 1e-6);
+#ifdef SQLITE_VEC_ENABLE_NEON
+  assert(g_l2_cutoff_vectors_skipped > 1000);
+  assert(g_l2_cutoff_dims_skipped > 1000 * 320);
+#endif
+
+  // 2. Small dimension (dim=32 <= 64) does not trigger cutoff early-exit.
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tl2s USING vec0(v float[32]);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "INSERT INTO tl2s(rowid, v) VALUES (1, zeroblob(128)), (2, zeroblob(128));", NULL, NULL, NULL) == SQLITE_OK);
+  g_l2_cutoff_vectors_skipped = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tl2s WHERE v MATCH zeroblob(128) AND k = 1", -1, &stmt, NULL) == SQLITE_OK);
+  assert(sqlite3_step(stmt) == SQLITE_ROW);
+  sqlite3_finalize(stmt);
+  assert(g_l2_cutoff_vectors_skipped == 0);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All L2 cutoff early-exit tests passed.\n");
+}
+
+static void test_knn_batch_shared_scan(void) {
+  printf("Starting %s...\n", __func__);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
+  assert(sqlite3_vec_init(db, NULL, NULL) == SQLITE_OK);
+
+  assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tb USING vec0(emb float[16], chunk_size=256);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "INSERT INTO tb(rowid, emb) VALUES (?, ?)", -1, &stmt, NULL) == SQLITE_OK);
+  float v[16];
+  for (int i = 1; i <= 800; i++) {
+    for (int d = 0; d < 16; d++) v[d] = (float)((i * 7 + d * 13) % 1009) / 1009.0f;
+    sqlite3_bind_int64(stmt, 1, i);
+    sqlite3_bind_blob(stmt, 2, v, sizeof(v), SQLITE_STATIC);
+    assert(sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_reset(stmt);
+  }
+  sqlite3_finalize(stmt);
+  assert(sqlite3_exec(db, "DELETE FROM tb WHERE rowid IN (5, 100, 300);", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
+
+  // Build 8 packed queries.
+  const int B = 8, K = 5;
+  float queries[8][16];
+  for (int q = 0; q < B; q++) {
+    for (int d = 0; d < 16; d++) queries[q][d] = (float)((q * 11 + d * 3) % 50) / 50.0f;
+  }
+
+  // 1. Measure 8 repeated individual vec0 queries and record expected results.
+  i64 exp_ids[8][5];
+  double exp_dists[8][5];
+  g_vec0_blob_bytes_read = 0;
+  for (int q = 0; q < B; q++) {
+    assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tb WHERE emb MATCH ? AND k = 5", -1, &stmt, NULL) == SQLITE_OK);
+    sqlite3_bind_blob(stmt, 1, queries[q], sizeof(queries[q]), SQLITE_STATIC);
+    int r = 0;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      assert(r < K);
+      exp_ids[q][r] = sqlite3_column_int64(stmt, 0);
+      exp_dists[q][r] = sqlite3_column_double(stmt, 1);
+      r++;
+    }
+    assert(r == K);
+    sqlite3_finalize(stmt);
+  }
+  i64 repeated_bytes = g_vec0_blob_bytes_read;
+
+  // 2. Run 1 shared-scan vec_knn_batch call and verify parity + 8x fewer BLOB bytes.
+  g_vec0_blob_bytes_read = 0;
+  assert(sqlite3_prepare_v2(db, "SELECT query_idx, rowid, distance FROM vec_knn_batch('tb','emb',?,5)", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, queries, sizeof(queries), SQLITE_STATIC);
+  int total = 0;
+  int step_rc;
+  while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    int q = (int)sqlite3_column_int64(stmt, 0);
+    i64 rowid = sqlite3_column_int64(stmt, 1);
+    double d = sqlite3_column_double(stmt, 2);
+    int r = total % K;
+    assert(q == total / K);
+    assert(rowid == exp_ids[q][r]);
+    assert(fabs(d - exp_dists[q][r]) < 1e-6);
+    total++;
+  }
+  if (step_rc != SQLITE_DONE) {
+    fprintf(stderr, "batch step error (%d): %s\n", step_rc, sqlite3_errmsg(db));
+  }
+  assert(step_rc == SQLITE_DONE);
+  assert(total == B * K);
+  sqlite3_finalize(stmt);
+  i64 batch_bytes = g_vec0_blob_bytes_read;
+  assert(batch_bytes > 0 && batch_bytes * B == repeated_bytes);
+
+  // 3. Shared allow_rowids eligibility filter matches repeated filtered queries.
+  assert(sqlite3_prepare_v2(db, "SELECT query_idx, rowid FROM vec_knn_batch('tb','emb',?,2,'[10,20,30]')", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, queries, sizeof(queries), SQLITE_STATIC);
+  int cnt = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    i64 rowid = sqlite3_column_int64(stmt, 1);
+    assert(rowid == 10 || rowid == 20 || rowid == 30);
+    cnt++;
+  }
+  assert(cnt == B * 2);
+  sqlite3_finalize(stmt);
+
+  // 4. Bounds enforcement: B > 64 or B * k > 8192 rejected.
+  float big_q[65][16];
+  memset(big_q, 0, sizeof(big_q));
+  assert(sqlite3_prepare_v2(db, "SELECT * FROM vec_knn_batch('tb','emb',?,1)", -1, &stmt, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(stmt, 1, big_q, sizeof(big_q), SQLITE_STATIC);
+  assert(sqlite3_step(stmt) == SQLITE_ERROR);
+  sqlite3_finalize(stmt);
+
+  assert(sqlite3_prepare_v2(db, "SELECT * FROM vec_knn_batch('tb','emb',?,513)", -1, &stmt, NULL) == SQLITE_OK);
+  // 32 * 513 = 16416 > 8192
+  float q32[32][16];
+  memset(q32, 0, sizeof(q32));
+  sqlite3_bind_blob(stmt, 1, q32, sizeof(q32), SQLITE_STATIC);
+  assert(sqlite3_step(stmt) == SQLITE_ERROR);
+  sqlite3_finalize(stmt);
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  printf("  All vec_knn_batch shared-scan tests passed.\n");
+}
+
 int main() {
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
@@ -2529,5 +3282,10 @@ int main() {
   test_flat_selective_blob_reads();
   test_vec0_failed_drop_preserves_vtab();
   test_storage_abi_v3_search_and_stats();
+  test_storage_abi_v3_distance_eligibility();
+  test_storage_abi_v3_lazy_prefetch();
+  test_graph_bfs_streaming();
+  test_l2_cutoff_early_exit();
+  test_knn_batch_shared_scan();
   printf("All unit tests passed.\n");
 }

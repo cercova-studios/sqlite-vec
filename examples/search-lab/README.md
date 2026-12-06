@@ -11,16 +11,13 @@ the [graph semantics contract](graph-semantics.md).
 
 ## Run the fixture
 
-Run these commands from the repository root with Cargo, a C compiler, `uv`, and a
-built `dist/vec0` library. `just loadable` builds the native extension; use its
-actual `.dylib` or `.so` path. The adapter loads that library directly. The fixture
-generator also needs a Python SQLite binding with extension loading; managed
-Python 3.12 worked on macOS arm64. Apple's system Python lacked that capability.
+Run these commands from the repository root with Cargo, a C compiler and a
+built `dist/vec0` library. Run `just loadable` to build the library. Use the
+actual `.dylib` or `.so` path.
 
 ```sh
 cargo build --release --locked --manifest-path examples/search-lab/Cargo.toml
-uv sync --project examples/search-lab --locked --group dev
-uv run --project examples/search-lab python examples/search-lab/fixture.py \
+examples/search-lab/target/release/search-lab-fixture \
   /tmp/search-lab-demo --extension dist/vec0.dylib
 examples/search-lab/target/release/sqlite-vec-search-lab \
   --config /tmp/search-lab-demo/config.json cli <<'JSON'
@@ -110,14 +107,21 @@ space or an eligible `embedding_id`.
 ```json
 {
   "title_column": "title",
-  "command": ["/path/to/venv/bin/python", "-I", "/path/to/minilm_cascade.py", "--serve", "/path/to/minilm"],
+  "command": ["/path/to/minilm-cascade", "--serve", "/path/to/minilm"],
   "persistent": true
 }
 ```
 
-The first command argument is an absolute executable path. Configure the helper
-with Python 3.12 and `numpy==2.4.4`, `onnxruntime==1.24.4`, and
-`tokenizers==0.22.2`. The model directory holds `model.onnx` from `onnx/model.onnx`
+Build the helper with Rust 1.92 or newer:
+
+```sh
+cargo build --release --locked --manifest-path examples/search-lab/Cargo.toml \
+  --features minilm --bin minilm-cascade
+```
+
+Set the first command argument to the absolute path of the resulting executable.
+Set `ORT_DYLIB_PATH` in the adapter's environment to the absolute path of the native
+ONNX Runtime 1.24 or newer shared library. The model directory holds `model.onnx` from `onnx/model.onnx`
 and `tokenizer.json`. The helper checks their hashes and runs inference locally
 on the CPU. With `persistent: true` and `--serve`, the first nonempty cascade
 request for each corpus starts one helper and loads MiniLM. Later requests reuse
@@ -158,6 +162,109 @@ persistent helpers. The adapter serializes calls while the helper runs.
 The adapter discards helper stderr. To inspect model errors, run the configured
 command directly with a fixture input. Keep helper processes under the adapter's
 lifetime by using a command that does not launch detached child processes.
+
+## Opt in to revision repair
+
+Use `preset: "revision_repair"` to return a source-backed evidence packet from
+a corpus with verified supersession links. Configure `source_spans` on that
+corpus and add this object:
+
+```json
+{
+  "revision_repair": {
+    "edge_corpus": "revisions",
+    "claims": "claims.json",
+    "tokenizer": "tokenizer.json"
+  }
+}
+```
+
+The separate `revisions` corpus uses the same tenant, `as_of`, dimensions and
+embedding space as the document corpus. Its configured edge relation must have
+one `id, src, dst` row per searchable edge. `id` equals the searchable edge's
+document ID, and `src` and `dst` are document IDs in the original corpus.
+The host owns link and claim verification.
+
+`claims.json` is an array of verified records with `edge_id` (the link ID),
+`claim_id` (a stable unique string), `subject` (a short display label),
+`old`, and `approved`. Each anchor contains `repository`, `path`, `revision`,
+`file_sha256`, `byte_start`, and `byte_end`. Anchor offsets are half-open byte
+ranges in the corresponding indexed file. Both endpoint files belong to the
+configured source repository and have distinct revisions. The destination
+document must contain the approved anchor. The claims file accepts up to
+1,024 records and 1 MiB. Each excerpt is at most 4 KiB. Paths resolve relative
+to the adapter configuration.
+
+A claim can include `approved_signature` with `byte_start` and `byte_end`.
+Register the exact declaration bytes, up to 4 KiB, before the approved anchor
+in the same indexed file and revision. The host verifies that the declaration
+belongs to the claim.
+
+Supply the local Hugging Face `tokenizer.json` for the downstream reader
+(up to 32 MiB). The adapter counts the serialized evidence with truncation,
+padding, and added special tokens disabled. Its cap covers the evidence packet.
+Count the rest of your prompt separately.
+
+```json
+{"op":"search","corpus":"demo","args":{"preset":"revision_repair","revision_intent":"current","text":"native build command","vector":[1,0]}}
+```
+
+The preset uses hybrid search with 12 candidates per branch, packing the first
+four document hits in their existing rank order (up to four spans, 128 tokens,
+and 16 KiB) before consulting up to six edge hits. Edge hits never reserve
+packet slots or enter the packet by themselves; if no edge qualifies, the base
+packet, citations and order are byte-identical to repair-off packing. Supply a
+vector or a document-corpus `embedding_id`, and set `revision_intent` to
+`current` or `compare` (missing or invalid intent is rejected before searching).
+If specified, `candidates` must equal 12 and `limit` must equal 4.
+
+A top-six edge hit qualifies only when it is registered in `claims`, its
+`subject` or a configured `subject_aliases` entry matches a contiguous sequence
+of whole query tokens (lowercased, split on non-alphanumeric characters), and
+its verified anchor matches repository, path, revision, full-file SHA-256 and
+full byte-range containment. Duplicate chunks for the same claim are collapsed;
+multiple distinct qualifying claims preserve the base packet and report
+`ambiguous`.
+
+- **`current` mode:** repairs only when the obsolete anchor is present and the
+  approved anchor is absent (an already-delivered approval stays byte-identical).
+  Places the approval at the first obsolete slot, removes duplicate obsolete
+  chunks, and preserves remaining order. Tries the full approved passage first,
+  then the exact registered approved anchor; if neither fits, drops the matched
+  obsolete spans and reports `dropped_old` (`budget_outcome: "approved_overflow"`).
+- **`compare` mode:** requires at least one side already packed; if both sides
+  are present, preserves the base packet. Otherwise inserts `old` followed by
+  `approved` at the first matched slot. Protects both sides and all other base
+  spans by default; callers may pass up to four `evictable_span_ids` (only in
+  `compare` mode) to allow eviction from lowest to highest base rank. Tries full
+  and registered-anchor forms before evicting, and returns the original packet
+  with `comparison_incomplete` if the pair still cannot fit.
+
+When the counterpart document is outside the base shortlist, the adapter
+performs at most one supplemental read in the same SQLite snapshot with
+ordinary eligibility, full source validation and a per-transaction digest cache.
+Unavailable or changed evidence returns `stale_span` with no partial packet.
+
+Set `enrich_signature: true` on a `revision_repair` search to request the
+registered signature after a successful repair. The adapter reads it from the
+validated approved file in the same SQLite snapshot. It prepends the signature
+to the approved passage only when the existing packet plus the signature fits
+within 128 tokens and 16 KiB. A missing signature, overlap with delivered
+evidence, or overflow leaves the repaired packet intact. The default is
+`false`. The inserted signature's file-relative range appears as `signature`
+on the approved row. It can refer to bytes outside the document span, which
+remains the handle for public `fetch`.
+
+Use `packet` as the exact evidence text and `packet_tokens` as its exact count.
+`rows` gives the delivered citations in packet order. Each `span` is the full
+document span accepted by public `fetch`. An optional `excerpt` gives the
+absolute byte range rendered from that span. `revision_repair` reports `intent`,
+`action` (`unchanged`, `ambiguous`, `replaced`, `dropped_old`, `paired`, or
+`comparison_incomplete`), `supplemental_fetch`, `bytes_hashed`, `packet_encodes`,
+and (when applicable) `claim_id`, `approved_form`, `old_form`, `budget_outcome`,
+and `evicted_span_ids`. `candidate_ids` and `edge_hit_ids` show the two bounded
+candidate lists. `describe` advertises the preset and its limits for configured
+corpora. Plain RRF remains the default.
 
 ## Configure a corpus
 
@@ -290,11 +397,11 @@ with no partial evidence; request fewer rows. Missing fetch IDs remain explicit 
 a successful result. Invalid requests, missing embeddings, rejected graph scope,
 admission exhaustion and SQLite failures have distinct error codes.
 
-These bounds restrict admitted workloads and returned data. They are not hard
-process-memory or elapsed-work guarantees. Graph construction scans the entire
-configured edge source and native BFS materializes results. Its resident cache
-is bounded to eight graphs and 16 MiB; SQL LIMIT does not bound construction or
-traversal work. The bounded `witness` operation supplies native payload/work
+These bounds restrict admitted workloads and returned data. Graph construction
+scans the configured edge source. The native `graph_bfs` cursor streams visits
+and can stop early for an unordered SQL `LIMIT` or `EXISTS`. Adapter traversal
+computes the full reachable count before applying its output limit. The resident
+cache holds at most eight graphs and 16 MiB. The `witness` operation supplies native payload/work
 limits and MCP cancellation as described below. Deadlines and continuation remain
 unsupported.
 The SDK parses MCP messages before handler validation, so the request bound is not
@@ -305,17 +412,31 @@ object. Trusted views may themselves be expensive; review them before admission.
 
 ```sh
 cargo test --release --locked --manifest-path examples/search-lab/Cargo.toml
-uv run --project examples/search-lab --group dev pytest -q \
-  examples/search-lab/test_adapter.py examples/search-lab/test_graph_semantics.py \
-  examples/search-lab/test_source_spans.py
-uv run --project examples/search-lab python examples/search-lab/measure.py \
-  --config /tmp/search-lab-demo/config.json
 ```
 
 Tests run the complete journey through real CLI and MCP subprocesses and compare
 against independent direct SQL, including scalar distances, window-ranked RRF and
 recursive minimum-hop reachability. Rust unit tests exercise the connection's
 read-only layers, cache invalidation, failed-operation rollback and WAL snapshots.
+Add `--features minilm` to include the MiniLM shortlist tests. These tests use a
+stub for model inference in the adapter and a deterministic fixture for the linear
+ranker. Run the helper with the pinned model to check local inference.
+
+To replay queries, save a JSON array containing query records with `id`, `text`
+and either `vector` or `embedding_id`. For the fixture, one query array is
+`[{"id":"deploy","text":"deploy","vector":[0,0]}]`.
+
+```sh
+examples/search-lab/target/release/search-lab-receipt \
+  --config /tmp/search-lab-demo/config.json --queries /tmp/queries.json
+```
+
+The receipt reports per-query timings and candidate counts, with one cold
+warmup query before the warm replay. Use `--cascade` and `--revision-repair` to
+include configured presets. Use `--output PATH` to write the JSON report to a file.
+Cascade receipts include an offline threshold sweep. The sweep does not change
+live search behavior.
+
 [Recorded measurements and validation](https://github.com/cercova-studios/sqlite-vec/issues/28)
 describe the tested environment and remaining gaps. They do not claim an agent
 task-success or production performance benefit.
@@ -323,8 +444,7 @@ task-success or production performance benefit.
 The design borrows named parameterized tools/toolsets from
 [Google MCP Toolbox](https://github.com/googleapis/mcp-toolbox#quick-start-custom-tools).
 It uses the official [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)
-for local protocol handling. The Python MCP SDK is a test-client dependency only.
-Toolbox is not a runtime dependency, and no assumption
+for local protocol handling. Toolbox is not a runtime dependency, and no assumption
 about its pure-Go SQLite driver's native-extension loading is needed here.
 
 Removing this optional directory and its architecture entry rolls back the adapter.

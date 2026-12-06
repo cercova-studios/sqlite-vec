@@ -135,12 +135,48 @@ def test_graph_witness():
     db.execute("create table e(id integer primary key, src, dst)")
     db.execute("insert into e values (7,1,2)")
     assert json.loads(db.execute("select graph_witness('e','src','dst','id',1,2,100,4096)").fetchone()[0]) == [[1,None],[2,7]]
+
+
+def test_vec_knn_batch():
+    db = connect(EXT_PATH)
+    # Small chunks put rows in full chunks and in a newest chunk that vec0 has
+    # not yet written to its shadow table. The batch must see both.
+    db.execute("create virtual table tb using vec0(emb float[4], chunk_size=8)")
+    for rowid in range(1, 41):
+        db.execute("insert into tb(rowid, emb) values (?, ?)",
+                   (rowid, _f32([(rowid * 7 + d * 13) % 1009 / 1009 for d in range(4)])))
+    queries = [[(q * 5 + d) % 9 / 9 for d in range(4)] for q in range(3)]
+    packed = _f32([x for q in queries for x in q])
+
+    rows = db.execute(
+        "select query_idx, rowid, distance from vec_knn_batch('tb','emb',?,5)", [packed]
+    ).fetchall()
+    expected = [
+        (q, rowid, distance)
+        for q, query in enumerate(queries)
+        for rowid, distance in db.execute(
+            "select rowid, distance from tb where emb match ? and k = 5", [_f32(query)]
+        )
+    ]
+    assert [r[:2] for r in rows] == [e[:2] for e in expected]
+    assert all(isclose(r[2], e[2], abs_tol=1e-6) for r, e in zip(rows, expected))
+
+    allowed = db.execute(
+        "select query_idx, rowid from vec_knn_batch('tb','emb',?,2,'[10,20,30]')", [packed]
+    ).fetchall()
+    assert len(allowed) == 3 * 2 and {r[1] for r in allowed} <= {10, 20, 30}
+
+    with pytest.raises(sqlite3.OperationalError):
+        db.execute("select * from vec_knn_batch('tb','emb',?,1)", [_f32([0.0] * 4 * 65)]).fetchall()
+
+
 MODULES = [
     "graph_bfs",
     "graph_shortest_path",
     "vec0",
     "vec_each",
     "vec_file_each",
+    "vec_knn_batch",
     "vec_sparse_each",
 ]
 

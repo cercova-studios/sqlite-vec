@@ -233,10 +233,12 @@ provide hard native memory or work budgets for BFS. The typed `witness` operatio
 A corpus can configure a trusted external command for the opt-in `cascade15`
 search preset. The adapter bounds each hybrid branch and the fused shortlist
 to 25 candidates. It copies scoped candidate text in the search snapshot and
-ends the read transaction before spawning the command. The local Python helper
-uses the WANDS-fitted linear weights and runs pinned MiniLM on at most 15
+ends the read transaction before spawning the command. The optional Rust
+`minilm-cascade` executable uses the WANDS-fitted linear weights and runs pinned MiniLM on at most 15
 candidates. The adapter validates the returned IDs and scores, and limits
 command time and response size. MCP cancellation terminates the helper process.
+Only the helper loads ONNX Runtime. The adapter, receipt replay and fixture
+creator build without the `minilm` feature or model files.
 With `persistent: true`, each corpus keeps one JSONL helper process and reuses its
 loaded model across requests. It starts on the first nonempty cascade and is
 reaped on adapter shutdown, cancellation, or helper error. The next use restarts
@@ -244,12 +246,38 @@ it without replaying the failed request.
 The adapter still serializes operations on its connection. Plain RRF remains
 available for every corpus. See the [preset contract](examples/search-lab/README.md#opt-in-to-cascade15).
 
+`search-lab-receipt` measures retrieval, optional cascade scoring and revision
+repair over the adapter's public JSONL CLI. It records cold and warm runs
+separately and evaluates reranking thresholds offline. Receipt replay cannot
+activate a live reranking gate.
+
 Code corpora can opt into revision-aware source spans. The host indexes file
 bytes and their revision in ordinary SQLite tables. Search and traversal attach
 the repository, path, revision, full-file SHA-256 and byte/line coordinates to
 each returned document. Fetch checks the complete span and current eligibility
 in its own read transaction. It returns the cited bytes or rejects the batch.
 The adapter reads source bytes only from the index.
+
+Corpora with source spans can configure the opt-in `revision_repair` search
+preset. It packs the first four hybrid document hits in rank order (up to four
+spans and 128 tokens) before consulting a separately configured edge corpus
+with the same scope and embedding space; edge hits never reserve packet slots.
+Callers must set explicit `revision_intent` (`current` or `compare`), with
+optional `evictable_span_ids` (up to four) in `compare` mode. A top-six edge
+qualifies only when registered, its subject or configured `subject_aliases`
+matches a contiguous sequence of whole query tokens, and its verified anchor
+matches repository, path, revision, full-file SHA-256 and byte containment.
+In `current` mode, the adapter replaces matched obsolete spans in place with
+the full approved passage or registered anchor excerpt (or drops obsolete spans
+on overflow). In `compare` mode, it preserves both sides or returns the base
+packet with `comparison_incomplete` after trying allowed evictions from lowest
+to highest base rank. Supplemental counterpart reads use the same source
+validation, eligibility, per-transaction digest cache and SQLite snapshot as
+search, and return `stale_span` with no partial packet on mismatch.
+The request can opt into a registered approved signature after a successful
+repair. It is a range in the same validated approved file. The adapter adds it
+only if the existing evidence plus the signature fits the packet budget.
+See the [preset contract](examples/search-lab/README.md#opt-in-to-revision-repair).
 
 ## Experimental task writer
 
@@ -292,7 +320,9 @@ returns edge identities or path multiplicities.
 
 Each connection caches up to eight CSR graphs with at most 16 MiB of resident adjacency allocations, measured with `sqlite3_msize`. LRU eviction enforces both bounds; an oversized graph is used uncached. Build scratch, the new graph before admission and cursor output are outside the resident-cache bound. `graph_cache_bytes()` reports retained adjacency bytes. Write transactions rebuild rather
 than reuse cached adjacency so own writes and savepoint rollback remain visible.
-Native traversal materializes its output before SQL limits apply. The search-lab
+The `graph_bfs` cursor emits rows as it visits nodes, so SQLite can stop
+traversal early for queries such as an unordered `LIMIT` or `EXISTS`.
+This can save traversal work after the graph is loaded. The search-lab
 [graph contract and fixtures](examples/search-lab/graph-semantics.md) distinguish
 these native semantics from catalog admission, typed fixture identities, scoped
 subgraphs and SQL bag/optional-binding behavior. Its independent all-pairs oracle
