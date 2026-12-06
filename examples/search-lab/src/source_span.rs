@@ -71,8 +71,22 @@ impl Adapter {
         c: &Corpus,
         files: &SourceFiles,
         id: i64,
-        mut cache: Option<&mut DigestCache>,
+        cache: Option<&mut DigestCache>,
         read: impl FnOnce(SourceSpan, &str) -> Result<T>,
+    ) -> Result<T> {
+        self.read_span_with_source(corpus, c, files, id, cache, |span, body, _| {
+            read(span, body)
+        })
+    }
+
+    pub(super) fn read_span_with_source<T>(
+        &self,
+        corpus: &str,
+        c: &Corpus,
+        files: &SourceFiles,
+        id: i64,
+        mut cache: Option<&mut DigestCache>,
+        read: impl FnOnce(SourceSpan, &str, &[u8]) -> Result<T>,
     ) -> Result<T> {
         let mut stmt = self.db.prepare_cached(&format!(
             "select f.id, f.path, f.revision, f.content, d.byte_start, d.byte_end, d.body
@@ -134,7 +148,7 @@ impl Adapter {
             line_start,
             line_end: line_start + newlines(&bytes[..bytes.len() - 1]),
         };
-        let result = read(span, body)?;
+        let result = read(span, body, content)?;
         if rows.next()?.is_some() {
             return Err(reject(
                 "schema_error",

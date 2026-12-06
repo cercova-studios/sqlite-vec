@@ -233,6 +233,75 @@ def test_intent_and_argument_validation(revision_index):
         rrf_rejects = call("search", text=QUERY, vector=[0, 0], revision_intent="current")
         assert not rrf_rejects["ok"] and rrf_rejects["error"]["code"] == "invalid_input"
 
+        invalid_signature = call("search", **CURRENT_ARGS, enrich_signature="yes")
+        assert invalid_signature["error"]["code"] == "invalid_input"
+        rrf_signature = call("search", text=QUERY, vector=[0, 0], enrich_signature=True)
+        assert rrf_signature["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.parametrize("args,overflows", [
+    (CURRENT_ARGS, False),
+    (CURRENT_ARGS, True),
+    ({**COMPARE_ARGS, "evictable_span_ids": [4]}, False),
+])
+def test_verified_signature_is_additive(revision_index, args, overflows):
+    config, db, files = revision_index
+
+    def request(**extra):
+        return dict(op="search", corpus="demo", args={**args, **extra})
+
+    with closing(RustAdapter(config)) as adapter:
+        control = adapter.call(request())
+        assert control["ok"], control
+        no_anchor = adapter.call(request(enrich_signature=True))
+        assert no_anchor["ok"] and no_anchor["packet"] == control["packet"]
+
+    words = 128 - control["packet_tokens"] + int(overflows)
+    signature = "def loadable(" + " a" * (words - 2) + "):"
+    prefix = (signature + "\n").encode()
+    file = (*files[1][:3], prefix + files[1][3])
+    signature_range = {"byte_start": 0, "byte_end": len(prefix) - 1}
+    with db:
+        db.execute("update source_files set content=? where id=2", (file[3],))
+        db.execute("update documents set byte_start=?,byte_end=? where id=9",
+                   (len(prefix), len(file[3])))
+    claims_path = config.parent / "claims.json"
+    claims = json.loads(claims_path.read_text())
+    for claim in claims:
+        claim["approved"] = anchor_for(file, APPROVED)
+        claim["approved_signature"] = signature_range
+    claims_path.write_text(json.dumps(claims))
+    with closing(RustAdapter(config)) as adapter:
+        off = adapter.call(request(enrich_signature=False))
+        on = adapter.call(request(enrich_signature=True))
+        assert off["ok"] and on["ok"], (off, on)
+        assert off["packet"] == control["packet"]
+        for key in ("candidate_ids", "edge_hit_ids", "complete", "truncated"):
+            assert on[key] == off[key]
+        row = next(r for r in on["rows"] if r["id"] == 9)
+        if overflows:
+            assert on["packet"] == off["packet"]
+            assert on["packet_tokens"] == off["packet_tokens"]
+        else:
+            assert row.pop("signature") == signature_range
+            assert on["packet"].replace(signature + "\n", "", 1) == off["packet"]
+            assert on["packet_tokens"] == 128 == len(on["packet"].split())
+        assert on["rows"] == off["rows"]
+        assert on["revision_repair"]["action"] == off["revision_repair"]["action"]
+        fetched = adapter.call(dict(op="fetch", corpus="demo", args={"spans": [row["span"]]}))
+        assert fetched["ok"] and fetched["rows"][0]["body"] == files[1][3].decode()
+
+        if not overflows:
+            with db:
+                db.execute("update documents set body=?,byte_start=0 where id=9",
+                           (file[3].decode(),))
+            already = adapter.call(request(enrich_signature=False))
+            duplicate = adapter.call(request(enrich_signature=True))
+            assert already["ok"] and duplicate["ok"], (already, duplicate)
+            assert signature in already["packet"]
+            assert duplicate["packet"] == already["packet"]
+            assert duplicate["rows"] == already["rows"]
+
 
 def test_current_mode_rank6_full_replace_and_scope_checks(revision_index):
     config, db, _ = revision_index
@@ -502,6 +571,7 @@ def test_mcp_schema_and_parity(revision_index):
                 assert "revision_repair" in props["preset"]["enum"]
                 assert props["revision_intent"]["enum"] == ["current", "compare"]
                 assert "evictable_span_ids" in props
+                assert props["enrich_signature"]["type"] == "boolean"
 
                 mcp_current = await session.call_tool(
                     "search", {"corpus": "demo", "args": CURRENT_ARGS}

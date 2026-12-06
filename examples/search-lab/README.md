@@ -191,6 +191,11 @@ document must contain the approved anchor. The claims file accepts up to
 1,024 records and 1 MiB. Each excerpt is at most 4 KiB. Paths resolve relative
 to the adapter configuration.
 
+A claim can include `approved_signature` with `byte_start` and `byte_end`.
+Register the exact declaration bytes, up to 4 KiB, before the approved anchor
+in the same indexed file and revision. The host verifies that the declaration
+belongs to the claim.
+
 Supply the local Hugging Face `tokenizer.json` for the downstream reader
 (up to 32 MiB). The adapter counts the serialized evidence with truncation,
 padding, and added special tokens disabled. Its cap covers the evidence packet.
@@ -235,6 +240,16 @@ When the counterpart document is outside the base shortlist, the adapter
 performs at most one supplemental read in the same SQLite snapshot with
 ordinary eligibility, full source validation and a per-transaction digest cache.
 Unavailable or changed evidence returns `stale_span` with no partial packet.
+
+Set `enrich_signature: true` on a `revision_repair` search to request the
+registered signature after a successful repair. The adapter reads it from the
+validated approved file in the same SQLite snapshot. It prepends the signature
+to the approved passage only when the existing packet plus the signature fits
+within 128 tokens and 16 KiB. A missing signature, overlap with delivered
+evidence, or overflow leaves the repaired packet intact. The default is
+`false`. The inserted signature's file-relative range appears as `signature`
+on the approved row. It can refer to bytes outside the document span, which
+remains the handle for public `fetch`.
 
 Use `packet` as the exact evidence text and `packet_tokens` as its exact count.
 `rows` gives the delivered citations in packet order. Each `span` is the full

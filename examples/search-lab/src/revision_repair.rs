@@ -2,7 +2,7 @@ use super::{
     Adapter, Corpus, Result, bounded, identifier, only, reject,
     source_span::{DigestCache, SourceSpan, stale_span},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -58,6 +58,7 @@ struct Claim {
     subject_aliases: Vec<String>,
     old: Anchor,
     approved: Anchor,
+    approved_signature: Option<SignatureRange>,
     #[serde(skip)]
     match_terms: Vec<Vec<String>>,
 }
@@ -69,6 +70,13 @@ struct Anchor {
     revision: String,
     path: String,
     file_sha256: String,
+    byte_start: usize,
+    byte_end: usize,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SignatureRange {
     byte_start: usize,
     byte_end: usize,
 }
@@ -101,6 +109,11 @@ impl Claim {
             || !self.old.valid(repository)
             || !self.approved.valid(repository)
             || self.old.revision == self.approved.revision
+            || self.approved_signature.is_some_and(|signature| {
+                signature.byte_end <= signature.byte_start
+                    || signature.byte_end - signature.byte_start > 4096
+                    || signature.byte_end > self.approved.byte_start
+            })
         {
             return false;
         }
@@ -174,6 +187,7 @@ impl Anchor {
             label: format!("[{label}] {subject}: "),
             body: quote.to_owned(),
             excerpt: Some(self.byte_start..self.byte_end),
+            signature: None,
         })
     }
 }
@@ -291,6 +305,7 @@ struct Evidence {
     label: String,
     body: String,
     excerpt: Option<Range<usize>>,
+    signature: Option<(SignatureRange, String)>,
 }
 
 impl Evidence {
@@ -304,6 +319,7 @@ impl Evidence {
             label,
             body,
             excerpt: None,
+            signature: None,
         }
     }
 
@@ -311,6 +327,9 @@ impl Evidence {
         let mut value = json!({"id": self.span.id, "span": self.span});
         if let Some(range) = &self.excerpt {
             value["excerpt"] = json!({"byte_start": range.start, "byte_end": range.end});
+        }
+        if let Some((range, _)) = &self.signature {
+            value["signature"] = json!(range);
         }
         value
     }
@@ -323,6 +342,10 @@ fn render(evidence: &[Evidence]) -> String {
             packet.push_str("\n\n");
         }
         packet.push_str(&item.label);
+        if let Some((_, text)) = &item.signature {
+            packet.push_str(text);
+            packet.push('\n');
+        }
         packet.push_str(&item.body);
     }
     packet
@@ -353,6 +376,7 @@ struct ParsedArgs {
     intent: Intent,
     evictable: HashSet<i64>,
     q_tokens: Vec<String>,
+    enrich_signature: bool,
 }
 
 fn parse_args(args: &Map<String, Value>) -> Result<ParsedArgs> {
@@ -368,6 +392,7 @@ fn parse_args(args: &Map<String, Value>) -> Result<ParsedArgs> {
             "limit",
             "revision_intent",
             "evictable_span_ids",
+            "enrich_signature",
         ],
         "unknown revision_repair argument",
     )?;
@@ -423,10 +448,17 @@ fn parse_args(args: &Map<String, Value>) -> Result<ParsedArgs> {
         .ok_or_else(|| reject("invalid_input", "hybrid search requires text"))?;
     bounded(args, "candidates", CANDIDATES, CANDIDATES, CANDIDATES)?;
     bounded(args, "limit", SPANS as i64, SPANS as i64, SPANS as i64)?;
+    let enrich_signature = match args.get("enrich_signature") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| reject("invalid_input", "enrich_signature must be a boolean"))?,
+        None => false,
+    };
     Ok(ParsedArgs {
         intent,
         evictable,
         q_tokens: query_tokens(text),
+        enrich_signature,
     })
 }
 
@@ -537,6 +569,7 @@ impl Adapter {
         base_query.remove("preset");
         base_query.remove("revision_intent");
         base_query.remove("evictable_span_ids");
+        base_query.remove("enrich_signature");
         base_query.insert("candidates".into(), json!(CANDIDATES));
         base_query.insert("limit".into(), json!(SPANS));
         let base = self.search(corpus, &base_query, &mut None)?;
@@ -712,7 +745,7 @@ impl Adapter {
             });
         }
         let single = &matched[0];
-        match parsed.intent {
+        let mut outcome = match parsed.intent {
             Intent::Current => self.repair_current(
                 name, corpus, config, single, fetched, packed, digests, encodes,
             ),
@@ -728,7 +761,90 @@ impl Adapter {
                 digests,
                 encodes,
             ),
+        }?;
+        if parsed.enrich_signature
+            && let Some(range) = single.claim.approved_signature
+            && matches!(
+                outcome.status["action"].as_str(),
+                Some("replaced" | "paired")
+            )
+        {
+            self.enrich_approval(
+                name,
+                corpus,
+                config,
+                &single.claim.approved,
+                range,
+                &mut outcome,
+                digests,
+                encodes,
+            )?;
         }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enrich_approval(
+        &self,
+        name: &str,
+        corpus: &Corpus,
+        config: &Config,
+        anchor: &Anchor,
+        range: SignatureRange,
+        outcome: &mut RepairOutcome,
+        digests: &mut DigestCache,
+        encodes: &mut usize,
+    ) -> Result<()> {
+        let Some(index) = outcome
+            .packed
+            .iter()
+            .position(|item| anchor.is_within(&item.span))
+        else {
+            return Ok(());
+        };
+        let approved = &outcome.packed[index].span;
+        if outcome.packed.iter().any(|item| {
+            let bytes = item
+                .excerpt
+                .clone()
+                .unwrap_or(item.span.byte_start..item.span.byte_end);
+            item.span.revision == approved.revision
+                && item.span.path == approved.path
+                && item.span.file_sha256 == approved.file_sha256
+                && range.byte_start < bytes.end
+                && bytes.start < range.byte_end
+        }) {
+            return Ok(());
+        }
+        let files = corpus
+            .source_spans
+            .as_ref()
+            .expect("configured source spans");
+        let text = self.read_span_with_source(
+            name,
+            corpus,
+            files,
+            approved.id,
+            Some(digests),
+            |span, _, content| {
+                if &span != approved {
+                    return Err(stale_span());
+                }
+                content
+                    .get(range.byte_start..range.byte_end)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(stale_span)
+            },
+        )?;
+        outcome.packed[index].signature = Some((range, text));
+        if let Some(tokens) = config.fit_tokens(&render(&outcome.packed), encodes)? {
+            outcome.tokens = tokens;
+        } else {
+            outcome.packed[index].signature = None;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

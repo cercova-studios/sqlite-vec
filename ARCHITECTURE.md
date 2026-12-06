@@ -267,6 +267,9 @@ packet with `comparison_incomplete` after trying allowed evictions from lowest
 to highest base rank. Supplemental counterpart reads use the same source
 validation, eligibility, per-transaction digest cache and SQLite snapshot as
 search, and return `stale_span` with no partial packet on mismatch.
+The request can opt into a registered approved signature after a successful
+repair. It is a range in the same validated approved file. The adapter adds it
+only if the existing evidence plus the signature fits the packet budget.
 See the [preset contract](examples/search-lab/README.md#opt-in-to-revision-repair).
 
 ## Experimental task writer
