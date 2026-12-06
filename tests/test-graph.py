@@ -262,15 +262,28 @@ def test_graph_witness_failure_recovery(db):
     assert witness(db)[-1] == [5,2]
 
 
+def colliding_ids(count):
+    # Invert the native SplitMix64 hash so the generated IDs share low bits.
+    modulus = 1 << 64
+    inverse_second = pow(0x94D049BB133111EB, -1, modulus)
+    inverse_first = pow(0xBF58476D1CE4E5B9, -1, modulus)
+    for i in range(count):
+        x = i << 32
+        x ^= (x >> 31) ^ (x >> 62)
+        x = x * inverse_second % modulus
+        x ^= (x >> 27) ^ (x >> 54)
+        x = x * inverse_first % modulus
+        x ^= (x >> 30) ^ (x >> 60)
+        x = (x - 0x9E3779B97F4A7C15) % modulus
+        yield x if x < 1 << 63 else x - modulus
+
+
 def test_graph_witness_cancellation(db):
     import threading
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('graph_test_data', 'examples/search-lab/graph_test_data.py')
-    data = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(data)
+
     db.execute("create table evidence_edges(id,src,dst)")
     # Hash collisions exercise the native validation work limit.
-    db.executemany("insert into evidence_edges values (?,?,?)", [(edge,i,i+1) for i,edge in enumerate(data.colliding_ids(10000))])
+    db.executemany("insert into evidence_edges values (?,?,?)", [(edge,i,i+1) for i,edge in enumerate(colliding_ids(10000))])
     with pytest.raises(sqlite3.Error, match='work limit'):
         witness(db, source=7, target=7, work=100000, memory=4*1024*1024)
     ready, cancelled = threading.Event(), threading.Event()
@@ -301,13 +314,10 @@ def test_graph_witness_cancellation(db):
 
 
 def test_graph_witness_g0_oracle(db):
-    import importlib.util
     import json
     from pathlib import Path
+
     root = Path('examples/search-lab')
-    spec = importlib.util.spec_from_file_location('g0_oracle', root / 'graph_oracle.py')
-    oracle = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(oracle)
     db.execute('create table evidence_edges(id,src,dst)')
     for graph in json.loads((root / 'graph-fixtures.json').read_text())['graphs']:
         edges = graph['edges']
@@ -318,7 +328,7 @@ def test_graph_witness_g0_oracle(db):
         db.executemany('insert into evidence_edges values (?,?,?)', edges)
         for case in graph['cases']:
             source = case['start']
-            distances = oracle.minimum_hops([(s,d) for _,s,d in edges], [source])
+            distances = ref_bfs([(s,d) for _,s,d in edges], source)
             for target in graph['nodes'] + [source]:
                 path = witness(db, source, target)
                 if target not in distances:
@@ -352,11 +362,6 @@ def test_graph_witness_linear_work_and_scan_order(db):
 
 
 def test_graph_witness_seeded_oracle_and_budget_retries(db):
-    import importlib.util
-    from pathlib import Path
-    spec = importlib.util.spec_from_file_location('oracle', Path('examples/search-lab/graph_oracle.py'))
-    oracle = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(oracle)
     db.execute('create table evidence_edges(id,src,dst)')
     rng = random.Random(19)
     ids = [-2**63, 2**63-1, 0, -1] + list(range(1, 9))
@@ -366,7 +371,7 @@ def test_graph_witness_seeded_oracle_and_budget_retries(db):
         db.execute('delete from evidence_edges')
         db.executemany('insert into evidence_edges values (?,?,?)', edges)
         for source in ids[:4]:
-            expected = oracle.minimum_hops([(s,d) for _,s,d in edges], [source])
+            expected = ref_bfs([(s,d) for _,s,d in edges], source)
             for target in ids:
                 path = witness(db, source=source, target=target)
                 if target not in expected:
@@ -385,11 +390,7 @@ def test_graph_witness_seeded_oracle_and_budget_retries(db):
 
 
 def test_graph_witness_node_hash_collisions(db):
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('graph_test_data', 'examples/search-lab/graph_test_data.py')
-    data = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(data)
-    ids = list(data.colliding_ids(100))
+    ids = list(colliding_ids(100))
     db.execute('create table evidence_edges(id,src,dst)')
     edges = [(i, ids[i], ids[i+1]) for i in range(99)]
     edges += [(100, ids[10], ids[10]), (101, ids[10], ids[11]), (102, ids[99], ids[0])]

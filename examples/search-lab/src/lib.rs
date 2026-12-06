@@ -15,6 +15,7 @@ use std::{
 
 mod cascade;
 mod query;
+pub mod receipt;
 mod revision_repair;
 mod semantic_match;
 

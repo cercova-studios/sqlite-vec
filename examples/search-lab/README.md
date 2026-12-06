@@ -11,16 +11,13 @@ the [graph semantics contract](graph-semantics.md).
 
 ## Run the fixture
 
-Run these commands from the repository root with Cargo, a C compiler, `uv`, and a
-built `dist/vec0` library. `just loadable` builds the native extension; use its
-actual `.dylib` or `.so` path. The adapter loads that library directly. The fixture
-generator also needs a Python SQLite binding with extension loading; managed
-Python 3.12 worked on macOS arm64. Apple's system Python lacked that capability.
+Run these commands from the repository root with Cargo, a C compiler and a
+built `dist/vec0` library. Run `just loadable` to build the library. Use the
+actual `.dylib` or `.so` path.
 
 ```sh
 cargo build --release --locked --manifest-path examples/search-lab/Cargo.toml
-uv sync --project examples/search-lab --locked --group dev
-uv run --project examples/search-lab python examples/search-lab/fixture.py \
+examples/search-lab/target/release/search-lab-fixture \
   /tmp/search-lab-demo --extension dist/vec0.dylib
 examples/search-lab/target/release/sqlite-vec-search-lab \
   --config /tmp/search-lab-demo/config.json cli <<'JSON'
@@ -110,14 +107,21 @@ space or an eligible `embedding_id`.
 ```json
 {
   "title_column": "title",
-  "command": ["/path/to/venv/bin/python", "-I", "/path/to/minilm_cascade.py", "--serve", "/path/to/minilm"],
+  "command": ["/path/to/minilm-cascade", "--serve", "/path/to/minilm"],
   "persistent": true
 }
 ```
 
-The first command argument is an absolute executable path. Configure the helper
-with Python 3.12 and `numpy==2.4.4`, `onnxruntime==1.24.4`, and
-`tokenizers==0.22.2`. The model directory holds `model.onnx` from `onnx/model.onnx`
+Build the helper with Rust 1.92 or newer:
+
+```sh
+cargo build --release --locked --manifest-path examples/search-lab/Cargo.toml \
+  --features minilm --bin minilm-cascade
+```
+
+Set the first command argument to the absolute path of the resulting executable.
+Set `ORT_DYLIB_PATH` in the adapter's environment to the absolute path of the native
+ONNX Runtime 1.24 or newer shared library. The model directory holds `model.onnx` from `onnx/model.onnx`
 and `tokenizer.json`. The helper checks their hashes and runs inference locally
 on the CPU. With `persistent: true` and `--serve`, the first nonempty cascade
 request for each corpus starts one helper and loads MiniLM. Later requests reuse
@@ -393,11 +397,11 @@ with no partial evidence; request fewer rows. Missing fetch IDs remain explicit 
 a successful result. Invalid requests, missing embeddings, rejected graph scope,
 admission exhaustion and SQLite failures have distinct error codes.
 
-These bounds restrict admitted workloads and returned data. They are not hard
-process-memory or elapsed-work guarantees. Graph construction scans the entire
-configured edge source and native BFS materializes results. Its resident cache
-is bounded to eight graphs and 16 MiB; SQL LIMIT does not bound construction or
-traversal work. The bounded `witness` operation supplies native payload/work
+These bounds restrict admitted workloads and returned data. Graph construction
+scans the configured edge source. The native `graph_bfs` cursor streams visits
+and can stop early for an unordered SQL `LIMIT` or `EXISTS`. Adapter traversal
+computes the full reachable count before applying its output limit. The resident
+cache holds at most eight graphs and 16 MiB. The `witness` operation supplies native payload/work
 limits and MCP cancellation as described below. Deadlines and continuation remain
 unsupported.
 The SDK parses MCP messages before handler validation, so the request bound is not
@@ -408,17 +412,31 @@ object. Trusted views may themselves be expensive; review them before admission.
 
 ```sh
 cargo test --release --locked --manifest-path examples/search-lab/Cargo.toml
-uv run --project examples/search-lab --group dev pytest -q \
-  examples/search-lab/test_adapter.py examples/search-lab/test_graph_semantics.py \
-  examples/search-lab/test_source_spans.py
-uv run --project examples/search-lab python examples/search-lab/measure.py \
-  --config /tmp/search-lab-demo/config.json
 ```
 
 Tests run the complete journey through real CLI and MCP subprocesses and compare
 against independent direct SQL, including scalar distances, window-ranked RRF and
 recursive minimum-hop reachability. Rust unit tests exercise the connection's
 read-only layers, cache invalidation, failed-operation rollback and WAL snapshots.
+Add `--features minilm` to include the MiniLM shortlist tests. These tests use a
+stub for model inference in the adapter and a deterministic fixture for the linear
+ranker. Run the helper with the pinned model to check local inference.
+
+To replay queries, save a JSON array containing query records with `id`, `text`
+and either `vector` or `embedding_id`. For the fixture, one query array is
+`[{"id":"deploy","text":"deploy","vector":[0,0]}]`.
+
+```sh
+examples/search-lab/target/release/search-lab-receipt \
+  --config /tmp/search-lab-demo/config.json --queries /tmp/queries.json
+```
+
+The receipt reports per-query timings and candidate counts, with one cold
+warmup query before the warm replay. Use `--cascade` and `--revision-repair` to
+include configured presets. Use `--output PATH` to write the JSON report to a file.
+Cascade receipts include an offline threshold sweep. The sweep does not change
+live search behavior.
+
 [Recorded measurements and validation](https://github.com/cercova-studios/sqlite-vec/issues/28)
 describe the tested environment and remaining gaps. They do not claim an agent
 task-success or production performance benefit.
@@ -426,8 +444,7 @@ task-success or production performance benefit.
 The design borrows named parameterized tools/toolsets from
 [Google MCP Toolbox](https://github.com/googleapis/mcp-toolbox#quick-start-custom-tools).
 It uses the official [MCP Rust SDK](https://github.com/modelcontextprotocol/rust-sdk)
-for local protocol handling. The Python MCP SDK is a test-client dependency only.
-Toolbox is not a runtime dependency, and no assumption
+for local protocol handling. Toolbox is not a runtime dependency, and no assumption
 about its pure-Go SQLite driver's native-extension loading is needed here.
 
 Removing this optional directory and its architecture entry rolls back the adapter.
