@@ -1,0 +1,53 @@
+examples/search-lab/tests/conformance/adapter.rs
+  s_982f7d27a2aa02::t_665deefcc19fc7 674-697
+  s_982f7d27a2aa02::t_2efaf1481ac435 575-601,606,611-618,622-626,632,637-638,672-673
+  s_ebe5ef68d37190::t_fbe24b752db54d 602-605,607-610,619-621,627-631,633-636,639-671
+examples/search-lab/src/lib.rs
+  s_ebe5ef68d37190::t_cb1c4930fb6f81 19-20,1172
+  s_ebe5ef68d37190::t_fd1df056e1e67b 1168-1170
+examples/search-lab/src/main.rs
+  s_ebe5ef68d37190::t_21a1904c9b0a3f 138,140
+  s_ebe5ef68d37190::t_fbe24b752db54d 145-148
+  s_ebe5ef68d37190::t_cb1c4930fb6f81 1,144,149
+examples/search-lab/README.md
+  s_ebe5ef68d37190::t_86c442b727dd1e 45
+  s_ebe5ef68d37190::t_fd1df056e1e67b 41-44,46-47
+ARCHITECTURE.md
+  s_ebe5ef68d37190::t_fbc0326837ed39 216-219
+  s_ebe5ef68d37190::t_65cb5448111f42 213-215
+examples/search-lab/src/frames.rs
+  s_982f7d27a2aa02::t_0b1924d506f9ae 1-4,9,12-16,18,24-35,37-52,54-58,60-65,76,99-109
+  s_982f7d27a2aa02::t_37e26651ac8ead 5-8,36,66-73
+  s_ebe5ef68d37190::t_be2526d3a195b7 10-11,17,19-23,53,59,74-75,77-78,80-81,91-98,110-113
+  s_ebe5ef68d37190::t_0036d5a3b28f29 79,86-90
+  s_ebe5ef68d37190::t_fbe24b752db54d 82-85
+examples/search-lab/Cargo.toml
+  s_ebe5ef68d37190::t_21a1904c9b0a3f 21
+examples/search-lab/src/request_json.rs
+  s_ebe5ef68d37190::t_fbe24b752db54d 36-53,59-71
+  s_ebe5ef68d37190::t_be2526d3a195b7 1-35,54-58,72
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "41bd31fb866c0f4dc5807cfd2a8460bcc0b80730",
+  "prompts": {},
+  "sessions": {
+    "s_982f7d27a2aa02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
