@@ -206,6 +206,20 @@ of sparsity and contribute only to the totals. Failed requests contribute nothin
 Counters live in memory for the lifetime of the engine. Remote shard scans belong
 to the engine executing them.
 
+## Local trace analytics
+
+`engine/crates/trace-store` owns journal ingestion, read-only investigation
+and retry reports. Its Codex and Claude Code adapters retain source offsets
+and digests. Only the writer imports new records. The CLI and
+`engine/crates/trace-mcp` share the same read operations.
+
+`WindowReader` checks the requested snapshot and linked records before
+returning an evidence window or direct citations. Event IDs are local to
+a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
+the request and final citations against one budget. A separate MCP exchange
+adds framing and may require another copy of the citations. See the
+[trace store guide](docs/trace-store.md) for scope and byte accounting.
+
 ## Optional search adapter
 
 `examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary

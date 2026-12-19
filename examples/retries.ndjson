@@ -1,0 +1,7 @@
+{"scope":"demo","run":1,"seq":0,"id":10,"kind":"call","tool":"fetch","args":{"page":2},"status":"error","tokens":18}
+{"scope":"demo","run":1,"seq":1,"id":11,"kind":"think","status":"ok","tokens":7}
+{"scope":"demo","run":1,"seq":2,"id":12,"kind":"call","tool":"fetch","args":{"page":2},"parent":10,"status":"ok","tokens":11}
+{"scope":"demo","run":1,"seq":3,"id":13,"kind":"end","status":"closed"}
+{"scope":"demo","run":2,"seq":0,"id":20,"kind":"call","tool":"check","args":{},"status":"error"}
+{"scope":"demo","run":2,"seq":1,"id":21,"kind":"call","tool":"check","args":{},"parent":20,"status":"error"}
+{"scope":"demo","run":2,"seq":2,"id":22,"kind":"end","status":"interrupted"}

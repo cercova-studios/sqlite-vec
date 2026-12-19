@@ -7,6 +7,12 @@ Extends the dependency-free C vector extension into a **SQLite-first local datas
 
 ## Components
 
+Use the [native Rust trace store](docs/trace-store.md) to investigate Codex and
+Claude Code sessions together through read-only SQL or the
+[local MCP server](docs/trace-store.md#connect-an-mcp-client). For journals with
+explicit retry links, the [retry report](docs/trace-report.md) measures recovery
+and token usage.
+
 | Layer | Location | Highlights |
 | --- | --- | --- |
 | **Native C core** | `sqlite-vec.c`, `sqlite-vec-*.c` | Pure C, **SQLite-only dependency**. Exact flat KNN (`float32`, `int8`, `bit`), native **HNSW**, **DiskANN**, experimental **IVF**, binary/int8 **rescore**, sparse vectors, zone-map metadata pruning, bounded graph BFS/witnesses, `vec_rrf()`, and Storage Provider ABI v3. |

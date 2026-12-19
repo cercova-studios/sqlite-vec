@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Trace investigation · {scope}</title>
+<style>
+body{{max-width:72rem;margin:auto;padding:4vw;color:#173331;background:#f8f8f4;font:1rem/1.5 system-ui;overflow-wrap:anywhere}}
+h1{{font:normal clamp(2rem,5vw,3.5rem)/1.12 Georgia,serif;margin:.4em 0}}
+header{{border-top:.3rem solid #006856;padding-top:1rem}}small,em{{color:#536665}}
+section{{margin:1.5rem 0;overflow:auto;max-height:62vh;border:1px solid #d2ded9}}
+table{{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;background:white}}
+th,td{{text-align:left;padding:.65rem .9rem;vertical-align:top;white-space:pre-wrap;min-width:5rem}}
+th{{position:sticky;top:0;color:white;background:#005c52}}tr:nth-child(even){{background:#edf3ef}}
+summary{{cursor:pointer;font-weight:600}}pre{{white-space:pre-wrap;padding:1rem;background:#edf3ef}}
+code,pre{{font-size:.88rem}}@media print{{section{{max-height:none;overflow:visible}}}}
+</style>
+<main><header><small>TRACE INVESTIGATION · {version}</small><h1>{scope}</h1>
+<strong>{count} rows on this page</strong> · {status}
+<p>Source snapshot<br><code>{pin}</code></p></header>
+<section tabindex="0" aria-label="Scrollable query results"><table aria-label="Trace query">
+<thead><tr>{table}</tbody></table></section>
+<p>{next}</p>{more}
+<details open><summary>Replay this page</summary>
+<p>Use this JSON with <code>trace_query</code> or pipe it to <code>trace-store query --input-json</code> with the same store and scope. Review SQL and bindings before sharing.</p>
+<pre>{replay}</pre></details></main></html>

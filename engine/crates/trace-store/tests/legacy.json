@@ -1,0 +1,2261 @@
+{
+  "round_trip": {
+    "scope": "demo",
+    "steps": [
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\":\"demo\",\"run\":1,\"seq\":0,\"id\":10,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"status\":\"error\",\"tokens\":18}",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "demo",
+              "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09",
+              116,
+              1,
+              116,
+              1
+            ]
+          ],
+          [
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              18,
+              0,
+              116,
+              "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09",
+              "fetch"
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09",
+          "source_bytes": 116,
+          "events": 1,
+          "inserted": 1
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09",
+          "events": 1,
+          "runs": 1,
+          "calls": 1,
+          "call_errors": 1,
+          "missing_usage": 0,
+          "open_runs": 1,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "91f51699a49bb32de1df2bfd9c0fd242b5266b6892b160a69b395cb469f65051"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09",
+          "runs": 1,
+          "events": 1,
+          "failures": 1,
+          "repeated": 0,
+          "outcomes": {
+            "recovered": 0,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 0,
+            "unknown": 1
+          },
+          "complete_recoveries": 0,
+          "recovery_tokens": 0,
+          "examples": {
+            "unknown": {
+              "run": 1,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 116,
+                "sha256": "297a6aabe563fa277cda9c2f0eb15be1e5870787c81da793b75ab3cee9b32a09"
+              }
+            }
+          }
+        }
+      },
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\":\"demo\",\"run\":1,\"seq\":0,\"id\":10,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"status\":\"error\",\"tokens\":18}\n{\"scope\":\"demo\",\"run\":1,\"seq\":1,\"id\":11,\"kind\":\"think\",\"status\":\"ok\",\"tokens\":7}\n{\"scope\":\"demo\",\"run\":1,\"seq\":2,\"id\":12,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"parent\":10,\"status\":\"ok\",\"tokens\":11}\n{\"scope\":\"demo\",\"run\":1,\"seq\":3,\"id\":13,\"kind\":\"end\",\"status\":\"closed\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":0,\"id\":20,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":1,\"id\":21,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"parent\":20,\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":2,\"id\":22,\"kind\":\"end\",\"status\":\"interrupted\"}\n",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "demo",
+              "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+              679,
+              7,
+              0,
+              7
+            ]
+          ],
+          [
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              18,
+              0,
+              117,
+              "c6b5dd1f9ae8b301af62780bca7596a7d89b8c142486d6fc349e6ea9deee3752",
+              "fetch"
+            ],
+            [
+              1,
+              1,
+              11,
+              null,
+              "think",
+              "ok",
+              null,
+              7,
+              117,
+              81,
+              "27dac24fd001510f9b674e6c1a86eee583a5acf680db27d00db9c43024295653",
+              null
+            ],
+            [
+              1,
+              2,
+              12,
+              10,
+              "call",
+              "ok",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              11,
+              198,
+              126,
+              "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68",
+              "fetch"
+            ],
+            [
+              1,
+              3,
+              13,
+              null,
+              "end",
+              "closed",
+              null,
+              null,
+              324,
+              72,
+              "9beec0e97a324d37e4624e02ebe630c1d9a81e052f497c5f24937d4191e9d8f2",
+              null
+            ],
+            [
+              2,
+              0,
+              20,
+              null,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              396,
+              97,
+              "fed9cded850c00f6a6b38d7777aa0eca0bc3729c928fe1f60bb3428425e8a915",
+              "check"
+            ],
+            [
+              2,
+              1,
+              21,
+              20,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              493,
+              109,
+              "b004ab43734cf4ca5b2c63cad2ee4c6bb1fe6285d8673498ff55c782d555e9a9",
+              "check"
+            ],
+            [
+              2,
+              2,
+              22,
+              null,
+              "end",
+              "interrupted",
+              null,
+              null,
+              602,
+              77,
+              "dc7b80ccf44ad694d03890cb02f79bf72d00dd53c4208630612dcc7348d1bb91",
+              null
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "source_bytes": 679,
+          "events": 7,
+          "inserted": 6
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "events": 7,
+          "runs": 2,
+          "calls": 4,
+          "call_errors": 3,
+          "missing_usage": 4,
+          "open_runs": 0,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "47de7e74f0e7fbe94df94001c12ca40b0d7e22617762fa3d844fa35ddc06161b"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "runs": 2,
+          "events": 7,
+          "failures": 2,
+          "repeated": 2,
+          "outcomes": {
+            "recovered": 1,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 1,
+            "unknown": 0
+          },
+          "complete_recoveries": 1,
+          "recovery_tokens": 18,
+          "examples": {
+            "recovered": {
+              "run": 1,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 117,
+                "sha256": "c6b5dd1f9ae8b301af62780bca7596a7d89b8c142486d6fc349e6ea9deee3752"
+              },
+              "first_retry": {
+                "id": 12,
+                "offset": 198,
+                "bytes": 126,
+                "sha256": "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68"
+              },
+              "recovery": {
+                "id": 12,
+                "offset": 198,
+                "bytes": 126,
+                "sha256": "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68"
+              }
+            },
+            "interrupted": {
+              "run": 2,
+              "failure": {
+                "id": 20,
+                "offset": 396,
+                "bytes": 97,
+                "sha256": "fed9cded850c00f6a6b38d7777aa0eca0bc3729c928fe1f60bb3428425e8a915"
+              },
+              "first_retry": {
+                "id": 21,
+                "offset": 493,
+                "bytes": 109,
+                "sha256": "b004ab43734cf4ca5b2c63cad2ee4c6bb1fe6285d8673498ff55c782d555e9a9"
+              }
+            }
+          }
+        }
+      },
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\":\"demo\",\"run\":1,\"seq\":0,\"id\":10,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"status\":\"error\",\"tokens\":18}\n{\"scope\":\"demo\",\"run\":1,\"seq\":1,\"id\":11,\"kind\":\"think\",\"status\":\"ok\",\"tokens\":7}\n{\"scope\":\"demo\",\"run\":1,\"seq\":2,\"id\":12,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"parent\":10,\"status\":\"ok\",\"tokens\":11}\n{\"scope\":\"demo\",\"run\":1,\"seq\":3,\"id\":13,\"kind\":\"end\",\"status\":\"closed\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":0,\"id\":20,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":1,\"id\":21,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"parent\":20,\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":2,\"id\":22,\"kind\":\"end\",\"status\":\"interrupted\"}\n",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "demo",
+              "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+              679,
+              7,
+              0,
+              7
+            ]
+          ],
+          [
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              18,
+              0,
+              117,
+              "c6b5dd1f9ae8b301af62780bca7596a7d89b8c142486d6fc349e6ea9deee3752",
+              "fetch"
+            ],
+            [
+              1,
+              1,
+              11,
+              null,
+              "think",
+              "ok",
+              null,
+              7,
+              117,
+              81,
+              "27dac24fd001510f9b674e6c1a86eee583a5acf680db27d00db9c43024295653",
+              null
+            ],
+            [
+              1,
+              2,
+              12,
+              10,
+              "call",
+              "ok",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              11,
+              198,
+              126,
+              "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68",
+              "fetch"
+            ],
+            [
+              1,
+              3,
+              13,
+              null,
+              "end",
+              "closed",
+              null,
+              null,
+              324,
+              72,
+              "9beec0e97a324d37e4624e02ebe630c1d9a81e052f497c5f24937d4191e9d8f2",
+              null
+            ],
+            [
+              2,
+              0,
+              20,
+              null,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              396,
+              97,
+              "fed9cded850c00f6a6b38d7777aa0eca0bc3729c928fe1f60bb3428425e8a915",
+              "check"
+            ],
+            [
+              2,
+              1,
+              21,
+              20,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              493,
+              109,
+              "b004ab43734cf4ca5b2c63cad2ee4c6bb1fe6285d8673498ff55c782d555e9a9",
+              "check"
+            ],
+            [
+              2,
+              2,
+              22,
+              null,
+              "end",
+              "interrupted",
+              null,
+              null,
+              602,
+              77,
+              "dc7b80ccf44ad694d03890cb02f79bf72d00dd53c4208630612dcc7348d1bb91",
+              null
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "source_bytes": 679,
+          "events": 7,
+          "inserted": 0
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "events": 7,
+          "runs": 2,
+          "calls": 4,
+          "call_errors": 3,
+          "missing_usage": 4,
+          "open_runs": 0,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "47de7e74f0e7fbe94df94001c12ca40b0d7e22617762fa3d844fa35ddc06161b"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "runs": 2,
+          "events": 7,
+          "failures": 2,
+          "repeated": 2,
+          "outcomes": {
+            "recovered": 1,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 1,
+            "unknown": 0
+          },
+          "complete_recoveries": 1,
+          "recovery_tokens": 18,
+          "examples": {
+            "recovered": {
+              "run": 1,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 117,
+                "sha256": "c6b5dd1f9ae8b301af62780bca7596a7d89b8c142486d6fc349e6ea9deee3752"
+              },
+              "first_retry": {
+                "id": 12,
+                "offset": 198,
+                "bytes": 126,
+                "sha256": "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68"
+              },
+              "recovery": {
+                "id": 12,
+                "offset": 198,
+                "bytes": 126,
+                "sha256": "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68"
+              }
+            },
+            "interrupted": {
+              "run": 2,
+              "failure": {
+                "id": 20,
+                "offset": 396,
+                "bytes": 97,
+                "sha256": "fed9cded850c00f6a6b38d7777aa0eca0bc3729c928fe1f60bb3428425e8a915"
+              },
+              "first_retry": {
+                "id": 21,
+                "offset": 493,
+                "bytes": 109,
+                "sha256": "b004ab43734cf4ca5b2c63cad2ee4c6bb1fe6285d8673498ff55c782d555e9a9"
+              }
+            }
+          }
+        }
+      },
+      {
+        "args": [
+          "fetch",
+          "--run",
+          "1",
+          "--id",
+          "12"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "returned": 1,
+          "run": 1,
+          "id": 12,
+          "event": {
+            "run": 1,
+            "seq": 2,
+            "id": 12,
+            "parent": 10,
+            "kind": "call",
+            "status": "ok",
+            "signature": "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+            "tokens": 11,
+            "offset": 198,
+            "size": 126,
+            "digest": "c86bbbe3af5eb9fa88845559b35dcff5f670f6b793ecb0aff303104f407a1f68",
+            "tool": "fetch"
+          }
+        }
+      },
+      {
+        "args": [
+          "fetch",
+          "--run",
+          "1",
+          "--id",
+          "99"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "returned": 0,
+          "run": 1,
+          "id": 99,
+          "event": null
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT id,:s,:n FROM events ORDER BY run,seq",
+          "--params",
+          "{\"s\":\"雪\",\"n\":0.125}",
+          "--limit",
+          "3"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "columns": [
+            "id",
+            ":s",
+            ":n"
+          ],
+          "rows": [
+            [
+              10,
+              "雪",
+              0.125
+            ],
+            [
+              11,
+              "雪",
+              0.125
+            ],
+            [
+              12,
+              "雪",
+              0.125
+            ]
+          ],
+          "returned": 3,
+          "truncated": true,
+          "next_cursor": "c3d6162ae9f42286355a02335f02ea7ec58578c3200996e24922feaa17331d8f.3",
+          "next": "Repeat the same query with cursor=next_cursor only for a stable unique ordering. Otherwise restart with ORDER BY."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT id,:s,:n FROM events ORDER BY run,seq",
+          "--params",
+          "{\"s\":\"雪\",\"n\":0.125}",
+          "--limit",
+          "3",
+          "--cursor",
+          "c3d6162ae9f42286355a02335f02ea7ec58578c3200996e24922feaa17331d8f.3"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "columns": [
+            "id",
+            ":s",
+            ":n"
+          ],
+          "rows": [
+            [
+              13,
+              "雪",
+              0.125
+            ],
+            [
+              20,
+              "雪",
+              0.125
+            ],
+            [
+              21,
+              "雪",
+              0.125
+            ]
+          ],
+          "returned": 3,
+          "truncated": true,
+          "next_cursor": "c3d6162ae9f42286355a02335f02ea7ec58578c3200996e24922feaa17331d8f.6",
+          "next": "Repeat the same query with cursor=next_cursor only for a stable unique ordering. Otherwise restart with ORDER BY."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT id,:s,:n FROM events ORDER BY run,seq",
+          "--params",
+          "{\"s\":\"😀\",\"n\":1e-7}",
+          "--limit",
+          "3"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "columns": [
+            "id",
+            ":s",
+            ":n"
+          ],
+          "rows": [
+            [
+              10,
+              "😀",
+              1e-07
+            ],
+            [
+              11,
+              "😀",
+              1e-07
+            ],
+            [
+              12,
+              "😀",
+              1e-07
+            ]
+          ],
+          "returned": 3,
+          "truncated": true,
+          "next_cursor": "13bd2981e1a96137b8062104256dc1f0da1771b36d441b2dc4660f965558f748.3",
+          "next": "Repeat the same query with cursor=next_cursor only for a stable unique ordering. Otherwise restart with ORDER BY."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT id,:s,:n FROM events ORDER BY run,seq",
+          "--params",
+          "{\"s\":\"😀\",\"n\":1e-7}",
+          "--limit",
+          "3",
+          "--cursor",
+          "13bd2981e1a96137b8062104256dc1f0da1771b36d441b2dc4660f965558f748.3"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "b5d8e3fc53bd364e78c8c7754e1f88d3fd0583ec0c37e17ef115573d999932ff",
+          "columns": [
+            "id",
+            ":s",
+            ":n"
+          ],
+          "rows": [
+            [
+              13,
+              "😀",
+              1e-07
+            ],
+            [
+              20,
+              "😀",
+              1e-07
+            ],
+            [
+              21,
+              "😀",
+              1e-07
+            ]
+          ],
+          "returned": 3,
+          "truncated": true,
+          "next_cursor": "13bd2981e1a96137b8062104256dc1f0da1771b36d441b2dc4660f965558f748.6",
+          "next": "Repeat the same query with cursor=next_cursor only for a stable unique ordering. Otherwise restart with ORDER BY."
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--snapshot",
+          "0000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "code": 1,
+        "result": {
+          "error": "stale_snapshot",
+          "message": "Source advanced. Describe the current snapshot and retry"
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT :missing"
+        ],
+        "code": 1,
+        "result": {
+          "error": "sqlite_error",
+          "message": "Incorrect number of bindings supplied. The current statement uses 1, and there are 0 supplied."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT 1; SELECT 2"
+        ],
+        "code": 1,
+        "result": {
+          "error": "sqlite_error",
+          "message": "You can only execute one statement at a time."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT bad FROM events"
+        ],
+        "code": 1,
+        "result": {
+          "error": "SQLITE_ERROR",
+          "message": "no such column: bad",
+          "next": "Check the table alias and inspect tables in describe for valid columns."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT count(*) FROM checkpoint"
+        ],
+        "code": 1,
+        "result": {
+          "error": "SQLITE_AUTH",
+          "message": "not authorized",
+          "next": "Check columns and allowed functions with describe. Narrow the query before retrying."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "DELETE FROM events"
+        ],
+        "code": 1,
+        "result": {
+          "error": "SQLITE_AUTH",
+          "message": "not authorized",
+          "next": "Check columns and allowed functions with describe. Narrow the query before retrying."
+        }
+      },
+      {
+        "args": [
+          "query",
+          "--sql",
+          "SELECT zeroblob(1)"
+        ],
+        "code": 1,
+        "result": {
+          "error": "SQLITE_ERROR",
+          "message": "not authorized to use function: zeroblob",
+          "next": "Check columns and allowed functions with describe. Narrow the query before retrying."
+        }
+      },
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 1,
+        "input": "{\"scope\":\"demo\",\"run\":1,\"seq\":0,\"id\":10,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"status\":\"error\",\"tokens\":18}\n{\"scope\":\"demo\",\"run\":1,\"seq\":1,\"id\":11,\"kind\":\"think\",\"status\":\"ok\",\"tokens\":7}\n{\"scope\":\"demo\",\"run\":1,\"seq\":2,\"id\":12,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"parent\":10,\"status\":\"ok\",\"tokens\":11}\n{\"scope\":\"demo\",\"run\":1,\"seq\":3,\"id\":13,\"kind\":\"end\",\"status\":\"closed\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":0,\"id\":20,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":1,\"id\":21,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"parent\":20,\"status\":\"error\"}\n{\"scope\":\"demo\",\"run\":2,\"seq\":2,\"id\":22,\"kind\":\"end\",\"status\":\"interrupted\"}\n{\"scope\":\"demo\",\"a\":{\"x\":1,\"x\":2}}",
+        "result": {
+          "error": "invalid_input",
+          "message": "line 8 — expected valid UTF-8 JSON with unique keys"
+        }
+      }
+    ]
+  },
+  "argument_identity": {
+    "scope": "demo",
+    "steps": [
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\": \"demo\", \"run\": 0, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": -0}]}}\r\n{\"scope\": \"demo\", \"run\": 1, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 0.00}]}}\r\n{\"scope\": \"demo\", \"run\": 2, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.0}]}}\r\n{\"scope\": \"demo\", \"run\": 3, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1e-6}]}}\r\n{\"scope\": \"demo\", \"run\": 4, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.200e-7}]}}\r\n{\"scope\": \"demo\", \"run\": 5, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.2340e4}]}}\r\n{\"scope\": \"demo\", \"run\": 6, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.0e+10}]}}\r\n{\"scope\": \"demo\", \"run\": 7, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": -0.0100}]}}\r\n{\"scope\": \"demo\", \"run\": 8, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 0.100000000000000001}]}}\r\n{\"scope\": \"demo\", \"run\": 9, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 123456789012345678901234567890}]}}\r\n",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "demo",
+              "addf1fd017d38300fc55135aa6825036fce0dbf24557326f1e9ed267ef601246",
+              1903,
+              10,
+              0,
+              10
+            ]
+          ],
+          [
+            [
+              0,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a9765a3604c5033e9ff13777ef6a30afce31e7ba1ed041a6b3be25c2e803a2dd",
+              null,
+              0,
+              183,
+              "4e1f611e3f36197ef214919996c05cd3cdb13c314d88fd47424954750eb37b09",
+              "x'y"
+            ],
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "254f940da2bf1dcc05a91bf23f7547b9b29a0c4d8053c4c03e36aea9f4868616",
+              null,
+              183,
+              185,
+              "52b9fa909746887f60625d928139efd34c7b247d62724dc3761d99ad5b355bb3",
+              "x'y"
+            ],
+            [
+              2,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "9462cb78b90b865aa0e9f1fd32e24fed210a3e72c757ca8bdd51a243861b19bc",
+              null,
+              368,
+              184,
+              "39c6e7092649433477c030670212412666b2da1e39f379e99a3e10a9975d355d",
+              "x'y"
+            ],
+            [
+              3,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "709fdd595d3c5ae8631b917197b94026dcd9a53dedf99555f0c35fdbbc0c8fe9",
+              null,
+              552,
+              185,
+              "84dfc88c565c244e84342bba0db1e2a98850dd1e53d9d66e2d60d239dc171862",
+              "x'y"
+            ],
+            [
+              4,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "e45c10b63b25d753b59744a71e428cfc30a04aed7121679afceebd0ae7fdf3f3",
+              null,
+              737,
+              189,
+              "fd5b87e5aaa7e5063a7f57b00784a152d0a188283e3bfe05d3e1b88f35fcfbad",
+              "x'y"
+            ],
+            [
+              5,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "4b39d9e080ef2594f46a9db921aa3a9d5b28a1e268ca026a344fc6ebd6f23bab",
+              null,
+              926,
+              189,
+              "fb7d179a4d01bcf709140e057061827e2a17d3a6e0088a83e0d4242621fd8e9c",
+              "x'y"
+            ],
+            [
+              6,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "b68f7cd256360860c8d117c7188e7cea08ee0d3e66e1a7c7dba4c1b247081bed",
+              null,
+              1115,
+              188,
+              "a2c08c4f28be962cabe6645bc3c74777557e0ee2301cf0020b55567a33e7cbff",
+              "x'y"
+            ],
+            [
+              7,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "4048a7fb00781b0a57ed04167b3ae61efda1bd13c3916bc21cbdcef025a27545",
+              null,
+              1303,
+              188,
+              "601f2907a04bbf2690b2440b9a830ea65bf3fa5a262fde5eb52e11e6c61a00ac",
+              "x'y"
+            ],
+            [
+              8,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "2b6d3cdab6abda7e4d50821532110b43618881bb50ee3ec33b7c048f222a6b2c",
+              null,
+              1491,
+              201,
+              "defd3972a8c801294ec6be4d14f8eece7e96302a8bdb736a552d2e24b59c095f",
+              "x'y"
+            ],
+            [
+              9,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "148d63b4e21ff1e185fb30e904114e643c8592c981c3d95441a2437bb78eddd5",
+              null,
+              1692,
+              211,
+              "de3d42b7abbacccfbea826f19785c3a960a95a9f47179e417c09ba29419d01d3",
+              "x'y"
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "addf1fd017d38300fc55135aa6825036fce0dbf24557326f1e9ed267ef601246",
+          "source_bytes": 1903,
+          "events": 10,
+          "inserted": 10
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "addf1fd017d38300fc55135aa6825036fce0dbf24557326f1e9ed267ef601246",
+          "events": 10,
+          "runs": 10,
+          "calls": 10,
+          "call_errors": 10,
+          "missing_usage": 10,
+          "open_runs": 10,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "d6b953d4905743d1cfe8741a63da98c6c2c71329a05f869b1084c968ba12b0a4"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "addf1fd017d38300fc55135aa6825036fce0dbf24557326f1e9ed267ef601246",
+          "runs": 10,
+          "events": 10,
+          "failures": 10,
+          "repeated": 0,
+          "outcomes": {
+            "recovered": 0,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 0,
+            "unknown": 10
+          },
+          "complete_recoveries": 0,
+          "recovery_tokens": 0,
+          "examples": {
+            "unknown": {
+              "run": 0,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 183,
+                "sha256": "4e1f611e3f36197ef214919996c05cd3cdb13c314d88fd47424954750eb37b09"
+              }
+            }
+          }
+        }
+      },
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\": \"demo\", \"run\": 0, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": -0}]}}\r\n{\"scope\": \"demo\", \"run\": 1, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 0.00}]}}\r\n{\"scope\": \"demo\", \"run\": 2, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.0}]}}\r\n{\"scope\": \"demo\", \"run\": 3, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1e-6}]}}\r\n{\"scope\": \"demo\", \"run\": 4, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.200e-7}]}}\r\n{\"scope\": \"demo\", \"run\": 5, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.2340e4}]}}\r\n{\"scope\": \"demo\", \"run\": 6, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 1.0e+10}]}}\r\n{\"scope\": \"demo\", \"run\": 7, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": -0.0100}]}}\r\n{\"scope\": \"demo\", \"run\": 8, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 0.100000000000000001}]}}\r\n{\"scope\": \"demo\", \"run\": 9, \"id\": 10, \"seq\": 0, \"kind\": \"call\", \"status\": \"error\", \"tool\": \"x'y\", \"args\": {\"雪\": [\"a'\\\"b\\n\\t\\u0001\", \"😀\", true, false, null, {\"z\": 1, \"a\": 123456789012345678901234567890}]}}\r\n{\"scope\": \"demo\", \"run\": 0, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": -0}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 1, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 0.00}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 2, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 1.0}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 3, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 1e-6}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 4, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 1.200e-7}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 5, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 1.2340e4}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 6, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 1.0e+10}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 7, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": -0.0100}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 8, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 0.100000000000000001}]}, \"parent\": 10}\r\n{\"scope\": \"demo\", \"run\": 9, \"id\": 11, \"seq\": 1, \"kind\": \"call\", \"status\": \"ok\", \"tool\": \"x'y\", \"args\": {\"\\u96ea\": [\"a'\\\"b\\n\\t\\u0001\", \"\\ud83d\\ude00\", true, false, null, {\"z\": 1, \"a\": 123456789012345678901234567890}]}, \"parent\": 10}\r\n",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "demo",
+              "6f765c9632be58bc0125c5a7cabf414275998a30e6659a6a0ce6add11ff92cdb",
+              4026,
+              20,
+              0,
+              20
+            ]
+          ],
+          [
+            [
+              0,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a9765a3604c5033e9ff13777ef6a30afce31e7ba1ed041a6b3be25c2e803a2dd",
+              null,
+              0,
+              183,
+              "4e1f611e3f36197ef214919996c05cd3cdb13c314d88fd47424954750eb37b09",
+              "x'y"
+            ],
+            [
+              0,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "a9765a3604c5033e9ff13777ef6a30afce31e7ba1ed041a6b3be25c2e803a2dd",
+              null,
+              1903,
+              205,
+              "6759e3afc566a637c497c92b875bc0c30ddfa2c30b72fb441c6d2eb9121b48a9",
+              "x'y"
+            ],
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "254f940da2bf1dcc05a91bf23f7547b9b29a0c4d8053c4c03e36aea9f4868616",
+              null,
+              183,
+              185,
+              "52b9fa909746887f60625d928139efd34c7b247d62724dc3761d99ad5b355bb3",
+              "x'y"
+            ],
+            [
+              1,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "254f940da2bf1dcc05a91bf23f7547b9b29a0c4d8053c4c03e36aea9f4868616",
+              null,
+              2108,
+              207,
+              "872ffe68398a7b34de5d3080c942e7b0cffc8f5b6b2daa7a2d45771f61e0fab6",
+              "x'y"
+            ],
+            [
+              2,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "9462cb78b90b865aa0e9f1fd32e24fed210a3e72c757ca8bdd51a243861b19bc",
+              null,
+              368,
+              184,
+              "39c6e7092649433477c030670212412666b2da1e39f379e99a3e10a9975d355d",
+              "x'y"
+            ],
+            [
+              2,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "9462cb78b90b865aa0e9f1fd32e24fed210a3e72c757ca8bdd51a243861b19bc",
+              null,
+              2315,
+              206,
+              "cbe8f7b7ffd80cbdfe86b02a0a39329b8bd977d56ec8a09a968b9f4af3435819",
+              "x'y"
+            ],
+            [
+              3,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "709fdd595d3c5ae8631b917197b94026dcd9a53dedf99555f0c35fdbbc0c8fe9",
+              null,
+              552,
+              185,
+              "84dfc88c565c244e84342bba0db1e2a98850dd1e53d9d66e2d60d239dc171862",
+              "x'y"
+            ],
+            [
+              3,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "709fdd595d3c5ae8631b917197b94026dcd9a53dedf99555f0c35fdbbc0c8fe9",
+              null,
+              2521,
+              207,
+              "bd6663290f1a4b119fd6a218d1dabd54d329c73ecc7834f8087bd08ff0135bd2",
+              "x'y"
+            ],
+            [
+              4,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "e45c10b63b25d753b59744a71e428cfc30a04aed7121679afceebd0ae7fdf3f3",
+              null,
+              737,
+              189,
+              "fd5b87e5aaa7e5063a7f57b00784a152d0a188283e3bfe05d3e1b88f35fcfbad",
+              "x'y"
+            ],
+            [
+              4,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "e45c10b63b25d753b59744a71e428cfc30a04aed7121679afceebd0ae7fdf3f3",
+              null,
+              2728,
+              211,
+              "09c2129224898bc542eb627a82b05acef8543d53b4eaefd9ad960828a3782408",
+              "x'y"
+            ],
+            [
+              5,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "4b39d9e080ef2594f46a9db921aa3a9d5b28a1e268ca026a344fc6ebd6f23bab",
+              null,
+              926,
+              189,
+              "fb7d179a4d01bcf709140e057061827e2a17d3a6e0088a83e0d4242621fd8e9c",
+              "x'y"
+            ],
+            [
+              5,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "4b39d9e080ef2594f46a9db921aa3a9d5b28a1e268ca026a344fc6ebd6f23bab",
+              null,
+              2939,
+              211,
+              "89d610c3f00f6673b477303500c41b5a5df49d990970b9821e859074b243d927",
+              "x'y"
+            ],
+            [
+              6,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "b68f7cd256360860c8d117c7188e7cea08ee0d3e66e1a7c7dba4c1b247081bed",
+              null,
+              1115,
+              188,
+              "a2c08c4f28be962cabe6645bc3c74777557e0ee2301cf0020b55567a33e7cbff",
+              "x'y"
+            ],
+            [
+              6,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "b68f7cd256360860c8d117c7188e7cea08ee0d3e66e1a7c7dba4c1b247081bed",
+              null,
+              3150,
+              210,
+              "d11c2a095b8fdd57eb7ea7a0a051719b276628a65389a683cc597556df914904",
+              "x'y"
+            ],
+            [
+              7,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "4048a7fb00781b0a57ed04167b3ae61efda1bd13c3916bc21cbdcef025a27545",
+              null,
+              1303,
+              188,
+              "601f2907a04bbf2690b2440b9a830ea65bf3fa5a262fde5eb52e11e6c61a00ac",
+              "x'y"
+            ],
+            [
+              7,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "4048a7fb00781b0a57ed04167b3ae61efda1bd13c3916bc21cbdcef025a27545",
+              null,
+              3360,
+              210,
+              "f9bb7dd7e12aa0e61c4adfd62c6ea249ccb88e4d877b0342bd5f6ff761986152",
+              "x'y"
+            ],
+            [
+              8,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "2b6d3cdab6abda7e4d50821532110b43618881bb50ee3ec33b7c048f222a6b2c",
+              null,
+              1491,
+              201,
+              "defd3972a8c801294ec6be4d14f8eece7e96302a8bdb736a552d2e24b59c095f",
+              "x'y"
+            ],
+            [
+              8,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "2b6d3cdab6abda7e4d50821532110b43618881bb50ee3ec33b7c048f222a6b2c",
+              null,
+              3570,
+              223,
+              "f7890ff840c0037cf8666442abb1dd83156a56982971f5c31470943010bbe07c",
+              "x'y"
+            ],
+            [
+              9,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "148d63b4e21ff1e185fb30e904114e643c8592c981c3d95441a2437bb78eddd5",
+              null,
+              1692,
+              211,
+              "de3d42b7abbacccfbea826f19785c3a960a95a9f47179e417c09ba29419d01d3",
+              "x'y"
+            ],
+            [
+              9,
+              1,
+              11,
+              10,
+              "call",
+              "ok",
+              "148d63b4e21ff1e185fb30e904114e643c8592c981c3d95441a2437bb78eddd5",
+              null,
+              3793,
+              233,
+              "2255ffc8012d3412728464e71f956a20b162156c87bce1d2fc0612d3be9ff94f",
+              "x'y"
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "6f765c9632be58bc0125c5a7cabf414275998a30e6659a6a0ce6add11ff92cdb",
+          "source_bytes": 4026,
+          "events": 20,
+          "inserted": 10
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "demo",
+          "source_sha256": "6f765c9632be58bc0125c5a7cabf414275998a30e6659a6a0ce6add11ff92cdb",
+          "events": 20,
+          "runs": 10,
+          "calls": 20,
+          "call_errors": 10,
+          "missing_usage": 20,
+          "open_runs": 10,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "8493e9c47278d7b654e35f066ff3cc003083b1d5446ff958af29ebfa235f36e0"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "6f765c9632be58bc0125c5a7cabf414275998a30e6659a6a0ce6add11ff92cdb",
+          "runs": 10,
+          "events": 20,
+          "failures": 10,
+          "repeated": 10,
+          "outcomes": {
+            "recovered": 10,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 0,
+            "unknown": 0
+          },
+          "complete_recoveries": 0,
+          "recovery_tokens": 0,
+          "examples": {
+            "recovered": {
+              "run": 0,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 183,
+                "sha256": "4e1f611e3f36197ef214919996c05cd3cdb13c314d88fd47424954750eb37b09"
+              },
+              "first_retry": {
+                "id": 11,
+                "offset": 1903,
+                "bytes": 205,
+                "sha256": "6759e3afc566a637c497c92b875bc0c30ddfa2c30b72fb441c6d2eb9121b48a9"
+              },
+              "recovery": {
+                "id": 11,
+                "offset": 1903,
+                "bytes": 205,
+                "sha256": "6759e3afc566a637c497c92b875bc0c30ddfa2c30b72fb441c6d2eb9121b48a9"
+              }
+            }
+          }
+        }
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "demo",
+          "source_sha256": "6f765c9632be58bc0125c5a7cabf414275998a30e6659a6a0ce6add11ff92cdb",
+          "runs": 10,
+          "events": 20,
+          "failures": 10,
+          "repeated": 10,
+          "outcomes": {
+            "recovered": 10,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 0,
+            "unknown": 0
+          },
+          "complete_recoveries": 0,
+          "recovery_tokens": 0,
+          "examples": {
+            "recovered": {
+              "run": 0,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 183,
+                "sha256": "4e1f611e3f36197ef214919996c05cd3cdb13c314d88fd47424954750eb37b09"
+              },
+              "first_retry": {
+                "id": 11,
+                "offset": 1903,
+                "bytes": 205,
+                "sha256": "6759e3afc566a637c497c92b875bc0c30ddfa2c30b72fb441c6d2eb9121b48a9"
+              },
+              "recovery": {
+                "id": 11,
+                "offset": 1903,
+                "bytes": 205,
+                "sha256": "6759e3afc566a637c497c92b875bc0c30ddfa2c30b72fb441c6d2eb9121b48a9"
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "unicode_scope_and_zero": {
+    "scope": "é",
+    "steps": [
+      {
+        "args": [
+          "ingest"
+        ],
+        "code": 0,
+        "input": "{\"scope\":\"é\",\"run\":1,\"seq\":-0,\"id\":10,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"status\":\"error\",\"tokens\":18}\n{\"scope\":\"é\",\"run\":1,\"seq\":1,\"id\":11,\"kind\":\"think\",\"status\":\"ok\",\"tokens\":7}\n{\"scope\":\"é\",\"run\":1,\"seq\":2,\"id\":12,\"kind\":\"call\",\"tool\":\"fetch\",\"args\":{\"page\":2},\"parent\":10,\"status\":\"ok\",\"tokens\":11}\n{\"scope\":\"é\",\"run\":1,\"seq\":3,\"id\":13,\"kind\":\"end\",\"status\":\"closed\"}\n{\"scope\":\"é\",\"run\":2,\"seq\":-0,\"id\":20,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"status\":\"error\"}\n{\"scope\":\"é\",\"run\":2,\"seq\":1,\"id\":21,\"kind\":\"call\",\"tool\":\"check\",\"args\":{},\"parent\":20,\"status\":\"error\"}\n{\"scope\":\"é\",\"run\":2,\"seq\":2,\"id\":22,\"kind\":\"end\",\"status\":\"interrupted\"}\n",
+        "rows": [
+          [
+            [
+              1,
+              "trace-store/v1",
+              "é",
+              "25f246ffeace7149727c66961751af173ac1b531df0e543086689d2a216bfe5e",
+              674,
+              7,
+              0,
+              7
+            ]
+          ],
+          [
+            [
+              1,
+              0,
+              10,
+              null,
+              "call",
+              "error",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              18,
+              0,
+              117,
+              "4aa46f2af8b3d2449c05ef4aaf363c1cbc0e4ce1f396cb6befc9bd8cd5c4d522",
+              "fetch"
+            ],
+            [
+              1,
+              1,
+              11,
+              null,
+              "think",
+              "ok",
+              null,
+              7,
+              117,
+              80,
+              "c717cb25cbf19b190fb788d0084eb29b95a738bcd7ed31fe05799a8dc66948c7",
+              null
+            ],
+            [
+              1,
+              2,
+              12,
+              10,
+              "call",
+              "ok",
+              "a6643ccd480d66f59755c025d156af659e217092bb2d4f51644ece04fedcb7c1",
+              11,
+              197,
+              125,
+              "814cc40fbcc83bbf86e1159af2f493db6c69ccbd67bfbfabfeaa615db31a0aab",
+              "fetch"
+            ],
+            [
+              1,
+              3,
+              13,
+              null,
+              "end",
+              "closed",
+              null,
+              null,
+              322,
+              71,
+              "726ce932c872ceba3519ceaa0288b8f743a5bf37a0a492327709aa8a01b0b6bd",
+              null
+            ],
+            [
+              2,
+              0,
+              20,
+              null,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              393,
+              97,
+              "39a02ad03fd7c28edb550e035b9bb09fa83c98c30146a05fd3ea9dba5e693c12",
+              "check"
+            ],
+            [
+              2,
+              1,
+              21,
+              20,
+              "call",
+              "error",
+              "79bb94a8b441e402e89daf43d83d40de3868b0717c90eb64cb6a8959286f6ce9",
+              null,
+              490,
+              108,
+              "910be8676c14cdabbfe28c06e5623886684c56236aab59280595bae3b031d919",
+              "check"
+            ],
+            [
+              2,
+              2,
+              22,
+              null,
+              "end",
+              "interrupted",
+              null,
+              null,
+              598,
+              76,
+              "8759f2e10db8d07a4e4c4ac7f598a179a21ad03de5ac30d61c92b1cc7f8da777",
+              null
+            ]
+          ]
+        ],
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "é",
+          "source_sha256": "25f246ffeace7149727c66961751af173ac1b531df0e543086689d2a216bfe5e",
+          "source_bytes": 674,
+          "events": 7,
+          "inserted": 7
+        }
+      },
+      {
+        "args": [
+          "describe"
+        ],
+        "code": 0,
+        "result": {
+          "version": "trace-store/v1",
+          "scope": "é",
+          "source_sha256": "25f246ffeace7149727c66961751af173ac1b531df0e543086689d2a216bfe5e",
+          "events": 7,
+          "runs": 2,
+          "calls": 4,
+          "call_errors": 3,
+          "missing_usage": 4,
+          "open_runs": 0,
+          "next": "Use the example SQL with snapshot=source_sha256. Fetch individual events by run and id.",
+          "tables": {
+            "events": {
+              "meaning": "One event per (run,seq). parent is an earlier id within run. offset and size are bytes. digest is the line SHA-256.",
+              "columns": [
+                "run",
+                "seq",
+                "id",
+                "parent",
+                "kind",
+                "status",
+                "signature",
+                "tokens",
+                "offset",
+                "size",
+                "digest",
+                "tool"
+              ]
+            },
+            "outcomes": {
+              "meaning": "One initial failure per (run,seq). retry and win are first unchanged attempt and success sequence numbers. cost is interval tokens or null.",
+              "columns": [
+                "run",
+                "seq",
+                "retry",
+                "win",
+                "outcome",
+                "cost"
+              ]
+            },
+            "runs": {
+              "meaning": "One run. terminal is closed, interrupted or null when no end was observed.",
+              "columns": [
+                "run",
+                "events",
+                "calls",
+                "errors",
+                "known_tokens",
+                "missing_usage",
+                "terminal"
+              ]
+            }
+          },
+          "functions": [
+            "abs",
+            "avg",
+            "coalesce",
+            "count",
+            "date",
+            "dense_rank",
+            "first_value",
+            "glob",
+            "ifnull",
+            "instr",
+            "lag",
+            "last_value",
+            "lead",
+            "length",
+            "like",
+            "lower",
+            "ltrim",
+            "max",
+            "min",
+            "nullif",
+            "rank",
+            "replace",
+            "round",
+            "row_number",
+            "rtrim",
+            "substr",
+            "sum",
+            "total",
+            "trim",
+            "typeof",
+            "upper"
+          ],
+          "limits": {
+            "rows": 200,
+            "default_rows": 50,
+            "output_bytes": 65536,
+            "sql_bytes": 8192,
+            "seconds": 5
+          },
+          "example": "SELECT outcome,count(*) FROM outcomes GROUP BY outcome ORDER BY outcome"
+        }
+      },
+      {
+        "args": [
+          "report",
+          "--html"
+        ],
+        "code": 0,
+        "html_sha256": "baa25cd99e510042b8eb79edbf6c063bf8bf9ef070a48a4618d5f8dd0dfae1e0"
+      },
+      {
+        "args": [
+          "report"
+        ],
+        "code": 0,
+        "result": {
+          "schema": "trace-retries/v1",
+          "scope": "é",
+          "source_sha256": "25f246ffeace7149727c66961751af173ac1b531df0e543086689d2a216bfe5e",
+          "runs": 2,
+          "events": 7,
+          "failures": 2,
+          "repeated": 2,
+          "outcomes": {
+            "recovered": 1,
+            "unresolved": 0,
+            "abandoned": 0,
+            "interrupted": 1,
+            "unknown": 0
+          },
+          "complete_recoveries": 1,
+          "recovery_tokens": 18,
+          "examples": {
+            "recovered": {
+              "run": 1,
+              "failure": {
+                "id": 10,
+                "offset": 0,
+                "bytes": 117,
+                "sha256": "4aa46f2af8b3d2449c05ef4aaf363c1cbc0e4ce1f396cb6befc9bd8cd5c4d522"
+              },
+              "first_retry": {
+                "id": 12,
+                "offset": 197,
+                "bytes": 125,
+                "sha256": "814cc40fbcc83bbf86e1159af2f493db6c69ccbd67bfbfabfeaa615db31a0aab"
+              },
+              "recovery": {
+                "id": 12,
+                "offset": 197,
+                "bytes": 125,
+                "sha256": "814cc40fbcc83bbf86e1159af2f493db6c69ccbd67bfbfabfeaa615db31a0aab"
+              }
+            },
+            "interrupted": {
+              "run": 2,
+              "failure": {
+                "id": 20,
+                "offset": 393,
+                "bytes": 97,
+                "sha256": "39a02ad03fd7c28edb550e035b9bb09fa83c98c30146a05fd3ea9dba5e693c12"
+              },
+              "first_retry": {
+                "id": 21,
+                "offset": 490,
+                "bytes": 108,
+                "sha256": "910be8676c14cdabbfe28c06e5623886684c56236aab59280595bae3b031d919"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

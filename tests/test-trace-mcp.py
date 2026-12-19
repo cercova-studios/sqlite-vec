@@ -1,0 +1,439 @@
+"""Drive the trace MCP server over stdio. MCP_SCHEMA enables independent JSON Schema validation."""
+
+import hashlib
+import html
+import json
+import os
+import queue
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = Path(os.environ.get("ENGINE_BIN", ROOT / "engine/target/debug"))
+STORE = ENGINE / "trace-store"
+VERSION = "2026-07-28"
+META = {
+    "io.modelcontextprotocol/protocolVersion": VERSION,
+    "io.modelcontextprotocol/clientCapabilities": {},
+    "io.modelcontextprotocol/clientInfo": {"name": "wire-test", "version": "1"},
+}
+SCHEMA = os.environ.get("MCP_SCHEMA")
+if SCHEMA:
+    from jsonschema import Draft202012Validator
+
+    DEFINITIONS = json.loads(Path(SCHEMA).read_bytes())["$defs"]
+
+
+class Peer:
+    def __init__(self, proc, modern):
+        self.proc = proc
+        self.modern = modern
+        self.seq = 0
+        self.lines = queue.Queue()
+        self.reader = threading.Thread(target=self.drain, daemon=True)
+        self.reader.start()
+
+    def drain(self):
+        for line in self.proc.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def send(self, method, params, notify=False):
+        if self.modern:
+            params = {"_meta": META, **params}
+        msg = {"jsonrpc": "2.0", "method": method, "params": params}
+        if not notify:
+            self.seq += 1
+            msg["id"] = self.seq
+        print(json.dumps(msg), file=self.proc.stdin, flush=True)
+
+    def rpc(self, method, params=None, fail=False):
+        self.send(method, params or {})
+        line = self.lines.get(timeout=15)
+        if not line:
+            raise RuntimeError("MCP server closed stdout")
+        msg = json.loads(line)
+        if msg["id"] != self.seq or msg["jsonrpc"] != "2.0":
+            raise AssertionError(msg)
+        if self.modern and SCHEMA:
+            name = (
+                "JSONRPCErrorResponse"
+                if fail
+                else {
+                    "server/discover": "DiscoverResultResponse",
+                    "tools/list": "ListToolsResultResponse",
+                    "tools/call": "CallToolResultResponse",
+                }[method]
+            )
+            Draft202012Validator(
+                {"$defs": DEFINITIONS, "$ref": "#/$defs/" + name}
+            ).validate(msg)
+        if fail:
+            return msg["error"]
+        result = msg["result"]
+        if self.modern and result["resultType"] != "complete":
+            raise AssertionError(result)
+        return result
+
+    def call(self, name, **args):
+        result = self.rpc("tools/call", {"name": name, "arguments": args})
+        data = result["structuredContent"]
+        if (
+            name.startswith("trace_")
+            and json.loads(result["content"][0]["text"]) != data
+        ):
+            raise AssertionError("Text fallback differs from structured output")
+        if SCHEMA and name in self.schemas:
+            Draft202012Validator(self.schemas[name]).validate(data)
+        return result
+
+
+@contextmanager
+def server(argv, modern=True):
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={"PATH": ""} if argv[0] == ENGINE / "trace-mcp" else None,
+    ) as proc:
+        peer = Peer(proc, modern)
+        peer.schemas = {}
+        try:
+            if not modern:
+                peer.rpc(
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "legacy-test", "version": "1"},
+                    },
+                )
+                peer.send("notifications/initialized", {}, notify=True)
+            yield peer
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise
+            peer.reader.join(timeout=2)
+    if proc.returncode:
+        raise RuntimeError(f"Server exit {proc.returncode}")
+
+
+class Stdio(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db = self.root / "demo.db"
+        self.source = self.root / "events.jsonl"
+        self.source.write_bytes((ROOT / "examples/retries.ndjson").read_bytes())
+        self.ingest()
+        self.trace = [ENGINE / "trace-mcp", self.db, "demo"]
+
+    def ingest(self):
+        subprocess.run(
+            [
+                STORE,
+                "ingest",
+                self.source,
+                "--scope",
+                "demo",
+                "--db",
+                self.db,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+        )
+
+    def check_server(self, argv, name, args):
+        for modern in [True, False]:
+            with self.subTest(server=name, modern=modern), server(argv, modern) as peer:
+                if modern:
+                    info = peer.rpc("server/discover")
+                    self.assertIn(VERSION, info["supportedVersions"])
+                    self.assertIn("tools", info["capabilities"])
+                    self.assertEqual(info["cacheScope"], "private")
+                    self.assertIn("io.modelcontextprotocol/serverInfo", info["_meta"])
+                listing = peer.rpc("tools/list")
+                if modern:
+                    self.assertEqual(listing["cacheScope"], "private")
+                    self.assertGreaterEqual(listing["ttlMs"], 0)
+                for tool in listing["tools"]:
+                    if SCHEMA:
+                        Draft202012Validator.check_schema(tool["inputSchema"])
+                        Draft202012Validator.check_schema(tool["outputSchema"])
+                    peer.schemas[tool["name"]] = tool["outputSchema"]
+                self.assertIn(name, peer.schemas)
+                result = peer.call(name, **args)
+                self.assertFalse(result["isError"])
+                self.assertNotIn("See structuredContent", result["content"][0]["text"])
+                if modern:
+                    err = peer.rpc(
+                        "tools/call", {"name": "not_a_tool", "arguments": {}}, fail=True
+                    )
+                    self.assertEqual(err["code"], -32602)
+        with server(argv) as peer:
+            self.assertIn("tools", peer.rpc("tools/list"))
+            err = peer.rpc(
+                "tools/list",
+                {
+                    "_meta": {
+                        **META,
+                        "io.modelcontextprotocol/protocolVersion": "2099-01-01",
+                    }
+                },
+                fail=True,
+            )
+            self.assertIn(VERSION, json.dumps(err))
+
+    def test_legacy_window_invalidates_positions_on_wal_commit(self):
+        db = self.root / "old.db"
+        source = ROOT / "examples/traces/claude.ndjson"
+        subprocess.check_output([STORE, "ingest", source, "--db", db, "--scope", "demo",
+                                 "--format", "claude-code"])
+        writer = sqlite3.connect(db)
+        self.addCleanup(writer.close)
+        writer.execute("DROP INDEX event_line")
+        writer.commit()
+        self.assertEqual(writer.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        with server([ENGINE / "trace-mcp", db, "demo"]) as p:
+            pin = p.call("trace_describe")["structuredContent"]["source_sha256"]
+            def window():
+                return p.call("trace_window", run=1, id=4, budget=1024, snapshot=pin)["structuredContent"]
+            expected = window()
+            self.assertEqual(expected["linked_ids"], [3,4])
+            self.assertEqual(expected, window())
+            # Same manifest, same inode. A noncontiguous duplicate line must
+            # invalidate the cached boundaries even outside the selected IDs.
+            writer.execute("UPDATE events SET line=3 WHERE id=1")
+            writer.commit()
+            self.assertEqual(window()["error"], "invalid_evidence")
+            writer.execute("UPDATE events SET line=1 WHERE id=1")
+            writer.commit()
+            self.assertEqual(expected, window())
+            self.assertNotIn("event_line", [r[1] for r in writer.execute("PRAGMA index_list(events)")])
+
+    def test_agent_investigation(self):
+        db = self.root / "agents.db"
+        cli = [STORE, "ingest", "--db", db, "--scope", "demo", "--format"]
+        demo = ROOT / "examples/traces"
+        for harness, source in [("codex", "codex.ndjson"), ("claude-code", "claude.ndjson")]:
+            subprocess.check_output([*cli, harness, demo / source])
+        with server([ENGINE / "trace-mcp", db, "demo"]) as p:
+            p.schemas = {t["name"]: t["outputSchema"] for t in p.rpc("tools/list")["tools"]}
+            info = p.call("trace_describe")["structuredContent"]
+            pin = info["source_sha256"]
+            queries = info["investigations"]
+            def run(name):
+                return p.call("trace_query", sql=queries[name], snapshot=pin)["structuredContent"]["rows"]
+
+            self.assertEqual(run("tool_health"), [
+                ["claude-code", "Read", 1, 1, 0, 0], ["codex", "exec", 2, 0, 2, 1]
+            ])
+            missing, = run("missing_results")
+            self.assertEqual([r[3:8] for r in run("session_health")], [[2,0,0,1,1],[1,0,1,0,0]])
+            self.assertEqual(len(run("session_usage")), 2)
+            self.assertEqual(run("completion_health"), [])
+            self.assertEqual(run("nested_calls"), [])
+            self.assertEqual(info["nested_calls"], 0)
+            self.assertEqual(run("completion_failures"), [])
+            self.assertEqual(run("command_failures")[0][-1], 2)
+            failure, = run("tool_failures")
+            harness, session, _, tool, call, result = failure
+            self.assertEqual((harness, tool), ("claude-code", "Read"))
+            journal = (demo / "claude.ndjson").read_bytes()
+            args = dict(snapshot=pin, run=session, id=result, budget=1024)
+            packet = p.call("trace_window", **args)["structuredContent"]
+            cli_packet = subprocess.check_output([
+                STORE, "window", "--db", db, "--scope", "demo", "--snapshot", pin,
+                "--run", str(session), "--id", str(result), "--budget", "1024"])
+            self.assertEqual(json.loads(cli_packet), packet)
+            self.assertEqual(packet["linked_ids"], [call, result])
+            self.assertEqual(packet["parent_status"], "error")
+            compact = dict(args, compact=True)
+            wire = p.rpc("tools/call", dict(name="trace_window", arguments=compact))
+            self.assertEqual(wire["content"], [])
+            short = wire["structuredContent"]
+            if SCHEMA:
+                Draft202012Validator(p.schemas["trace_window"]).validate(short)
+            self.assertEqual(short, json.loads(subprocess.check_output([
+                STORE, "window", "--db", db, "--scope", "demo", "--snapshot", pin,
+                "--run", str(session), "--id", str(result), "--budget", "1024", "--compact"])))
+            self.assertEqual(short["v1"][0:6], ["demo",pin,session,result,1024,1])
+            self.assertEqual(short["v1"][8:10], [0,2])
+            self.assertEqual([m[5] for m in short["v1"][10]], [[15,24],[29]])
+            # Same ID width and packet on both sides of the exact transfer limit.
+            def exchange(seq, padding):
+                frame = json.dumps(dict(jsonrpc="2.0", id=seq, method="tools/call",
+                    params=dict(_meta=META, name="trace_window", arguments=compact)),
+                    separators=(",", ":")) + " " * padding + "\n"
+                p.proc.stdin.write(frame)
+                p.proc.stdin.flush()
+                reply = p.lines.get(timeout=5)
+                return len(frame.encode()) + len(reply.encode()), json.loads(reply)
+            used, response = exchange(800, 0)
+            self.assertEqual(response["result"], wire)
+            self.assertLess(used, 1024)
+            used_exact, response = exchange(801, 1024-used)
+            self.assertEqual(used_exact, 1024)
+            self.assertEqual(response["result"], wire)
+            self.assertEqual(exchange(802, 1025-used)[1]["error"]["code"], -32602)
+            for pair in (f'"id":true,"id":{result}', f'"id":{result},"id":true',
+                         f'"id":{result},"compact":1,"compact":true',
+                         f'"id":{result},"compact":true,"compact":false'):
+                p.seq += 1
+                frame = json.dumps(dict(jsonrpc="2.0", id=p.seq, method="tools/call",
+                                        params=dict(_meta=META, name="trace_window", arguments=args)))
+                print(frame.replace(f'"id": {result}, "budget"', pair + ', "budget"'),
+                      file=p.proc.stdin, flush=True)
+                reply = json.loads(p.lines.get(timeout=5))
+                self.assertEqual(reply["id"], p.seq)
+                self.assertEqual(reply.get("error", {}).get("code"), -32602)
+            for bad in (dict(id=True), dict(id=1.0), dict(budget=1024.0), dict(run=True),
+                        dict(checked=False), dict(policy="unchecked"), dict(members=[]),
+                        dict(compact=1), dict(compact="true"), dict(compact=True, id=True)):
+                self.assertEqual(p.rpc("tools/call", {"name":"trace_window","arguments":args | bad},
+                                       fail=True)["code"], -32602)
+            for event_id in (call, result):
+                event = p.call("trace_fetch", run=session, id=event_id, snapshot=pin)["structuredContent"]["event"]
+                start = event["offset"]
+                self.assertEqual(hashlib.sha256(journal[start:start + event["size"]]).hexdigest(),
+                                 event["digest"])
+            sql = queries["tool_health"]
+            report = p.call("trace_query", sql=sql, snapshot=pin, html=True)["structuredContent"]
+            self.assertNotIn("private-demo", report["html"])
+            actual = subprocess.check_output([STORE, "query", "--scope", "demo", "--db", db,
+                                              "--snapshot", pin, "--sql", sql, "--html"], text=True)
+            self.assertEqual(actual, report["html"])
+
+            # A warm reader must see both a committed append and file replacement.
+            self.assertEqual(p.call("trace_window", **args)["structuredContent"], packet)
+            changed = self.root / "changed.ndjson"
+            changed.write_bytes(journal + journal.splitlines(keepends=True)[-1])
+            subprocess.check_output([*cli, "claude-code", changed])
+            self.assertEqual(p.call("trace_window", **args)["structuredContent"]["error"],
+                             "stale_snapshot")
+            replacement = self.root / "other.db"
+            subprocess.check_output([STORE, "ingest", "--db", replacement, "--scope", "demo",
+                                     "--format", "claude-code", demo / "claude.ndjson"])
+            fresh = p.call("trace_describe")["structuredContent"]["source_sha256"]
+            warm = dict(run=missing[0], id=missing[1], snapshot=fresh, budget=1024)
+            self.assertIn("members", p.call("trace_window", **warm)["structuredContent"])
+            replacement.replace(db)
+            self.assertEqual(p.call("trace_window", **warm)["structuredContent"]["error"],
+                             "stale_snapshot")
+
+    def test_trace(self):
+        self.check_server(self.trace, "trace_describe", {})
+        with server(self.trace) as p:
+            for tool in p.rpc("tools/list")["tools"]:
+                self.assertTrue(tool["annotations"]["readOnlyHint"])
+                self.assertFalse(tool["annotations"]["openWorldHint"])
+                p.schemas[tool["name"]] = tool["outputSchema"]
+            self.assertEqual(
+                set(p.schemas),
+                {"trace_describe", "trace_query", "trace_fetch", "trace_window", "trace_report"},
+            )
+            info = p.call("trace_describe")["structuredContent"]
+            self.assertEqual((info["runs"], info["events"]), (2, 7))
+            pin = info["source_sha256"]
+            args = {
+                "sql": "SELECT id FROM events WHERE run=:r ORDER BY seq",
+                "params": {"r": 1},
+                "snapshot": pin,
+                "limit": 2,
+            }
+            page = p.call("trace_query", **args)["structuredContent"]
+            self.assertEqual(page["rows"], [[10], [11]])
+            cursor = page["next_cursor"]
+            export = p.call("trace_query", **args, html=True)["structuredContent"]
+            self.assertEqual(export["next_cursor"], cursor)
+            self.assertNotIn("rows", export)
+            replay = json.loads(html.unescape(export["html"].split("<pre>")[1].split("</pre>")[0]))
+            self.assertEqual(replay, args)
+            self.assertEqual(p.call("trace_query", **replay)["structuredContent"], page)
+            self.assertEqual(
+                p.rpc("tools/call", {"name": "trace_query", "arguments": dict(args, html="yes")},
+                      fail=True)["code"], -32602)
+            page = p.call("trace_query", **args, cursor=cursor)["structuredContent"]
+            self.assertEqual(page["rows"], [[12], [13]])
+            self.assertFalse(page["truncated"])
+            self.assertEqual(
+                p.call("trace_fetch", run=1, id=12)["structuredContent"]["event"][
+                    "parent"
+                ],
+                10,
+            )
+            self.assertEqual(
+                p.call("trace_fetch", run=1, id=99)["structuredContent"]["returned"], 0
+            )
+            self.assertEqual(
+                p.call("trace_report")["structuredContent"]["recovery_tokens"], 18
+            )
+            self.assertIn(
+                "<html", p.call("trace_report", html=True)["structuredContent"]["html"]
+            )
+            for bad in ({"db": "other"}, {"scope": "other"}, {"snapshot": "bad"}):
+                self.assertEqual(
+                    p.rpc(
+                        "tools/call",
+                        {"name": "trace_describe", "arguments": bad},
+                        fail=True,
+                    )["code"],
+                    -32602,
+                )
+            for sql in (
+                "DELETE FROM events",
+                "SELECT * FROM checkpoint",
+                "ATTACH ':memory:' AS x",
+            ):
+                self.assertTrue(p.call("trace_query", sql=sql)["isError"])
+            self.assertEqual(
+                p.call("trace_query", sql="SELECT count(*) FROM events")[
+                    "structuredContent"
+                ]["rows"],
+                [[7]],
+            )
+            with self.source.open("ab") as f:
+                f.write(b'{"scope":"foreign"}\n')
+            self.ingest()
+            self.assertEqual(
+                p.call("trace_query", **replay, html=True)["structuredContent"]["error"],
+                "stale_snapshot",
+            )
+            self.assertEqual(
+                p.call("trace_query", **args)["structuredContent"]["error"],
+                "stale_snapshot",
+            )
+            del args["snapshot"]
+            self.assertEqual(
+                p.call("trace_query", **args, cursor=cursor)["structuredContent"][
+                    "error"
+                ],
+                "invalid_cursor",
+            )
+
+    def test_cancel(self):
+        with server(self.trace) as p:
+            sql = "WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t) SELECT sum(n) FROM t"
+            p.send("tools/call", {"name": "trace_query", "arguments": {"sql": sql}})
+            time.sleep(0.15)
+            p.send("notifications/cancelled", {"requestId": p.seq}, notify=True)
+            time.sleep(0.15)
+            self.assertFalse(p.call("trace_describe")["isError"])
+            self.assertTrue(p.lines.empty())
+
+
+if __name__ == "__main__":
+    unittest.main()

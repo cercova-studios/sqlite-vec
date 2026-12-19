@@ -1,0 +1,17 @@
+[package]
+name = "trace-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+# Same bundled SQLite as the engine, without its session extension.
+rusqlite = { version = "=0.40.2", features = ["bundled", "hooks", "limits", "fallible_uint"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value", "float_roundtrip"] }
+sha2 = "0.10"
+unicode-general-category = "1.1"
+
+[dev-dependencies]
+tempfile.workspace = true

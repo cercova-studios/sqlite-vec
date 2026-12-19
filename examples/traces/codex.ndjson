@@ -1,0 +1,5 @@
+{"type":"session_meta","payload":{"id":"demo-build"}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"a","name":"exec","arguments":"private-demo-input"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":[{"text":"{\"chunk_id\":\"demo\",\"wall_time_seconds\":1,\"exit_code\":2,\"output\":\"private-demo-output\"}"}]}}
+{"type":"response_item","payload":{"type":"function_call","call_id":"b","name":"exec"}}
