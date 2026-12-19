@@ -216,8 +216,10 @@ and digests. Only the writer imports new records. The CLI and
 `WindowReader` checks the requested snapshot and linked records before
 returning an evidence window or direct citations. Event IDs are local to
 a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
-the request and final citations against one budget. A separate MCP exchange
-adds framing and may require another copy of the citations. See the
+the request and final citations against one budget. The optional MCP
+`trace_cite` tool projects only complete checked windows. It accounts for
+the canonical request and delivery plus both stdio frames. The client must
+count its actual bytes and verify the ordered IDs before delivery. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
 
 ## Optional search adapter

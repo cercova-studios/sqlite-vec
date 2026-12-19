@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{sync::Semaphore, time::timeout};
 use trace_store::{MAX_ROWS, MAX_SQL, Request};
+mod cite;
 
 struct Server {
     db: PathBuf,
@@ -51,6 +52,13 @@ fn tools() -> Vec<Tool> {
                 "source_bytes":{"type":"integer"},"anchor":id,"run":id,"parent_status":{"enum":["ok","error","unknown"]},"recovery":{"enum":["unknown"]}}),
         ),
         (
+            "trace_cite",
+            "For citation clients only. Send a v1 base64url pinned investigation (see trace store guide). Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
+            json!({"v1":{"type":"string","minLength":47,"maxLength":1024,"pattern":"^[A-Za-z0-9_-]+$"}}),
+            vec!["v1"],
+            json!({"v1":{"type":"string"}}),
+        ),
+        (
             "trace_report",
             "Summarize failures and coverage. Retry costs require explicit retry links. Set html for an offline report.",
             json!({"html":{"type":"boolean","default":false}}),
@@ -60,8 +68,10 @@ fn tools() -> Vec<Tool> {
     ];
     defs.into_iter()
         .map(|(name, desc, mut props, required, fields)| {
-            props["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$",
-            "description":"Require source_sha256 from a previous read."});
+            if name != "trace_cite" {
+                props["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$",
+                "description":"Require source_sha256 from a previous read."});
+            }
             let schema = json!({"type":"object","properties":props,
             "required":required,"additionalProperties":false});
             let mut ann = ToolAnnotations::default();
@@ -75,8 +85,10 @@ fn tools() -> Vec<Tool> {
 }
 
 fn output_schema(name: &str, mut fields: Value) -> JsonObject {
-    fields["scope"] = json!({"type":"string"});
-    fields["source_sha256"] = json!({"type":"string"});
+    if name != "trace_cite" {
+        fields["scope"] = json!({"type":"string"});
+        fields["source_sha256"] = json!({"type":"string"});
+    }
     let required: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
     let mut success = json!({"required":required});
     if name == "trace_report" {
@@ -183,6 +195,7 @@ impl ServerHandler for Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let mut args = request.arguments.unwrap_or_default();
+        let (name, output) = tool_args(&request.name, &mut args, &self.scope)?;
         if args.values().any(Value::is_null) {
             return Err(invalid("Omit optional arguments instead of passing null"));
         }
@@ -195,11 +208,6 @@ impl ServerHandler for Server {
                     .ok_or_else(|| invalid("Use source_sha256 from trace_describe"))
             })
             .transpose()?;
-        let name = request
-            .name
-            .strip_prefix("trace_")
-            .ok_or_else(|| invalid("Unknown tool. Check tools/list"))?;
-        let wire_bytes = compact_bytes(name, &mut args)?;
         let read = match (name, args.get("html")) {
             ("query", Some(Value::Bool(html))) => {
                 let reader = if *html {
@@ -246,28 +254,62 @@ impl ServerHandler for Server {
                 ErrorData::internal_error("Trace reader timed out. Narrow the query", None)
             })?
             .map_err(|_| ErrorData::internal_error("Trace reader failed", None))?;
-        match (result, wire_bytes) {
-            (Ok(value), Some(bytes)) => compact_response(ctx.id, value, bytes, cap),
-            (Ok(value), None) => Ok(CallToolResult::structured(value).into()),
+        output.respond(result, ctx, cap)
+    }
+}
+
+enum Output {
+    Named,
+    Compact(usize),
+    Citations(usize),
+}
+
+impl Output {
+    fn respond(
+        self,
+        result: trace_store::Result<Value>,
+        ctx: RequestContext<RoleServer>,
+        cap: usize,
+    ) -> Result<CallToolResponse, ErrorData> {
+        match (result, self) {
+            (Ok(value), Output::Citations(bytes)) => {
+                let modern = ctx
+                    .protocol_version()
+                    .is_none_or(|v| v >= ProtocolVersion::V_2026_07_28);
+                let (packed, client) = cite::pack(value)?;
+                compact_response(ctx.id, packed, bytes + client, cap, modern)
+            }
+            (Ok(value), Output::Compact(bytes)) => {
+                compact_response(ctx.id, value, bytes, cap, true)
+            }
+            (Ok(value), Output::Named) => Ok(CallToolResult::structured(value).into()),
             (Err(e), _) => Ok(CallToolResult::structured_error(e.json()).into()),
         }
     }
 }
 
-fn compact_bytes(name: &str, args: &mut JsonObject) -> Result<Option<usize>, ErrorData> {
-    if name != "window" {
-        return Ok(None);
-    }
-    match args.get_mut("compact") {
-        None | Some(Value::Bool(false)) => Ok(None),
-        Some(value) => {
+// Both projections must pass through exactly the same window request.
+fn tool_args<'a>(
+    name: &'a str,
+    args: &mut JsonObject,
+    scope: &str,
+) -> Result<(&'a str, Output), ErrorData> {
+    let name = name
+        .strip_prefix("trace_")
+        .ok_or_else(|| invalid("Unknown tool. Check tools/list"))?;
+    let output = match (name, args.get_mut("compact")) {
+        ("cite", _) => return Ok(("window", Output::Citations(cite::unpack(args, scope)?))),
+        ("window", Some(Value::Bool(false))) => Output::Named,
+        ("window", Some(value)) => {
             let size = value
                 .as_u64()
                 .ok_or_else(|| invalid("Use a boolean compact flag"))?;
             *value = json!(true);
-            Ok(Some(size as usize))
+            Output::Compact(size as usize)
         }
-    }
+        _ => Output::Named,
+    };
+    Ok((name, output))
 }
 
 fn compact_response(
@@ -275,6 +317,7 @@ fn compact_response(
     value: Value,
     bytes: usize,
     cap: usize,
+    modern: bool,
 ) -> Result<CallToolResponse, ErrorData> {
     let mut result = CallToolResult::success(vec![]);
     result.structured_content = Some(value);
@@ -282,7 +325,11 @@ fn compact_response(
     // Model the larger modern stdio envelope. The older protocol omits
     // resultType. The raw stdio regression checks the exact final byte.
     let mut frame = json!({"jsonrpc":"2.0","id":id,"result":result});
-    frame["result"]["resultType"] = json!("complete");
+    if modern {
+        frame["result"]["resultType"] = json!("complete");
+    } else if let Some(result) = frame["result"].as_object_mut() {
+        result.remove("resultType");
+    }
     if bytes + frame.to_string().len() + 1 > cap {
         return Err(invalid(
             "Transfer budget exceeded. Increase budget or shorten the request",
@@ -308,6 +355,15 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
     if !valid || (params["name"] == "trace_window" && !compact.is_null() && !compact.is_boolean()) {
         params["name"] = json!("");
         params["arguments"] = json!({});
+    } else if params["name"] == "trace_cite" {
+        if let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) {
+            // Never trust a caller-supplied frame length.
+            if args.len() == 1 && args.contains_key("v1") {
+                args.insert("_frame".into(), json!(frame.len()));
+            } else {
+                args.clear();
+            }
+        }
     } else if params["name"] == "trace_window" && *compact == true {
         // Replace only a boolean opt-in. Caller-provided numbers are rejected
         // above so the client cannot understate the original frame size.
