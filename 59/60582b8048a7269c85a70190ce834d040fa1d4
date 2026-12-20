@@ -1,0 +1,29 @@
+engine/crates/trace-store/src/diagnostics/journal.rs
+  s_bdd8b82aec38ce::t_cfddd57c9b5942 32-39,43
+  s_bdd8b82aec38ce::t_ab03dd47097b6b 103-104,106-113
+  s_bdd8b82aec38ce::t_6322e48600cc12 128
+docs/trace-store.md
+  s_bdd8b82aec38ce::t_d8897970c37592 427-431
+engine/crates/trace-store/src/diagnostics/target.rs
+  s_bdd8b82aec38ce::t_38e71066bd654f 122-128,146,151-152,156
+  s_bdd8b82aec38ce::t_f635250329cba1 157-159,163
+engine/crates/trace-store/src/diagnostics/tests.rs
+  s_bdd8b82aec38ce::t_faebb5f4536a6b 298-318
+  s_bdd8b82aec38ce::t_0f2cd67ca92542 319-329
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5960582b8048a7269c85a70190ce834d040fa1d4",
+  "prompts": {},
+  "sessions": {
+    "s_bdd8b82aec38ce": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ed957f2c-61c0-450d-8d1c-863077caeba6",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
