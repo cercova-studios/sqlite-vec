@@ -1,0 +1,28 @@
+engine/crates/trace-store/src/window.rs
+  s_bdd8b82aec38ce::t_5b146b9285f6da 258
+  s_bdd8b82aec38ce::t_ca385f5be8ed36 220-222,232-235
+engine/crates/trace-store/src/lib.rs
+  s_bdd8b82aec38ce::t_770b31c8eff6c0 21
+docs/trace-store.md
+  s_bdd8b82aec38ce::t_57b3af7784124e 129
+tests/test-trace-mcp.py
+  s_bdd8b82aec38ce::t_a7ae1147453687 275
+tests/test-trace-store.py
+  s_bdd8b82aec38ce::t_493466a09a168b 267
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "48d0e7e26dfc5c3dce8fde488618c9a71bd66ee9",
+  "prompts": {},
+  "sessions": {
+    "s_bdd8b82aec38ce": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ed957f2c-61c0-450d-8d1c-863077caeba6",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
