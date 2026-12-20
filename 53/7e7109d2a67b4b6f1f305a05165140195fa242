@@ -1,0 +1,26 @@
+engine/crates/trace-store/src/checkpoint/tests.rs
+  s_7fb5eb5777caed::t_ebc464e13c6e80 319-428
+engine/crates/trace-store/src/checkpoint.rs
+  s_7fb5eb5777caed::t_e7e5c1a46d0f59 15-22,26-27,41-42,69-71,75-86,88-98,147-158,160-165,167,170-177,195,206,211,218-222
+  s_7fb5eb5777caed::t_cc2c30616d6fdb 87,159,166,168
+docs/trace-store.md
+  s_7fb5eb5777caed::t_f4f562145642d5 563,577-607
+ARCHITECTURE.md
+  s_7fb5eb5777caed::t_f4f562145642d5 717-722
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "537e7109d2a67b4b6f1f305a05165140195fa242",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
