@@ -1,0 +1,37 @@
+engine/crates/trace-store/src/diagnostics/tests.rs
+  s_7fb5eb5777caed::t_660f293a9e2170 214-215,232-238,240,242-243,268-269,277-280,288-290
+  s_7fb5eb5777caed::t_9575ad328bef0e 204-207,209-212,239,360
+  s_7fb5eb5777caed::t_f2a443afc3b42c 208,213,244-267
+  s_7fb5eb5777caed::t_bcbec17bffe817 216-231,241
+engine/crates/trace-store/src/diagnostics.rs
+  s_7fb5eb5777caed::t_3cb193e4bdd3f0 29-30
+  s_7fb5eb5777caed::t_9575ad328bef0e 97-107,209
+  s_7fb5eb5777caed::t_bcbec17bffe817 92
+docs/trace-store.md
+  s_7fb5eb5777caed::t_14e91066a0a9ea 488-490,498-501,503-504
+engine/crates/trace-store/src/diagnostics/journal.rs
+  s_7fb5eb5777caed::t_bcbec17bffe817 108-109
+ARCHITECTURE.md
+  s_7fb5eb5777caed::t_14e91066a0a9ea 235-237
+engine/crates/trace-store/src/diagnostics/target.rs
+  s_7fb5eb5777caed::t_ae322a5896bf28 175,177-182,186-187,191-194,210-211,218-220,227-231,234-239,247-248,250,254-255
+  s_7fb5eb5777caed::t_3cb193e4bdd3f0 82,92-99,109,153-154,169-170
+  s_7fb5eb5777caed::t_bcbec17bffe817 90-91,155-168,183-185,188-190,195-209,212-217,221-226,232-233,240-246,249,251-253,256,259
+  s_7fb5eb5777caed::t_4ebe0ebe9e74fd 174,176
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "95ff2d9d95429fb2af8812bd65cd091e7f57b12d",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
