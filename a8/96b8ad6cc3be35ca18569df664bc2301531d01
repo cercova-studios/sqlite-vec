@@ -1,0 +1,35 @@
+ARCHITECTURE.md
+  s_093011e8b05c21::t_cc01e1f9f752ab 223-233
+docs/trace-store.md
+  s_093011e8b05c21::t_7e0ba95ec4f434 250-307,330-348
+engine/crates/trace-store/src/cli.rs
+  s_093011e8b05c21::t_0f227db4e03348 11-12,35,293,300-306,311
+engine/crates/trace-store/src/diagnostics.rs
+  s_093011e8b05c21::t_28c1b098752b42 1-244
+engine/crates/trace-store/src/diagnostics/journal.rs
+  s_093011e8b05c21::t_36d497421890ad 1-264
+engine/crates/trace-store/src/diagnostics/target.rs
+  s_093011e8b05c21::t_ae4da4d1ccfab7 1-179
+engine/crates/trace-store/src/diagnostics/tests.rs
+  s_093011e8b05c21::t_08e33c4eb7ed9b 1-297
+engine/crates/trace-store/src/lib.rs
+  s_093011e8b05c21::t_b9275cb9658319 17
+tests/test-trace-store.py
+  s_093011e8b05c21::t_42e5e87ecaee39 127-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a896b8ad6cc3be35ca18569df664bc2301531d01",
+  "prompts": {},
+  "sessions": {
+    "s_093011e8b05c21": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a28059-b60e-7bd2-a091-8b65c865f338",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
