@@ -303,6 +303,41 @@ class Stdio(unittest.TestCase):
                 self.assertEqual(json.loads(p.lines.get(timeout=15))["error"]["code"], -32602)
             self.assertIn("result", exchange(p, q)[0])
 
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            client = wire.Client(proc.stdin, proc.stdout, 100001, META)
+            for cap in (1024, 4096, 16384):
+                request = dict(q, budget=cap)
+                outer = wire.pack_request(request)
+                self.assertEqual(wire.unpack_request(outer), request)
+                self.assertEqual(wire.encode(wire.unpack_request(outer)), wire.encode(request))
+                delivery, spent = client.cite_packed(outer)
+                self.assertLessEqual(spent, cap)
+                self.assertEqual(wire.decode_delivery(delivery), (body, packet))
+                with self.assertRaises(ValueError):
+                    wire.decode_delivery(delivery[:-1])
+            for bad in (dict(q, ids=[1,2,3]), dict(q, scope="wrong"), dict(q, snapshot="0"*64)):
+                with self.assertRaises(ValueError):
+                    client.cite_packed(wire.pack_request(bad))
+            outer = wire.pack_request(q)
+            args = {"v2": wire._b64(outer[2:])}
+            params = dict(name="trace_cite", arguments=args, _meta=META)
+            frame = wire.encode(dict(jsonrpc="2.0", id=200001, method="tools/call", params=params))
+            def send(raw):
+                proc.stdin.write(raw + b"\n")
+                proc.stdin.flush()
+                return proc.stdout.readline()
+            for raw in (frame.replace(b'"v2":', b'"v\\u0032":false,"v2":'),
+                        frame.replace(b'"v2":', b'"_frame":0,"v2":'),
+                        frame.replace(b'"v2":', b'"v1":"AA","v2":')):
+                self.assertEqual(json.loads(send(raw))["error"]["code"], -32602)
+            reply = send(frame)
+            self.assertIn("result", json.loads(reply))
+            delivery, _ = client.cite_packed(outer)
+            remaining = 1024 - len(outer) - len(frame) - 1 - len(reply) - len(delivery)
+            self.assertGreaterEqual(remaining, 0)
+            self.assertEqual(send(frame + b" " * remaining), reply)
+            self.assertIn("error", json.loads(send(frame + b" " * (remaining + 1))))
+            proc.stdin.close()
         with server(argv) as p:
             self.assertIn("error", exchange(p, q)[0])
             larger = dict(q, budget=4096)

@@ -53,9 +53,9 @@ fn tools() -> Vec<Tool> {
         ),
         (
             "trace_cite",
-            "For citation clients only. Send a v1 base64url pinned investigation (see trace store guide). Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
+            "Send one pinned investigation using v1 JSON or v2 packed client framing. Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
             json!({"v1":{"type":"string","minLength":47,"maxLength":1024,"pattern":"^[A-Za-z0-9_-]+$"}}),
-            vec!["v1"],
+            vec![],
             json!({"v1":{"type":"string"}}),
         ),
         (
@@ -72,8 +72,12 @@ fn tools() -> Vec<Tool> {
                 props["snapshot"] = json!({"type":"string","pattern":"^[0-9a-f]{64}$",
                 "description":"Require source_sha256 from a previous read."});
             }
-            let schema = json!({"type":"object","properties":props,
+            let mut schema = json!({"type":"object","properties":props,
             "required":required,"additionalProperties":false});
+            if name == "trace_cite" {
+                schema["properties"]["v2"] = json!({"type":"string","maxLength":8192,"minLength":51,"pattern":"^[A-Za-z0-9_-]+$"});
+                schema["oneOf"] = json!([{"required":["v1"]},{"required":["v2"]}]);
+            }
             let mut ann = ToolAnnotations::default();
             ann.read_only_hint = Some(true);
             ann.open_world_hint = Some(false);
@@ -91,6 +95,10 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     }
     let required: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
     let mut success = json!({"required":required});
+    if name == "trace_cite" {
+        fields["v2"] = json!({"type":"string"});
+        success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]}]});
+    }
     if name == "trace_report" {
         success["oneOf"] = json!([{"required":["html"]},{"required":["outcomes","failures"]}]);
         fields["html"] = json!({"type":"string"});
@@ -261,7 +269,7 @@ impl ServerHandler for Server {
 enum Output {
     Named,
     Compact(usize),
-    Citations(usize),
+    Citations(cite::Request),
 }
 
 impl Output {
@@ -272,11 +280,12 @@ impl Output {
         cap: usize,
     ) -> Result<CallToolResponse, ErrorData> {
         match (result, self) {
-            (Ok(value), Output::Citations(bytes)) => {
+            (Ok(value), Output::Citations(request)) => {
                 let modern = ctx
                     .protocol_version()
                     .is_none_or(|v| v >= ProtocolVersion::V_2026_07_28);
-                let (packed, client) = cite::pack(value)?;
+                let bytes = request.bytes;
+                let (packed, client) = cite::pack(value, request)?;
                 compact_response(ctx.id, packed, bytes + client, cap, modern)
             }
             (Ok(value), Output::Compact(bytes)) => {
@@ -342,14 +351,17 @@ fn compact_response(
 // original frame first. Route ambiguous calls through normal invalid-params
 // handling so only rmcp writes responses and preserves request IDs.
 fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
-    let parsed = trace_store::parse_json(frame);
-    let valid = parsed.is_ok();
-    let Ok(mut msg) = parsed.or_else(|_| serde_json::from_slice::<Value>(frame)) else {
+    let Ok(mut msg) = serde_json::from_slice::<Value>(frame) else {
         return Ok(());
     };
     if msg["method"] != "tools/call" || !msg["params"].is_object() {
         return Ok(());
     }
+    // A serialized Value has unique keys at every depth. Exact equality
+    // proves no key, number or escape changed during parsing. For any
+    // difference, including whitespace, validate the original bytes.
+    let canonical = frame.strip_suffix(b"\n") == Some(serde_json::to_vec(&msg)?.as_slice());
+    let valid = canonical || trace_store::parse_json(frame).is_ok();
     let params = &mut msg["params"];
     let compact = &params["arguments"]["compact"];
     if !valid || (params["name"] == "trace_window" && !compact.is_null() && !compact.is_boolean()) {
@@ -358,7 +370,7 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
     } else if params["name"] == "trace_cite" {
         if let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) {
             // Never trust a caller-supplied frame length.
-            if args.len() == 1 && args.contains_key("v1") {
+            if args.len() == 1 && (args.contains_key("v1") || args.contains_key("v2")) {
                 args.insert("_frame".into(), json!(frame.len()));
             } else {
                 args.clear();

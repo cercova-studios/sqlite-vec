@@ -1,4 +1,4 @@
-//! Citation wire v1. Only the server supplies the frame accounting fields.
+//! Citation wire. Only the server supplies the frame accounting fields.
 //! A successful response always represents complete coverage.
 use super::invalid;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -6,7 +6,7 @@ use rmcp::{ErrorData, model::JsonObject};
 use serde_json::{Value, json};
 
 fn malformed() -> ErrorData {
-    invalid("Use a canonical v1 citation request for the configured scope")
+    invalid("Use a canonical citation request for the configured scope")
 }
 
 // Positive run and anchor fit signed SQLite integers. Reject overlong forms.
@@ -26,21 +26,40 @@ fn number(input: &mut &[u8]) -> Result<u64, ErrorData> {
     Err(malformed())
 }
 
-pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<usize, ErrorData> {
+pub(super) struct Request {
+    pub bytes: usize,
+    packed: Option<(usize, Vec<u8>)>,
+}
+
+pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<Request, ErrorData> {
     let bytes = args
         .get("_frame")
         .and_then(Value::as_u64)
         .ok_or_else(malformed)?;
+    let v2 = args.contains_key("v2");
     let text = args
-        .get("v1")
+        .get(if v2 { "v2" } else { "v1" })
         .and_then(Value::as_str)
-        .filter(|t| t.len() <= 1024)
+        .filter(|t| t.len() <= if v2 { 8192 } else { 1024 })
         .ok_or_else(malformed)?;
     let raw = B64.decode(text).map_err(|_| malformed())?;
     let (pin, mut input) = raw.split_at_checked(32).ok_or_else(malformed)?;
     let run = number(&mut input)?;
     let anchor = number(&mut input)?;
     let extra = number(&mut input)?;
+    let packed = if v2 {
+        let (length, rest) = input.split_first_chunk::<2>().ok_or_else(malformed)?;
+        let (name, ids) = rest
+            .split_at_checked(u16::from_be_bytes(*length) as usize)
+            .ok_or_else(malformed)?;
+        input = name;
+        if ids.is_empty() || ids.len() > 512 * 9 {
+            return Err(malformed());
+        }
+        Some((raw.len() + 2, ids.to_vec()))
+    } else {
+        None
+    };
     if input != scope.as_bytes() || run == 0 || anchor == 0 || extra > 15360 {
         return Err(malformed());
     }
@@ -54,7 +73,10 @@ pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<usize, ErrorD
     args.insert("run".into(), json!(run));
     args.insert("id".into(), json!(anchor));
     args.insert("budget".into(), json!(1024 + extra));
-    Ok(bytes as usize)
+    Ok(Request {
+        bytes: bytes as usize,
+        packed,
+    })
 }
 
 fn write(out: &mut Vec<u8>, mut n: u64) {
@@ -104,7 +126,7 @@ type Record = (
 
 // A record starts with explicit coordinates unless it follows its predecessor
 // in all three dimensions. A tag terminates each group, including singletons.
-pub(super) fn pack(mut p: Value) -> Result<(Value, usize), ErrorData> {
+pub(super) fn pack(mut p: Value, request: Request) -> Result<(Value, usize), ErrorData> {
     if p["coverage"] != "complete" {
         return Err(invalid("Incomplete evidence. Inspect trace_window"));
     }
@@ -122,6 +144,7 @@ pub(super) fn pack(mut p: Value) -> Result<(Value, usize), ErrorData> {
     let mut out = vec![parent | harness << 2];
     let mut rows = Vec::new();
     let mut ids = Vec::new();
+    let mut encoded_ids = Vec::new();
     let mut next = None;
     for (index, (line, offset, size, hash, events)) in records.iter().enumerate() {
         let first = events.first().ok_or_else(malformed)?.0;
@@ -135,8 +158,12 @@ pub(super) fn pack(mut p: Value) -> Result<(Value, usize), ErrorData> {
         write(&mut out, *size);
         digest(&mut out, hash)?;
         for (i, (id, kind, state, exit)) in events.iter().enumerate() {
-            ids.push(*id);
-            rows.push((id, kind, line, offset, size, hash));
+            if request.packed.is_some() {
+                write(&mut encoded_ids, *id);
+            } else {
+                ids.push(*id);
+                rows.push((id, kind, line, offset, size, hash));
+            }
             let mut tag = code(kind, KINDS)? * 3 + code(state, STATES)?;
             if linked.iter().any(|x| x == id) {
                 tag += 24;
@@ -151,6 +178,14 @@ pub(super) fn pack(mut p: Value) -> Result<(Value, usize), ErrorData> {
                 out.push(tag);
             }
         }
+    }
+    if let Some((outer, expected)) = request.packed {
+        if encoded_ids != expected {
+            return Err(malformed());
+        }
+        // Delivery repeats the framed investigation followed by the checked records.
+        let client = outer + 2 + outer + out.len();
+        return Ok((json!({"v2":B64.encode(out)}), client));
     }
     let outer = json!({"snapshot":p["source_sha256"],"scope":p["scope"],"run":p["run"],"ids":ids,"anchor":p["anchor"],"budget":p["budget"]});
     let delivery =

@@ -194,12 +194,38 @@ Optional busy retries share the same budget. A failed request may itself
 exceed the budget. Count discovery, startup and any further forwarding
 separately. Discard the connection after a framing or correlation error.
 
-The server charges compact UTF-8 JSON for the outer request with all
+For v1, the server charges compact UTF-8 JSON for the outer request with all
 observation IDs and the final document, plus the actual request frame
 and the response envelope for the negotiated protocol. Longer request IDs,
 whitespace and per-request metadata can prevent delivery at 1 KiB.
 Increase the budget explicitly when needed. The client must check the
 actual total even when the server accepts a request.
+
+#### Packed client frames (v2)
+
+Use v2 only when both ends accept binary frames. Keep the same dedicated
+connection and protocol metadata. Pass all IDs in source order, including
+other observations in each cited record.
+
+```python
+outer = citation_wire.pack_request(request)
+delivery, total_bytes = client.cite_packed(outer)
+body, evidence = citation_wire.decode_delivery(delivery)
+```
+
+The server compares the encoded IDs with the checked window. The client
+counts the packed request, every stdio exchange with LF and the packed
+delivery. Decode the delivery locally before using any evidence. Decoding
+checks membership and restores the v1 citation JSON and evidence packet.
+If you transfer JSON at either boundary, use v1 accounting instead.
+
+Each binary frame starts with a two-byte big-endian body length. The
+request body uses the v1 snapshot, run, anchor and budget encoding,
+then a framed UTF-8 scope and all IDs as unsigned LEB128 integers.
+`arguments.v2` encodes this body as unpadded base64url. The response
+uses the v1 record encoding under `structuredContent.v2`. The delivery
+body contains the framed request followed by the decoded record bytes.
+Keep it on the trusted connection. The frame provides no authentication.
 
 #### Citation format v1
 
@@ -447,7 +473,7 @@ count, byte position and SHA-256 of the entire file, including skipped scopes.
 | `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
 | `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
 | `trace_window` | Supply `snapshot`, `run`, `id` and `budget` | [Checked evidence for one call](#check-the-evidence-for-one-call) |
-| `trace_cite` | Supply the encoded `v1` investigation | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
+| `trace_cite` | Supply one encoded investigation, `v1` or `v2` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
 | `trace_report` | `{}` or `{"html":true}` | Retry summary or a standalone HTML string. The client decides where to save it |
 
 The host selects one trusted database and scope. Each call starts a fresh
