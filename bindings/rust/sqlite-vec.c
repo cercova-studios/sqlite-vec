@@ -9625,8 +9625,10 @@ static void ivf_invalidate_cached(vec0_vtab *p, int col_idx) {
 static int ivf_train_write_cell(vec0_vtab *p, sqlite3_stmt *stmtCell,
                                  sqlite3_stmt *stmtMap, int centroid_id,
                                  int n, const unsigned char *val,
-                                 const i64 *rids, const unsigned char *vecs,
+                                 const i64 *rids, unsigned char *vecs,
                                  int cap, int qvecSize) {
+  // Training fills a dense prefix. Only the unused suffix needs clearing.
+  if (n < cap) memset(vecs + (size_t)n * qvecSize, 0, (size_t)(cap - n) * qvecSize);
   sqlite3_reset(stmtCell);
   sqlite3_bind_int(stmtCell, 1, centroid_id);
   sqlite3_bind_int(stmtCell, 2, n);

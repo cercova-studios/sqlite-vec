@@ -506,6 +506,11 @@ columns. Inserts choose an unused validity bit; deletions clear that bit and
 decrement the live count. The count is not a slot offset. Rowid mappings and
 quantized columns' original-vector KV writes remain immediate SQLite writes.
 
+During centroid training, each new cell fills consecutive slots from zero.
+`ivf_train_write_cell` clears unused vector bytes before storing the full cell
+so a partial cell cannot retain bytes from a previous use of the buffer.
+After deletion, live slots can have gaps. Readers must use the validity bits.
+
 `ivf_flush` writes each buffered cell with one UPDATE and clears the buffer
 after success. It runs in `xSync`, before opening savepoints, before reads,
 before rename, around centroid commands and when a new cell would exceed the

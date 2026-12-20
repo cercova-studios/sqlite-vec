@@ -258,6 +258,24 @@ def test_compute_centroids(db):
     assert str(trained) == "1"
 
 
+def test_compute_centroids_clears_unused_vector_slots(db):
+    # Force reuse of the full cell's nonzero buffer for a one-vector cell.
+    db.execute(
+        "CREATE VIRTUAL TABLE t USING vec0("
+        "v float[4] indexed by ivf(nlist=1, nprobe=1, quantizer=none))"
+    )
+    vector = _f32([1, 2, 3, 4])
+    db.executemany("INSERT INTO t(v) VALUES (?)", [(vector,)] * 65)
+    db.execute("INSERT INTO t(t) VALUES ('compute-centroids')")
+
+    cells = db.execute(
+        "SELECT n_vectors, vectors FROM t_ivf_cells00 ORDER BY n_vectors DESC"
+    ).fetchall()
+    assert [n for n, _ in cells] == [64, 1]
+    assert cells[0]["vectors"] == vector * 64
+    assert cells[1]["vectors"] == vector + bytes(63 * len(vector))
+
+
 def test_compute_centroids_recompute(db):
     db.execute(
         "CREATE VIRTUAL TABLE t USING vec0(v float[4] indexed by ivf(nlist=2))"
