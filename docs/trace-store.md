@@ -172,7 +172,9 @@ Use `trace_cite` on a trusted, dedicated stdio connection when you already
 know the pinned scope, snapshot, run, anchor and **all** observation IDs
 in source order. Use `trace_window` for journal length and prefix digest,
 partial coverage or omitted records. Both tools use the same checked reader.
-The citation tool refuses incomplete evidence. It preserves source ranges,
+The citation tool refuses incomplete evidence. Its budget limits only the
+client-visible exchange: the server checks the window at the 16,384-byte
+maximum because that verbose packet never crosses the client boundary. It preserves source ranges,
 full record digests, observation IDs, kinds, states, exit codes and link
 membership. Recovery remains unknown.
 

@@ -284,7 +284,7 @@ impl Output {
                 let modern = ctx
                     .protocol_version()
                     .is_none_or(|v| v >= ProtocolVersion::V_2026_07_28);
-                let bytes = request.bytes;
+                let (bytes, cap) = (request.bytes, request.cap);
                 let (packed, client) = cite::pack(value, request)?;
                 compact_response(ctx.id, packed, bytes + client, cap, modern)
             }

@@ -350,6 +350,43 @@ class Stdio(unittest.TestCase):
             self.assertEqual(bad["error"], "invalid_evidence")
             self.assertNotIn("v1", bad)
 
+    def test_citation_cap_is_independent_of_window_size(self):
+        # The verbose checked window can exceed the cap while the packed
+        # exchange fits. Only the client-visible transfer may spend the cap.
+        db, source = self.root / "wide.db", self.root / "wide.ndjson"
+        def journal(n):
+            calls = [dict(type="tool_use", id=f"t{i}", name="Read") for i in range(n)]
+            rows = [dict(type="user", sessionId="w", message=dict(content="p")),
+                    dict(type="assistant", sessionId="w", message=dict(id="m", model="d", content=calls)),
+                    dict(type="user", sessionId="w", message=dict(content=[dict(type="tool_result", tool_use_id="t0")]))]
+            source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            db.unlink(missing_ok=True)
+            info = json.loads(subprocess.check_output([
+                STORE, "ingest", source, "--db", db, "--scope", "w", "--format", "claude-code"]))
+            window = json.loads(subprocess.check_output([
+                STORE, "window", "--db", db, "--scope", "w", "--snapshot", info["source_sha256"],
+                "--run", "1", "--id", "3", "--budget", "16384"]))
+            ids = [o[0] for m in window["members"] for o in m[4]]
+            return dict(snapshot=info["source_sha256"], scope="w", run=1, ids=ids, anchor=3, budget=1024)
+        def cite(q):
+            with subprocess.Popen([ENGINE / "trace-mcp", db, "w"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, env={"PATH": ""}) as proc:
+                try:
+                    return wire.Client(proc.stdin, proc.stdout, 100001, META).cite_packed(wire.pack_request(q))
+                finally:
+                    proc.stdin.close()
+        q = journal(16)
+        verbose = subprocess.run([STORE, "window", "--db", db, "--scope", "w", "--snapshot", q["snapshot"],
+                                  "--run", "1", "--id", "3", "--budget", "1024"], capture_output=True)
+        self.assertEqual(json.loads(verbose.stdout)["coverage"], "truncated")
+        delivery, spent = cite(q)
+        self.assertLessEqual(spent, 1024)
+        citations, _ = wire.decode_delivery(delivery)
+        self.assertEqual([c[0] for c in json.loads(citations)["citations"]], q["ids"])
+        # A genuinely oversized exchange still fails on the transfer cap.
+        with self.assertRaisesRegex(ValueError, "budget"):
+            cite(journal(400))
+
     def test_citation_gaps(self):
         db = self.root / "separated.db"
         source = self.root / "separated.ndjson"

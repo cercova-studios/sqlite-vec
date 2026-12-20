@@ -28,8 +28,14 @@ fn number(input: &mut &[u8]) -> Result<u64, ErrorData> {
 
 pub(super) struct Request {
     pub bytes: usize,
+    /// The client's transfer budget. Only the framed exchange spends it.
+    pub cap: usize,
     packed: Option<(usize, Vec<u8>)>,
 }
+
+/// The largest window budget. The checked window stays in this process, so
+/// its verbose JSON size must not consume the client's transfer cap.
+const WINDOW_BUDGET: usize = 16384;
 
 pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<Request, ErrorData> {
     let bytes = args
@@ -72,9 +78,10 @@ pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<Request, Erro
     args.insert("snapshot".into(), json!(snapshot));
     args.insert("run".into(), json!(run));
     args.insert("id".into(), json!(anchor));
-    args.insert("budget".into(), json!(1024 + extra));
+    args.insert("budget".into(), json!(WINDOW_BUDGET));
     Ok(Request {
         bytes: bytes as usize,
+        cap: 1024 + extra as usize,
         packed,
     })
 }
@@ -187,7 +194,7 @@ pub(super) fn pack(mut p: Value, request: Request) -> Result<(Value, usize), Err
         let client = outer + 2 + outer + out.len();
         return Ok((json!({"v2":B64.encode(out)}), client));
     }
-    let outer = json!({"snapshot":p["source_sha256"],"scope":p["scope"],"run":p["run"],"ids":ids,"anchor":p["anchor"],"budget":p["budget"]});
+    let outer = json!({"snapshot":p["source_sha256"],"scope":p["scope"],"run":p["run"],"ids":ids,"anchor":p["anchor"],"budget":request.cap});
     let delivery =
         json!({"scope":p["scope"],"snapshot":p["source_sha256"],"run":p["run"],"citations":rows});
     Ok((
