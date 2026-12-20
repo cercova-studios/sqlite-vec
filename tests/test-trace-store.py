@@ -264,7 +264,7 @@ class TraceStore(unittest.TestCase):
         compact = window(compact=True)["v1"]
         self.assertEqual([m[:4] for m in compact[10]], [m[:4] for m in packet["members"]])
         self.assertEqual([m[4:] for m in compact[10]],
-                         [[1,[24]], [2,[[35,7]]], [4,[27,[8,7],[32,7]]]])
+                         [[1,[32]], [2,[[43,7]]], [4,[35,[8,7],[40,7]]]])
         self.assertEqual(packet["coverage"], "complete")
         self.assertEqual(packet["linked_ids"], [1,2,4,6])
         self.assertEqual([v[0] for m in packet["members"] for v in m[4]], [1,2,4,5,6])

@@ -272,7 +272,7 @@ class Stdio(unittest.TestCase):
                 "--run", str(session), "--id", str(result), "--budget", "1024", "--compact"])))
             self.assertEqual(short["v1"][0:6], ["demo",pin,session,result,1024,1])
             self.assertEqual(short["v1"][8:10], [0,2])
-            self.assertEqual([m[5] for m in short["v1"][10]], [[15,24],[29]])
+            self.assertEqual([m[5] for m in short["v1"][10]], [[15,32],[37]])
             # Same ID width and packet on both sides of the exact transfer limit.
             def exchange(seq, padding):
                 frame = json.dumps(dict(jsonrpc="2.0", id=seq, method="tools/call",

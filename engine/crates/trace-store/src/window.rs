@@ -217,7 +217,9 @@ fn collect_records(
     Ok(groups)
 }
 
-const KINDS: &[&str] = &[
+/// Compact observation codes: `3 * kind + state`, plus `LINKED` for chain
+/// members. Shared by every compact encoder so the tables cannot drift.
+pub const KINDS: &[&str] = &[
     "call",
     "result",
     "command",
@@ -227,7 +229,10 @@ const KINDS: &[&str] = &[
     "start",
     "tool_interruption",
 ];
-const STATES: &[&str] = &["unknown", "ok", "error"];
+pub const STATES: &[&str] = &["unknown", "ok", "error"];
+pub const LINKED: usize = 32;
+// Codes stay unique only while every unlinked code is below LINKED.
+const _: () = assert!(KINDS.len() * STATES.len() <= LINKED);
 
 fn index(values: &[&str], value: &str) -> Result<usize> {
     values.iter().position(|&v| v == value).ok_or_else(invalid)
@@ -250,7 +255,7 @@ fn compact_packet(packet: &Value, members: &[Record]) -> Result<Value> {
                 .iter()
                 .any(|v| v == id);
             let tag =
-                3 * index(KINDS, kind)? + index(STATES, status)? + if linked { 24 } else { 0 };
+                3 * index(KINDS, kind)? + index(STATES, status)? + if linked { LINKED } else { 0 };
             codes.push(match exit {
                 Some(code) => json!([tag, code]),
                 None => json!(tag),

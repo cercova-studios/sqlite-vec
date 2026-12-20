@@ -18,6 +18,7 @@ mod record_index;
 mod report;
 mod store;
 mod window;
+pub use window::{KINDS, LINKED, STATES};
 mod window_reader;
 pub use window_reader::WindowReader;
 

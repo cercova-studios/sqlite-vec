@@ -126,7 +126,7 @@ The compact object contains one `v1` array. Read its fields in this order.
 2. Each member is `[line, offset, size, digest, first_id, observations]`.
    Add each observation's zero-based position to `first_id` to get its ID.
    Each observation is a tag or `[tag, exit_code]` when an exit code exists.
-3. Tags from 24 through 47 identify linked IDs in source order. Subtract 24
+3. Tags of 32 or more identify linked IDs in source order. Subtract 32
    from those tags. Divide the resulting tag by three. The remainder is the
    status code. The integer quotient indexes `call`, `result`, `command`,
    `command_completion`, `mcp_completion`, `model`, `start`, `tool_interruption`.
