@@ -133,6 +133,66 @@ FUNCTIONS = [
 EXPECT_REDUCE = os.environ.get("SQLITE_VEC_TEST_REDUCE") == "1"
 if EXPECT_REDUCE:
     FUNCTIONS = sorted([*FUNCTIONS, "vec_reduce_pairs"])
+EXPECT_STRICT = os.environ.get("SQLITE_VEC_TEST_STRICT") == "1"
+if EXPECT_STRICT:
+    FUNCTIONS = sorted([*FUNCTIONS, "vec_strict_knn"])
+
+
+def test_vec_strict_knn():
+    query = "select vec_strict_knn(7,vec_f32('[3]'),vec_f32('[1]'),1)"
+    if not EXPECT_STRICT:
+        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+            _one(query)
+        return
+
+    assert _one(query) == "[[7,4]]"
+    assert _one(query + " where 0") == "[]"
+    # The closer point beats a smaller ID even when float32 distances round
+    # to the same value. Signed IDs break the remaining exact cutoff tie.
+    assert _one(
+        """with e(id,v) as (values (9,?),(1,?),(-2,?),(-5,?))
+           select vec_strict_knn(id,v,?,2) from e where id != -5""",
+        _f32([1000000, 0]), _f32([1000000, 1]), _f32([1000000, 0]),
+        _f32([0, 0]), _f32([0, 0]),
+    ) == "[[-2,1000000000000],[9,1000000000000]]"
+    assert _one(
+        "with e(id) as (values(9),(-2)) select vec_strict_knn(id,?,?,1) from e",
+        _f32([0]), _f32([0]),
+    ) == "[[-2,0]]"
+
+
+@pytest.mark.skipif(not EXPECT_STRICT, reason="strict aggregate disabled")
+def test_strict_argument_bounds_and_direct_only(db):
+    call = "select vec_strict_knn(1,?,?,?)"
+    high, low = _f32([2**20] * 256), _f32([-2**20] * 256)
+    assert db.execute(call, (high, low, 64)).fetchone()[0] == f"[[1,{2**50}]]"
+    zero = _f32([0])
+    for args in [
+        (high, zero, 1), (zero, zero, 0), (zero, zero, 65),
+        (_f32([0.5]), zero, 1), (_f32([2**20 + 1]), zero, 1),
+        (_f32([float("nan")]), zero, 1), (bytes(1028), bytes(1028), 1),
+    ]:
+        with pytest.raises(sqlite3.OperationalError, match="Invalid or inconsistent"):
+            db.execute(call, args).fetchone()
+    db.execute("create view indirect as select vec_strict_knn(1,zeroblob(4),zeroblob(4),1)")
+    with pytest.raises(sqlite3.OperationalError, match="unsafe use"):
+        db.execute("select * from indirect").fetchone()
+
+
+@pytest.mark.skipif(not EXPECT_STRICT, reason="strict aggregate disabled")
+@pytest.mark.parametrize("bad", ["vec_int8('[0,0,0,0]')", "vec_bit(x'00000000')"])
+@pytest.mark.parametrize("position", ["row", "query", "later_query", "winner"])
+def test_strict_rejects_incompatible_tags(bad, position):
+    # All inputs have the bytes of float32 zero, even on the second step.
+    good = "vec_f32('[0]')"
+    row, query = {
+        "row": (bad, good),
+        "query": (good, bad),
+        "later_query": (good, f"case id when 1 then {good} else {bad} end"),
+        "winner": (f"case id when 1 then {bad} else {good} end", good),
+    }[position]
+    with pytest.raises(sqlite3.OperationalError, match="Invalid or inconsistent strict KNN arguments"):
+        _one(f"with e(id) as (values(1),(2)) select vec_strict_knn(id,{row},{query},1) from e")
 
 
 def test_vec_reduce_pairs():
