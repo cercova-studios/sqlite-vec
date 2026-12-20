@@ -1,0 +1,35 @@
+ARCHITECTURE.md
+  s_7fb5eb5777caed::t_b2dea5bbc748a3 705-716
+docs/trace-store.md
+  s_7fb5eb5777caed::t_042476c7e809b8 518-576
+engine/crates/trace-store/src/checkpoint.rs
+  s_3bc9718e463817::t_b76be75233e45c 1-356
+engine/crates/trace-store/src/checkpoint/tests.rs
+  s_3bc9718e463817::t_a41d378d1bcb8d 1-318
+engine/crates/trace-store/src/lib.rs
+  s_3bc9718e463817::t_148dfa97df4b0e 16,37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8b7ec0bc17fe134ef90af5ee15a29f04fcf32ed8",
+  "prompts": {},
+  "sessions": {
+    "s_3bc9718e463817": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
