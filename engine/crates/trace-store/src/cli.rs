@@ -8,7 +8,8 @@ use std::{
 use trace_store::{Error, MAX_OUTPUT, MAX_SQL, Request, Result, VERSION};
 
 const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
-  boundary        Print a hashed Codex child marker. Takes no options and opens no database.
+  boundary        Print a hashed Codex child marker. Optional --target ABSOLUTE_PATH
+                  adds a second JSON line declaring a diagnostic target. No database.
   ingest SOURCE   Import an append-only JSONL file.
                   Use --format codex or --format claude-code for agent journals in a separate store.
   watch SOURCE    Follow one --format codex|claude-code journal. Emit JSONL on changes.
@@ -31,7 +32,7 @@ type Args = BTreeMap<String, String>;
 
 fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
     Ok(match action {
-        "boundary" => &[],
+        "boundary" => &["target"],
         "ingest" => &["db", "scope", "format"],
         "watch" => &["db", "scope", "format", "interval-ms", "polls"],
         "describe" => &["db", "scope", "snapshot"],
@@ -289,19 +290,25 @@ fn watch(args: &Args) -> Result<()> {
     }
     Ok(())
 }
-fn boundary() -> Result<Value> {
+fn boundary(args: &Args) -> Result<Value> {
     let id = env::var("CODEX_TOOL_CALL_ID")
         .ok()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             Error::invalid("Run boundary inside a Codex command with CODEX_TOOL_CALL_ID")
         })?;
-    Ok(trace_store::child_marker(&id))
+    let child = trace_store::child_marker(&id);
+    if let Some(path) = args.get("target") {
+        let target = trace_store::diagnostics::target_marker(&id, path)?;
+        println!("{child}");
+        return Ok(target);
+    }
+    Ok(child)
 }
 
 fn execute(action: &str, args: &Args) -> Result<Value> {
     if action == "boundary" {
-        return boundary();
+        return boundary(args);
     }
     let scope = &args["scope"];
     if action == "analyze" {

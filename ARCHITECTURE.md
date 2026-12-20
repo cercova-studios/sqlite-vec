@@ -220,6 +220,17 @@ the request and final citations against one budget. A separate MCP exchange
 adds framing and may require another copy of the citations. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
 
+`trace_store::diagnostics::inspect` reads one pinned JSONL prefix directly.
+It checks Codex timing or Claude Code ancestry, matches requests and
+compares successful same-target reads. The optional second `boundary`
+line declares a Codex target. The reader separates declarations from
+observed evidence and returns citations without raw payloads.
+`diagnostics/target.rs` resolves relative paths against recorded absolute
+POSIX directories or local file URIs. It labels literal command fallbacks
+separately from harness-parsed reads. A script
+operand identifies an entry point and cannot serve as a read. This path
+does not persist diagnostic content or change the agent store schema.
+
 ## Optional search adapter
 
 `examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary
