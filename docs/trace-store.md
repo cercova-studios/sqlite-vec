@@ -166,6 +166,88 @@ bytes. The returned JSON has no newline. This direct path starts at the
 pinned request and ends at the delivered citations. Wrapping an additional
 MCP exchange between those endpoints consumes a separate transfer.
 
+### Deliver checked citations through MCP
+
+Use `trace_cite` on a trusted, dedicated stdio connection when you already
+know the pinned scope, snapshot, run, anchor and **all** observation IDs
+in source order. Use `trace_window` for journal length and prefix digest,
+partial coverage or omitted records. Both tools use the same checked reader.
+The citation tool refuses incomplete evidence. Its budget limits only the
+client-visible exchange: the server checks the window at the 16,384-byte
+maximum because that verbose packet never crosses the client boundary. It preserves source ranges,
+full record digests, observation IDs, kinds, states, exit codes and link
+membership. Recovery remains unknown.
+
+The [reference client](../examples/traces/citation_wire.py) accepts the
+same compact request JSON as direct delivery. After initialization, pass
+the binary streams and the last request ID to one client for the lifetime
+of the connection. Use one request at a time. For protocols that require
+per-request metadata, also pass `meta` to the constructor.
+
+```python
+client = citation_wire.Client(proc.stdin, proc.stdout, last_id)
+body, evidence, total_bytes = client.cite(outer_json_bytes)
+```
+
+The client rejects extra outer whitespace before sending. It checks the RPC ID and exact observation list before delivering
+the citation JSON. It charges the outer bytes, framed requests and responses
+including LF, and the final document. The default makes one attempt.
+Optional busy retries share the same budget. A failed request may itself
+exceed the budget. Count discovery, startup and any further forwarding
+separately. Discard the connection after a framing or correlation error.
+
+For v1, the server charges compact UTF-8 JSON for the outer request with all
+observation IDs and the final document, plus the actual request frame
+and the response envelope for the negotiated protocol. Longer request IDs,
+whitespace and per-request metadata can prevent delivery at 1 KiB.
+Increase the budget explicitly when needed. The client must check the
+actual total even when the server accepts a request.
+
+#### Packed client frames (v2)
+
+Use v2 only when both ends accept binary frames. Keep the same dedicated
+connection and protocol metadata. Pass all IDs in source order, including
+other observations in each cited record.
+
+```python
+outer = citation_wire.pack_request(request)
+delivery, total_bytes = client.cite_packed(outer)
+body, evidence = citation_wire.decode_delivery(delivery)
+```
+
+The server compares the encoded IDs with the checked window. The client
+counts the packed request, every stdio exchange with LF and the packed
+delivery. Decode the delivery locally before using any evidence. Decoding
+checks membership and restores the v1 citation JSON and evidence packet.
+If you transfer JSON at either boundary, use v1 accounting instead.
+
+Each binary frame starts with a two-byte big-endian body length. The
+request body uses the v1 snapshot, run, anchor and budget encoding,
+then a framed UTF-8 scope and all IDs as unsigned LEB128 integers.
+`arguments.v2` encodes this body as unpadded base64url. The response
+uses the v1 record encoding under `structuredContent.v2`. The delivery
+body contains the framed request followed by the decoded record bytes.
+Keep it on the trusted connection. The frame provides no authentication.
+
+#### Citation format v1
+
+Both `arguments.v1` and `structuredContent.v1` are unpadded base64url.
+Integers use unsigned LEB128. The request contains the 32 snapshot bytes,
+run, anchor, budget minus 1,024, then the UTF-8 scope. The response uses
+the scope, snapshot and run of the matching request. Do not detach or
+reuse replies across connections.
+
+1. Read a header byte. Bits 0–1 encode parent status and bit 2 encodes
+   the harness using the compact window codes. Bits 3–6 indicate explicit
+   coordinates for records one through four. Bit 7 is reserved.
+2. For explicit coordinates, read line, byte offset and first observation
+   ID. Otherwise advance one line, the previous record size and the previous
+   observation count. The first record always has explicit coordinates.
+3. Read the record size, 32 digest bytes and observation tags. The low six
+   bits of each tag use the compact window codes. Bit 6 adds a ZigZag-encoded
+   exit code after the tag. Bit 7 marks the last observation in the record.
+   Repeat through the end of the response.
+
 ### Read older agent stores
 
 New stores index events by run and source line. On older v4 stores, the
@@ -470,6 +552,7 @@ count, byte position and SHA-256 of the entire file, including skipped scopes.
 | `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
 | `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
 | `trace_window` | Supply `snapshot`, `run`, `id` and `budget` | [Checked evidence for one call](#check-the-evidence-for-one-call) |
+| `trace_cite` | Supply one encoded investigation, `v1` or `v2` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
 | `trace_report` | `{}` or `{"html":true}` | Retry summary or a standalone HTML string. The client decides where to save it |
 
 The host selects one trusted database and scope. Each call starts a fresh

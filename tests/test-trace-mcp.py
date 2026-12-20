@@ -2,6 +2,7 @@
 
 import hashlib
 import html
+from io import BytesIO
 import json
 import os
 import queue
@@ -16,6 +17,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "examples/traces"))
+import citation_wire as wire
 ENGINE = Path(os.environ.get("ENGINE_BIN", ROOT / "engine/target/debug"))
 STORE = ENGINE / "trace-store"
 VERSION = "2026-07-28"
@@ -224,6 +227,186 @@ class Stdio(unittest.TestCase):
             self.assertEqual(expected, window())
             self.assertNotIn("event_line", [r[1] for r in writer.execute("PRAGMA index_list(events)")])
 
+    def test_citation_budget(self):
+        db = self.root / "child.db"
+        source = ROOT / "examples/traces/child.ndjson"
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", source, "--db", db, "--scope", "study", "--format", "codex"]))
+        q = dict(snapshot=info["source_sha256"], scope="study", run=1,
+                 ids=[1, 2, 3, 4], anchor=2, budget=1024)
+        argv = [ENGINE / "trace-mcp", db, "study"]
+        def exchange(peer, request, extra=b""):
+            params = dict(name="trace_cite", arguments=wire.arguments(request))
+            if peer.modern:
+                params["_meta"] = META
+            peer.seq += 1
+            raw = wire.encode(dict(jsonrpc="2.0", id=peer.seq, method="tools/call", params=params))
+            line = raw + extra + b"\n"
+            peer.proc.stdin.write(line.decode())
+            peer.proc.stdin.flush()
+            answer = peer.lines.get(timeout=15).encode()
+            msg = json.loads(answer)
+            self.assertEqual(peer.seq, msg["id"])
+            return msg, len(line), len(answer)
+
+        with server(argv, modern=False) as p:
+            p.seq = 100001
+            msg, tx, rx = exchange(p, q)
+            self.assertEqual((len(wire.encode(q)), tx, rx), (144, 159, 234))
+            text = msg["result"]["structuredContent"]["v1"]
+            packet = wire.unpack(text)
+            args = dict(name="trace_cite", arguments=wire.arguments(q))
+            request = wire.encode(dict(jsonrpc="2.0",id=100002,method="tools/call",params=args))+b"\n"
+            response = wire.encode(msg)+b"\n"
+            stdin = BytesIO()
+            client = wire.Client(stdin, BytesIO(response), 100001)
+            body, decoded, total = client.cite(wire.encode(q))
+            self.assertEqual((decoded, total, stdin.getvalue()), (packet, 1024, request))
+            self.assertEqual(len(body), 487)
+            self.assertEqual(hashlib.sha256(body).hexdigest(),
+                             "5bd8bd0fb0923310593a69e8d35d08c253f16147753c3b609d19694fcaaa812c")
+            for bad in (dict(q,ids=[True,2,3,4]),dict(q,ids=[1.0,2,3,4]),
+                        dict(q,anchor=True),dict(q,run=1.0)):
+                with self.assertRaises(ValueError):
+                    client.cite(wire.encode(bad))
+            for bad in (dict(q,run=2),dict(q,snapshot="0"*64)):
+                with self.assertRaisesRegex(ValueError, "Mismatched"):
+                    wire.Client(BytesIO(),BytesIO(response),100002).cite(wire.encode(bad))
+            for padding in [1, 550, 1024]:
+                sink = BytesIO()
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    wire.Client(sink,BytesIO(response),100001).cite(wire.encode(q)+b" "*padding)
+                self.assertEqual(sink.getvalue(), b"")
+            busy = dict(jsonrpc="2.0",id=100001,error=dict(code=-32603,message="Trace reader busy"))
+            retry = BytesIO(wire.encode(busy)+b"\n"+response)
+            with self.assertRaisesRegex(ValueError, "budget"):
+                wire.Client(BytesIO(),retry,100000).cite(wire.encode(q),attempts=2)
+            full = p.call("trace_window", run=1, id=2, snapshot=q["snapshot"],
+                          budget=1024)["structuredContent"]
+            self.assertEqual(packet, {k: full[k] for k in packet})
+            self.assertIn("error", exchange(p, q, b" ")[0])
+            self.assertIn("result", exchange(p, dict(q, budget=1025), b" ")[0])
+            stale = exchange(p, dict(q, snapshot="0"*64))[0]
+            self.assertEqual(stale["result"]["structuredContent"]["error"], "stale_snapshot")
+            self.assertIn("error", exchange(p, dict(q, scope="wrong"))[0])
+            valid = wire.arguments(q)
+            for bad in [{}, {"v1":True}, {"v1":1}, {"v1":"AA"}, valid | {"_frame":0},
+                        valid | {"snapshot":q["snapshot"]}, valid | {"compact":True}]:
+                self.assertEqual(p.rpc("tools/call", dict(name="trace_cite", arguments=bad),
+                                       fail=True)["code"], -32602)
+            for first, second in [(True, valid["v1"]), (valid["v1"], True)]:
+                p.seq += 1
+                raw = wire.encode(dict(jsonrpc="2.0",id=p.seq,method="tools/call",
+                                       params=dict(name="trace_cite",arguments={"v1":first})))
+                p.proc.stdin.write((raw[:-3]+b',"v\\u0031":'+wire.encode(second)+b'}}}\n').decode())
+                p.proc.stdin.flush()
+                self.assertEqual(json.loads(p.lines.get(timeout=15))["error"]["code"], -32602)
+            self.assertIn("result", exchange(p, q)[0])
+
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            client = wire.Client(proc.stdin, proc.stdout, 100001, META)
+            for cap in (1024, 4096, 16384):
+                request = dict(q, budget=cap)
+                outer = wire.pack_request(request)
+                self.assertEqual(wire.unpack_request(outer), request)
+                self.assertEqual(wire.encode(wire.unpack_request(outer)), wire.encode(request))
+                delivery, spent = client.cite_packed(outer)
+                self.assertLessEqual(spent, cap)
+                self.assertEqual(wire.decode_delivery(delivery), (body, packet))
+                with self.assertRaises(ValueError):
+                    wire.decode_delivery(delivery[:-1])
+            for bad in (dict(q, ids=[1,2,3]), dict(q, scope="wrong"), dict(q, snapshot="0"*64)):
+                with self.assertRaises(ValueError):
+                    client.cite_packed(wire.pack_request(bad))
+            outer = wire.pack_request(q)
+            args = {"v2": wire._b64(outer[2:])}
+            params = dict(name="trace_cite", arguments=args, _meta=META)
+            frame = wire.encode(dict(jsonrpc="2.0", id=200001, method="tools/call", params=params))
+            def send(raw):
+                proc.stdin.write(raw + b"\n")
+                proc.stdin.flush()
+                return proc.stdout.readline()
+            for raw in (frame.replace(b'"v2":', b'"v\\u0032":false,"v2":'),
+                        frame.replace(b'"v2":', b'"_frame":0,"v2":'),
+                        frame.replace(b'"v2":', b'"v1":"AA","v2":')):
+                self.assertEqual(json.loads(send(raw))["error"]["code"], -32602)
+            reply = send(frame)
+            self.assertIn("result", json.loads(reply))
+            delivery, _ = client.cite_packed(outer)
+            remaining = 1024 - len(outer) - len(frame) - 1 - len(reply) - len(delivery)
+            self.assertGreaterEqual(remaining, 0)
+            self.assertEqual(send(frame + b" " * remaining), reply)
+            self.assertIn("error", json.loads(send(frame + b" " * (remaining + 1))))
+            proc.stdin.close()
+        with server(argv) as p:
+            self.assertIn("error", exchange(p, q)[0])
+            larger = dict(q, budget=4096)
+            msg, tx, rx = exchange(p, larger)
+            self.assertEqual(msg["result"]["resultType"], "complete")
+            self.assertEqual(wire.unpack(msg["result"]["structuredContent"]["v1"]), packet)
+            with sqlite3.connect(db) as writer:
+                writer.execute("UPDATE nested_calls SET receipt_id=3")
+            bad = exchange(p, larger)[0]["result"]["structuredContent"]
+            self.assertEqual(bad["error"], "invalid_evidence")
+            self.assertNotIn("v1", bad)
+
+    def test_citation_cap_is_independent_of_window_size(self):
+        # The verbose checked window can exceed the cap while the packed
+        # exchange fits. Only the client-visible transfer may spend the cap.
+        db, source = self.root / "wide.db", self.root / "wide.ndjson"
+        def journal(n):
+            calls = [dict(type="tool_use", id=f"t{i}", name="Read") for i in range(n)]
+            rows = [dict(type="user", sessionId="w", message=dict(content="p")),
+                    dict(type="assistant", sessionId="w", message=dict(id="m", model="d", content=calls)),
+                    dict(type="user", sessionId="w", message=dict(content=[dict(type="tool_result", tool_use_id="t0")]))]
+            source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            db.unlink(missing_ok=True)
+            info = json.loads(subprocess.check_output([
+                STORE, "ingest", source, "--db", db, "--scope", "w", "--format", "claude-code"]))
+            window = json.loads(subprocess.check_output([
+                STORE, "window", "--db", db, "--scope", "w", "--snapshot", info["source_sha256"],
+                "--run", "1", "--id", "3", "--budget", "16384"]))
+            ids = [o[0] for m in window["members"] for o in m[4]]
+            return dict(snapshot=info["source_sha256"], scope="w", run=1, ids=ids, anchor=3, budget=1024)
+        def cite(q):
+            with subprocess.Popen([ENGINE / "trace-mcp", db, "w"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, env={"PATH": ""}) as proc:
+                try:
+                    return wire.Client(proc.stdin, proc.stdout, 100001, META).cite_packed(wire.pack_request(q))
+                finally:
+                    proc.stdin.close()
+        q = journal(16)
+        verbose = subprocess.run([STORE, "window", "--db", db, "--scope", "w", "--snapshot", q["snapshot"],
+                                  "--run", "1", "--id", "3", "--budget", "1024"], capture_output=True)
+        self.assertEqual(json.loads(verbose.stdout)["coverage"], "truncated")
+        delivery, spent = cite(q)
+        self.assertLessEqual(spent, 1024)
+        citations, _ = wire.decode_delivery(delivery)
+        self.assertEqual([c[0] for c in json.loads(citations)["citations"]], q["ids"])
+        # A genuinely oversized exchange still fails on the transfer cap.
+        with self.assertRaisesRegex(ValueError, "budget"):
+            cite(journal(400))
+
+    def test_citation_gaps(self):
+        db = self.root / "separated.db"
+        source = self.root / "separated.ndjson"
+        records = (ROOT / "examples/traces/child.ndjson").read_bytes().splitlines(True)
+        skipped = wire.encode(dict(type="response_item", payload=dict(
+            type="function_call", call_id="other", name="test"))) + b"\n"
+        source.write_bytes(records[0]+records[1]+skipped+records[2]+records[3])
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", source, "--db", db, "--scope", "study", "--format", "codex"]))
+        with server([ENGINE / "trace-mcp", db, "study"]) as p:
+            pin = info["source_sha256"]
+            q = dict(snapshot=pin,scope="study",run=1,ids=[1,3,4,5],anchor=3,budget=4096)
+            full = p.call("trace_window",run=1,id=3,snapshot=pin,budget=4096)["structuredContent"]
+            reply = p.rpc("tools/call",dict(name="trace_cite",arguments=wire.arguments(q)))
+            data = wire.unpack(reply["structuredContent"]["v1"])
+            self.assertEqual(data, {k:full[k] for k in data})
+            self.assertEqual([m[0] for m in data["members"]], [2,4,5])
+            missing = dict(q,ids=[2],anchor=2)
+            p.rpc("tools/call",dict(name="trace_cite",arguments=wire.arguments(missing)),fail=True)
+
     def test_agent_investigation(self):
         db = self.root / "agents.db"
         cli = [STORE, "ingest", "--db", db, "--scope", "demo", "--format"]
@@ -343,7 +526,7 @@ class Stdio(unittest.TestCase):
                 p.schemas[tool["name"]] = tool["outputSchema"]
             self.assertEqual(
                 set(p.schemas),
-                {"trace_describe", "trace_query", "trace_fetch", "trace_window", "trace_report"},
+                {"trace_describe", "trace_query", "trace_fetch", "trace_window", "trace_cite", "trace_report"},
             )
             info = p.call("trace_describe")["structuredContent"]
             self.assertEqual((info["runs"], info["events"]), (2, 7))

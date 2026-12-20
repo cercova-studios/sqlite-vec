@@ -216,8 +216,12 @@ and digests. Only the writer imports new records. The CLI and
 `WindowReader` checks the requested snapshot and linked records before
 returning an evidence window or direct citations. Event IDs are local to
 a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
-the request and final citations against one budget. A separate MCP exchange
-adds framing and may require another copy of the citations. See the
+the request and final citations against one budget. The optional MCP
+`trace_cite` tool projects only complete checked windows. It accounts for
+the request and delivery plus both stdio frames. Client boundaries use
+compact JSON in v1 or length-prefixed binary in v2. Both retain every
+observation. V2 also checks the ordered IDs on the server. The client must
+count its actual bytes and verify the ordered IDs before delivery. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
 
 `trace_store::diagnostics::inspect` reads one pinned JSONL prefix directly.
