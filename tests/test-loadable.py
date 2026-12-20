@@ -1,5 +1,6 @@
 # ruff: noqa: E731
 
+import os
 import re
 from typing import List
 import sqlite3
@@ -127,6 +128,21 @@ FUNCTIONS = [
     "vec_type",
     "vec_version",
 ]
+
+# Declare the intended build independently of the loaded function inventory.
+EXPECT_REDUCE = os.environ.get("SQLITE_VEC_TEST_REDUCE") == "1"
+if EXPECT_REDUCE:
+    FUNCTIONS = sorted([*FUNCTIONS, "vec_reduce_pairs"])
+
+
+def test_vec_reduce_pairs():
+    query = "select vec_reduce_pairs(7,0,3,12,1,1)"
+    if EXPECT_REDUCE:
+        assert _one(query) == "[[7,0,3,12]]"
+    else:
+        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+            _one(query)
+
 
 def test_graph_witness():
     db = sqlite3.connect(":memory:")

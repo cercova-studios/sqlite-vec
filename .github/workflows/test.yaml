@@ -54,6 +54,26 @@ jobs:
           path: dist/*
           retention-days: 7
 
+  reduce-pairs:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: extractions/setup-just@v4
+        with:
+          just-version: '1.59.0'
+      - uses: astral-sh/setup-uv@v10.3.3
+      - run: sudo locale-gen fr_FR.UTF-8
+      - run: ./scripts/vendor.sh
+      - run: uv sync --directory tests
+      # Keep different compiler flags in separate build directories.
+      - run: just prefix=default loadable
+      - run: CFLAGS=-DSQLITE_VEC_ENABLE_REDUCE=0 just prefix=zero loadable
+      - run: CFLAGS=-DSQLITE_VEC_ENABLE_REDUCE=1 SQLITE_VEC_TEST_REDUCE=1 just test-loadable
+      - run: uv run --managed-python --project tests python tests/reduce_pairs.py dist/vec0.so default/vec0.so zero/vec0.so
+
   search-lab:
     name: search-lab (${{ matrix.runner }})
     strategy:

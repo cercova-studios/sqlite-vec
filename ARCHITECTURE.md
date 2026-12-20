@@ -688,3 +688,38 @@ hook and roll back any surviving read transaction before releasing the serialize
 connection. CLI remains sequential JSONL with the same result/error envelopes;
 its process can be stopped by the host. Legacy BFS native loops do not poll for
 cancellation and may delay a cancelled legacy traversal until they return.
+
+## Optional pair reduction
+
+Build into a fresh output directory with
+`CFLAGS=-DSQLITE_VEC_ENABLE_REDUCE=1 python3 scripts/build_native.py --prefix pairs loadable`.
+The build cache tracks source timestamps. Use separate prefixes for different flags.
+Omitting the flag or setting it to zero disables the direct-only SQLite
+aggregate in `sqlite-vec-reduce.c`.
+
+```sql
+SELECT vec_reduce_pairs(id, month_key, rate_key, cost, 12, 5)
+FROM candidates WHERE available_at <= :cutoff;
+```
+
+Supply unique integer IDs and integer keys. The caller enforces ID uniqueness.
+The left key must be in [0, groups). Keep groups (1–4096) and k (1–64)
+constant within an aggregate. Cost must be a nonnegative signed 64-bit integer
+or an exactly integral REAL in the same range. Choose an exact scale before
+calling the function. Invalid arguments raise a query error.
+
+The result is JSON text containing rows [id, left, right, cost] ordered by
+left key, cost and ID. Empty input yields []. Each left key retains the cheapest
+row per right key and at most k distinct right keys. The query reads every
+eligible row. State holds groups × k triples and one count byte per group,
+plus aggregate and output overhead.
+
+The caller still solves the minimum additive cost matching for up to k picks
+with distinct left and right keys. At most k−1 other picks can occupy the k
+retained right keys. Extra constraints such as time spacing invalidate this
+argument. Pass all eligible rows to the full solver for those queries.
+
+Run `python3 tests/reduce_pairs.py ENABLED_LIBRARY DEFAULT_LIBRARY ZERO_LIBRARY`
+with extension loading available to check all three builds.
+For the loadable pytest suite, set `SQLITE_VEC_TEST_REDUCE=1` only when
+testing the enabled library in dist. The suite checks the exact function list.
