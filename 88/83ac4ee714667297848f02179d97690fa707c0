@@ -1,0 +1,33 @@
+tests/test-ivf.py
+  s_4d3c8447b34941::t_4debceabde4cff 261-278
+bindings/rust/sqlite-vec.c
+  s_99e223ed516d15::t_dc38e65d66372a 9628,9630-9631
+sqlite-vec-ivf.c
+  s_99e223ed516d15::t_dc38e65d66372a 1189,1191-1192
+ARCHITECTURE.md
+  s_4d3c8447b34941::t_c93d3537c100a7 509-513
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8883ac4ee714667297848f02179d97690fa707c0",
+  "prompts": {},
+  "sessions": {
+    "s_4d3c8447b34941": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_99e223ed516d15": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
