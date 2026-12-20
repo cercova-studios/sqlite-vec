@@ -728,3 +728,33 @@ Run `python3 tests/reduce_pairs.py ENABLED_LIBRARY DEFAULT_LIBRARY ZERO_LIBRARY`
 with extension loading available to check all three builds.
 For the loadable pytest suite, set `SQLITE_VEC_TEST_REDUCE=1` only when
 testing the enabled library in dist. The suite checks the exact function list.
+
+## Optional strict nearest neighbors
+
+Build in a fresh directory with
+`CFLAGS=-DSQLITE_VEC_ENABLE_STRICT=1 just prefix=strict loadable`.
+Omitting the flag or setting it to zero disables `vec_strict_knn`.
+For the loadable pytest suite, set `SQLITE_VEC_TEST_STRICT=1` only when the
+library in dist has this aggregate enabled.
+
+```sql
+SELECT vec_strict_knn(id, embedding, :query, 5)
+FROM candidates WHERE available_at <= :cutoff;
+```
+
+Supply every eligible row exactly once with a unique signed 64-bit integer ID.
+Use a primary key and a filter such as EXISTS when a join could duplicate IDs.
+The direct-only aggregate in `sqlite-vec-strict.c` scans all supplied rows.
+It does not deduplicate IDs, check availability or query a vector index.
+
+Use equal-width float32 BLOBs of 1–256 integer-valued coordinates in
+[−1048576, 1048576]. A visible non-float32 subtype raises an error. SQLite
+can discard subtypes during storage or query evaluation, so validate the
+encoding before storing or passing untagged bytes. Keep the query bytes
+and integer k (1–64) constant within each group. Validate both before
+execution if the group could be empty. With no rows, SQLite skips argument
+checks and the aggregate returns `[]`.
+
+The result is JSON text with up to k pairs `[id, squared_distance]`, sorted
+by exact squared L2 distance and then ascending ID, including cutoff ties.
+The maximum sum is 2^50. Use a JSON reader that preserves signed 64-bit IDs.
