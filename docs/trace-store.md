@@ -679,3 +679,93 @@ messages and tool schemas independently, use a test environment with
 `jsonschema` 4 and set `MCP_SCHEMA` to a local copy of the
 [official 2026-07-28 schema](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.json).
 Use `ENGINE_BIN` to override the debug binary directory.
+
+## Resume a Rust investigation after a crash
+
+Use `trace_store::checkpoint::Checkpoint` for a **fixed sequence of local
+reads**. The Rust host owns a separate private SQLite file per job. It can
+restart without holding the source database open between steps. CLI and MCP
+clients retain their existing read-only interfaces for investigations.
+
+Build the plan once. Use the scope and `source_sha256` from the agent store
+and a fresh nonce for each independent job. For example, to investigate a
+known event and inspect its linked records, construct these JSON bytes in Rust.
+
+```rust
+let input = serde_json::to_vec(&serde_json::json!({
+    "nonce": job_nonce,
+    "scope": scope,
+    "snapshot": source_sha256,
+    "budget": 4096,
+    "steps": [
+        {"name":"window","args":{"run":run,"id":anchor,"budget":4096}},
+        {"name":"fetch","args":{"run":run,"id":anchor}}
+    ]
+}))?;
+let id = Checkpoint::id(&input);
+```
+
+1. Save the ID and checkpoint path in trusted job metadata before calling
+   `Checkpoint::create(path, source, scope, &input)`. Use a new file in a
+   private directory. The file contains query text, parameters and evidence.
+2. On restart call `Checkpoint::resume(path, source, scope, &id)`. Read
+   `job.progress()?`. While `ready` is false, call
+   `job.advance(progress.completed)?` and use the returned progress.
+   A stale position fails. Reload progress after another worker wins.
+3. If ready and unacknowledged, call `job.pending()?`. The library reruns
+   committed reads to check their results against the pinned source. Use
+   deterministic queries with a stable order. On a changed snapshot or
+   evidence mismatch, inspect the source and start a separate investigation.
+4. Deduplicate by job ID at the destination. After durable acceptance call
+   `job.acknowledge(&body)?`. A crash between receipt and acknowledgement
+   can deliver the same bytes again. Keep the file and ID through recovery.
+
+Plans accept 1–32 steps, a 1–128 byte nonce and a 1,024–16,384 byte budget.
+Use first-page `query`, named `window` or `fetch` requests. The budget covers
+the exact plan bytes and one JSON answer. Progress and resume are local
+calls. Account separately for any network traffic, retries or duplicate
+delivery. The results array follows execution order and shares the envelope's
+scope, version and source hash.
+
+A step that cannot fit stops the job with `coverage: "budget"` and keeps
+the preceding results. Missing fetches, incomplete windows and truncated
+queries keep coverage incomplete through later successful reads. Complete
+coverage applies only to the specified reads. It cannot establish absence
+outside the query or prove recovery. Recovery stays unknown.
+
+Recovery starts after creation commits. If creation was interrupted, first
+try to resume with the saved ID. Preserve an unreadable file for diagnosis.
+Use a fresh path only after confirming no job was committed. Protect the
+file against replacement and rollback. Its checksum detects accidental
+damage and does not authenticate a hostile file.
+
+### Check known failures before reading optional context
+
+Set `"policy":"linked_failures"` in the plan to check every named window
+before running queries or fetches. Use a distinct `(run, id)` per window.
+Choose the failed result or completion as the anchor. A call ID alone cannot
+establish that the call failed. For example, this plan checks both targets
+before fetching context.
+
+```rust
+let input = serde_json::to_vec(&serde_json::json!({
+    "nonce": job_nonce, "scope": scope, "snapshot": source_sha256,
+    "budget": 4096, "policy": "linked_failures",
+    "steps": [
+        {"name":"fetch","args":{"run":run,"id":context_id}},
+        {"name":"window","args":{"run":run,"id":first_result,"budget":4096}},
+        {"name":"window","args":{"run":run,"id":second_result,"budget":4096}}
+    ]
+}))?;
+```
+
+Windows keep their relative order. Each must pass the existing link checks,
+have complete coverage and show an error on the anchor itself. If all pass,
+the job returns `satisfied: true` and skips the remaining context. Skipping
+context leaves overall coverage incomplete. Otherwise the job returns
+`satisfied: false` and reads context in its original order until the plan
+ends or the byte cap stops it. A guard error still fails the read.
+The delivery check reruns committed steps, including after a restart.
+
+Omit the policy or use `"ordered"` when every step is required. Ordered
+plans retain their original output without a `satisfied` field.

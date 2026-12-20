@@ -13,6 +13,7 @@ mod native;
 mod query;
 mod query_report;
 pub use query_report::query_report;
+pub mod checkpoint;
 mod citations;
 pub mod diagnostics;
 mod record_index;
@@ -35,7 +36,7 @@ use std::{
 pub use store::{Error, MAX_OUTPUT, MAX_ROWS, MAX_SQL, Result, VERSION};
 use store::{check_scope, open};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(
     tag = "name",
     content = "args",
