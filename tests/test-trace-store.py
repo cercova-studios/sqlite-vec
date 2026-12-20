@@ -194,6 +194,40 @@ class TraceStore(unittest.TestCase):
         self.assertEqual(full["linked_ids"], [33, 34])
         self.assertEqual([len(m[4]) for m in full["members"]], [33, 1])
 
+    def test_window_refuses_unwitnessed_chain_and_oversized_anchor(self):
+        # A Codex file change has no independent completion witness, so its
+        # well-formed chain is unsupported rather than inconsistent.
+        rows = [dict(type="session_meta", payload=dict(id="session")),
+                dict(type="response_item", payload=dict(type="function_call", call_id="f", name="apply_patch")),
+                dict(type="event_msg", payload=dict(type="item_completed",
+                     item=dict(type="FileChange", id="f", status="completed"))),
+                dict(type="response_item", payload=dict(type="function_call_output", call_id="f"))]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        pin = self.invoke("ingest", self.source, "--format", "codex")["source_sha256"]
+        anchors = self.query("SELECT id FROM events WHERE kind IN ('call','result') ORDER BY id")["rows"]
+        self.assertEqual(len(anchors), 2)
+        for (anchor,) in anchors:
+            failure = self.invoke("window", "--snapshot", pin, "--run", "1", "--id", str(anchor),
+                                  "--budget", "4096", code=1)
+            self.assertEqual(failure["error"], "unsupported_evidence")
+
+        # When only the anchor's own record remains over budget, fail instead
+        # of returning a window without its anchor.
+        self.db = self.db.with_name("wide.db")
+        calls = [dict(type="tool_use", id=str(i), name="Read") for i in range(120)]
+        result = dict(type="tool_result", tool_use_id="0")
+        rows = [dict(sessionId="s", type="assistant", message=dict(content=calls)),
+                dict(sessionId="s", type="user", message=dict(content=[result]))]
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        pin = self.invoke("ingest", self.source, "--format", "claude-code")["source_sha256"]
+        (anchor,), = self.query("SELECT min(id) FROM events WHERE kind='call'")["rows"]
+        for extra in ([], ["--compact"]):
+            failure = self.invoke("window", "--snapshot", pin, "--run", "1", "--id", str(anchor),
+                                  "--budget", "1024", *extra, code=1)
+            self.assertEqual(failure["error"], "result_too_large")
+        full = self.invoke("window", "--snapshot", pin, "--run", "1", "--id", str(anchor), "--budget", "16384")
+        self.assertEqual(full["coverage"], "complete")
+
     def test_nested_commands_require_independent_matching_evidence(self):
         meta = dict(type="session_meta", payload=dict(id="session"))
         turn = dict(internal_chat_message_metadata_passthrough={"turn_id":"turn"})

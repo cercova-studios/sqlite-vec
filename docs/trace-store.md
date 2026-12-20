@@ -69,7 +69,9 @@ demo window --snapshot "$pin" --run "$(echo "$row" | jq '.[1]')" \
 The `linked-records-v1` policy requires a pinned `agent-traces/v4` store.
 It accepts a call, result, linked MCP completion or marked child completion.
 The reader rechecks the session manifest, link witnesses and citation ranges
-in one transaction. Ambiguous links return `invalid_evidence`. On
+in one transaction. Ambiguous links return `invalid_evidence`. A Codex file
+change has no independent completion witness, so its chain returns
+`unsupported_evidence`; use `fetch` or `query` instead. On
 `stale_snapshot`, repeat discovery and select the anchor again.
 
 Each member contains `[line, offset, size, digest, observations]` in source
@@ -80,9 +82,11 @@ Count each cited range once using `source_bytes`.
 
 By default, the budget covers 1,024 to 16,384 bytes of compact UTF-8 JSON,
 excluding framing, request bytes and the MCP text copy. The reader drops whole records,
-keeping the anchor last for removal. Check `omitted` for
+starting with the last record that does not contain the anchor. It never drops
+the anchor's record: if that record alone exceeds the budget, the window returns
+`result_too_large`. Check `omitted` for
 `[line, offset, size, reason]`. A truncated window withholds the chain and
-parent outcome. More than 512 selected observations returns `result_too_large`.
+parent outcome. More than 512 selected observations also returns `result_too_large`.
 Missing results yield `missing` coverage. Even `complete` evidence can leave
 the parent outcome unknown. Child failure alone says nothing about parent
 success. Neither adapter records explicit corrective links, so recovery stays

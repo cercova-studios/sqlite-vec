@@ -57,6 +57,14 @@ fn direct(db: &Connection, run: i64, id: i64, harness: &str) -> Result<Chain> {
     while let Some(row) = rows.next()? {
         ids.push(row.get(0)?);
         let kind: String = row.get(1)?;
+        // File changes have no independent completion witness (unlike MCP's
+        // signature and turn keys), so a well-formed chain is unsupported.
+        if kind == "file_completion" {
+            return Err(Error::new(
+                "unsupported_evidence",
+                "No verified link policy covers file changes. Use fetch or query",
+            ));
+        }
         if let Some(status) = row.get::<_, Option<String>>(2)?
             && (!matches!(
                 (harness, kind.as_str()),
@@ -348,13 +356,11 @@ fn pack(
                 Ok(packet)
             };
         }
-        if members.is_empty() {
-            return Err(Error::new("result_too_large", "Increase the window budget"));
-        }
+        // Never evict the anchor's own record: a window without it is empty.
         let index = members
             .iter()
             .rposition(|m| !m.4.iter().any(|o| o.0 == id))
-            .unwrap_or(0);
+            .ok_or_else(|| Error::new("result_too_large", "Increase the window budget"))?;
         let (line, off, size, _, _) = members.remove(index);
         omitted.push((line, off, size, "budget"));
         omitted.sort_unstable();
