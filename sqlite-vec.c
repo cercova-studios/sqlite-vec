@@ -12469,6 +12469,10 @@ static sqlite3_module vec0Module = {
 
 #include "sqlite-vec-batch.c"
 
+#if defined(SQLITE_VEC_ENABLE_REDUCE) && SQLITE_VEC_ENABLE_REDUCE
+#include "sqlite-vec-reduce.c"
+#endif
+
 SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
                                     const sqlite3_api_routines *pApi) {
 #ifndef SQLITE_CORE
@@ -12479,6 +12483,13 @@ SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
   int rc = SQLITE_OK;
 
 #define DEFAULT_FLAGS (SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC)
+
+#if defined(SQLITE_VEC_ENABLE_REDUCE) && SQLITE_VEC_ENABLE_REDUCE
+  rc = sqlite3_create_function_v2(db, "vec_reduce_pairs", 6,
+                                  SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, NULL,
+                                  vecPairsStep, vecPairsFinal, NULL);
+  if (rc != SQLITE_OK) return rc;
+#endif
 
   rc = sqlite3_create_function_v2(db, "vec_version", 0, DEFAULT_FLAGS,
                                   SQLITE_VEC_VERSION, _static_text_func, NULL,
