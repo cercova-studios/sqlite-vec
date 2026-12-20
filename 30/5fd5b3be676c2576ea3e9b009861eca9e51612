@@ -1,0 +1,53 @@
+sqlite-vec-reduce.c
+  s_4d3c8447b34941::t_a3631a416b21bf 1-111
+ARCHITECTURE.md
+  s_4d3c8447b34941::t_3f96dc02484e00 695,697-698,722-723
+  s_4d3c8447b34941::t_a3631a416b21bf 691-694,696,699-721,724-725
+tests/reduce_pairs.py
+  s_4d3c8447b34941::t_3f96dc02484e00 1,61-62
+  s_4d3c8447b34941::t_a3631a416b21bf 2-60,63-92
+bindings/rust/sqlite-vec.c
+  s_99e223ed516d15::t_2af96da6df5ede 20830-20952,20964-20969
+  s_4d3c8447b34941::t_561c746b0fbb58 20970
+sqlite-vec.c
+  s_4d3c8447b34941::t_3f96dc02484e00 12472,12487
+  s_4d3c8447b34941::t_a3631a416b21bf 12473-12475,12488-12492
+  s_24a0ce7b3663c7::t_3bb7868d94b592 12493
+.github/workflows/test.yaml
+  s_4d3c8447b34941::t_3f96dc02484e00 57-76
+tests/test-loadable.py
+  s_4d3c8447b34941::t_a3631a416b21bf 3,132-145
+  s_4d3c8447b34941::t_a14ede88f83ae7 146
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "305fd5b3be676c2576ea3e9b009861eca9e51612",
+  "prompts": {},
+  "sessions": {
+    "s_24a0ce7b3663c7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a27196-5554-7172-bfd9-e687405112d3",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_4d3c8447b34941": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_99e223ed516d15": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
