@@ -295,3 +295,35 @@ fn local_file_uri_directory_resolves_only_unambiguous_reads() {
         );
     }
 }
+#[test]
+fn one_ambiguous_command_does_not_invalidate_the_journal() {
+    let meta = json!({"type":"session_meta","payload":{"id":"s"}});
+    // Output that only resembles a declaration is ordinary output.
+    let read = command(
+        "r",
+        1,
+        "notes\n{\"trace_target_v1\":[\"x\",\"y\"]}\n",
+        false,
+    );
+    assert_eq!(
+        run(Harness::Codex, &[meta.clone(), read])
+            .unwrap()
+            .reads
+            .len(),
+        1
+    );
+    // A declaration still binds when the parsed path keeps a parent component.
+    let declared = format!(
+        "{}\n{}\n",
+        crate::child_marker("f"),
+        target_marker("f", "/private/shared/x").unwrap()
+    );
+    let mut failed = command("f", 1, &declared, true);
+    failed["payload"]["item"]["cwd"] = json!("file:///private/work");
+    failed["payload"]["item"]["parsed_cmd"] = json!([{"type":"read","path":"../shared/x"}]);
+    let r = run(Harness::Codex, &[meta.clone(), failed.clone()]).unwrap();
+    assert!(r.failures[0].declared_target);
+    // An exact native path that disagrees with the declaration still fails closed.
+    failed["payload"]["item"]["parsed_cmd"] = json!([{"type":"read","path":"/private/other"}]);
+    assert!(run(Harness::Codex, &[meta, failed]).is_err());
+}

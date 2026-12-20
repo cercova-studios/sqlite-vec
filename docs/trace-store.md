@@ -424,6 +424,11 @@ encoded separators, dot segments, controls, queries and fragments.
 Use absolute file paths without `..` or empty components for declarations.
 When a parsed relative path contains `..` or has only a symbolic working
 directory, the reader compares the exact directory and path together.
+That spelling cannot equal an absolute declaration, so a declaration on the
+same command identifies its target. An exact parsed path that disagrees
+with the declaration rejects the journal. Output counts as a declaration
+only when its first line is a child marker; a marker for another call
+rejects the journal, and other output is read normally.
 It never consults the current filesystem or resolves symlinks.
 A declaration alone cannot verify a read or
 authenticate a command.

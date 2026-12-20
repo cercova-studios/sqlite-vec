@@ -29,10 +29,18 @@ fn declaration(item: &Value) -> Result<Option<String>> {
     else {
         return Ok(None);
     };
+    // Without a child marker first, this is ordinary output (for example a
+    // file that contains saved markers). A marker for another call fails below.
+    let Some(child) = parse_json(first.as_bytes())
+        .ok()
+        .filter(|v| v.get("trace_child_v1").is_some())
+    else {
+        return Ok(None);
+    };
     let id = field(&item["id"])?;
     let marker = parse_json(second.as_bytes())?;
     let target = field(&marker["trace_target_v1"][1])?;
-    if parse_json(first.as_bytes())? != crate::child_marker(id)
+    if child != crate::child_marker(id)
         || target.len() != 64
         || !target
             .bytes()
@@ -92,13 +100,17 @@ impl Decoder {
         {
             return Err(invalid());
         }
-        let (target, source) = target::command(a, cwd, args).unzip();
+        let native = target::command(a, cwd, args);
+        let source = native.as_ref().map(|n| n.1);
         let declared = declaration(a)?;
-        if let (Some(native), Some(marker)) = (&target, &declared)
-            && native != marker
-        {
-            return Err(invalid());
-        }
+        // An exact native path must agree with the declaration. A symbolic
+        // spelling (a `..` or non-absolute cwd) cannot be compared, so the
+        // declared absolute target identifies the call instead.
+        let target = match (native, &declared) {
+            (Some((key, _, true)), Some(marker)) if key != *marker => return Err(invalid()),
+            (Some((key, _, exact)), marker) if exact || marker.is_none() => Some(key),
+            (_, marker) => marker.clone(),
+        };
         self.add(
             &a["id"],
             Call {
@@ -113,7 +125,7 @@ impl Decoder {
                 result: Some(at),
                 start,
                 end,
-                target: target.or(declared),
+                target,
                 output: command_output(a, source),
                 failed: a["status"] == "failed",
             },

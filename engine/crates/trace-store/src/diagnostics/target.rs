@@ -119,7 +119,13 @@ fn operand(args: &[Value]) -> Option<(&str, TargetSource)> {
     Some((file, source))
 }
 
-pub(super) fn command(item: &Value, cwd: &str, args: &[Value]) -> Option<(String, TargetSource)> {
+/// The flag is true for a normalized absolute path, false for the symbolic
+/// `[cwd, path]` spelling, which can never equal a declared absolute target.
+pub(super) fn command(
+    item: &Value,
+    cwd: &str,
+    args: &[Value],
+) -> Option<(String, TargetSource, bool)> {
     let parsed = item["parsed_cmd"].as_array()?.as_slice();
     let (path, source) = match parsed {
         [one] if one["path"].is_string() => {
@@ -137,21 +143,24 @@ pub(super) fn command(item: &Value, cwd: &str, args: &[Value]) -> Option<(String
     if !path.starts_with('/') && cwd.starts_with("file:") {
         let directory = local_directory(cwd)?;
         if !path.split('/').any(|part| part == "..") {
-            return Some((path_key(&directory, path)?, source));
+            return Some((path_key(&directory, path)?, source, true));
         }
     }
     // Older journals can use a symbolic cwd or a parent component. Preserve
     // exact parsed spellings within that cwd, without claiming an absolute match.
-    let key = match path_key(cwd, path) {
-        Some(key) => key,
+    let (key, exact) = match path_key(cwd, path) {
+        Some(key) => (key, true),
         None if matches!(source, TargetSource::ParsedRead | TargetSource::ParsedPath)
             && !path.is_empty() =>
         {
-            hash(serde_json::json!([cwd, path]).to_string().as_bytes())
+            (
+                hash(serde_json::json!([cwd, path]).to_string().as_bytes()),
+                false,
+            )
         }
         None => return None,
     };
-    Some((key, source))
+    Some((key, source, exact))
 }
 
 #[test]
