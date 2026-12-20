@@ -124,6 +124,14 @@ class TraceStore(unittest.TestCase):
         env = {**os.environ, "CODEX_TOOL_CALL_ID":"child"}
         marker = subprocess.check_output(cmd, env=env, text=True)
         self.assertEqual(json.loads(marker), {"trace_child_v1": hashlib.sha256(b"child").hexdigest()})
+        declared = subprocess.check_output(cmd + ["--target", "/demo"], env=env, text=True)
+        first, second = declared.splitlines()
+        self.assertEqual(first + "\n", marker)
+        self.assertEqual(json.loads(second), {"trace_target_v1": [
+            hashlib.sha256(b"child").hexdigest(), hashlib.sha256(b"/demo").hexdigest()]})
+        invalid = subprocess.run(cmd + ["--target", "relative"], env=env, capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(json.loads(invalid.stdout)["error"], "invalid_input")
         env.pop("CODEX_TOOL_CALL_ID")
         absent = subprocess.run(cmd, env=env, capture_output=True, text=True)
         self.assertEqual(absent.returncode, 1)

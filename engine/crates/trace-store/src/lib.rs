@@ -14,6 +14,7 @@ mod query;
 mod query_report;
 pub use query_report::query_report;
 mod citations;
+pub mod diagnostics;
 mod record_index;
 mod report;
 mod store;

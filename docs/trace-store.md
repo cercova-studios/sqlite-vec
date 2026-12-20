@@ -247,6 +247,64 @@ with an error. A malformed complete record or changed committed prefix stops
 the writer and rolls back the batch. After a snapshot advances, describe
 again and restart the investigation with the new pin.
 
+### Inspect diagnostic evidence before a repeat
+
+Use the local Rust API on a pinned Codex or Claude Code journal. Supply
+the complete bytes through a newline and the SHA-256 recorded for that
+prefix. Keep the source and report private.
+
+```rust
+let report = trace_store::diagnostics::inspect(harness, &prefix, &expected_sha256)?;
+for failure in &report.failures {
+    for read in &report.reads {
+        if failure.related_reads.contains(&read.result) {
+            println!("{:?} at line {}", read.comparison, read.result.line);
+        }
+    }
+}
+```
+
+Each report covers one session, up to 64 MiB and 4,096 tool calls.
+Oversized inputs fail. Pin a shorter complete prefix to move the cutoff.
+Citations identify the record by line, byte offset, size and digest.
+Claude Code citations also identify the zero-based content block.
+Reports omit paths, commands and output text. The reader examines the
+original journal in memory and leaves the SQLite store unchanged.
+
+Codex matches the command, working directory, source and thread of
+completed commands. Both source order and execution timestamps must
+place the diagnostic between the failure and the next attempt.
+Claude Code matches the tool name and typed input on the same ancestry
+branch. Both harnesses require a successful read of the same target.
+The reader requires successful, nonempty output. For Claude Code, a
+`Read` result must match the file state. For Codex, inspect `target_source`
+on the failure and the read to see how the reader identified the file.
+
+| Source | What it establishes |
+|---|---|
+| `declared` | The caller supplied a target bound to the Codex child ID. |
+| `parsed_read`, `parsed_path` | Codex supplied one parsed path. Only a read can supply diagnostic output. |
+| `literal_read` | The unparsed command is a single literal `cat FILE` or `rtk read FILE`. |
+| `script_operand` | A simple Python or Node invocation names a script. This identifies the entry point only. |
+| `claude_file` | The Claude Code input supplies a file path. |
+
+The fallback accepts a narrow set of literal operands. It never executes
+shell text. Compound commands, shell expansion and multiple operands
+require other evidence. A null source means the target is unknown.
+An observed output change can reflect formatting or truncation. It
+does not prove the underlying file changed.
+
+`EvidenceObserved` means a qualifying read occurred. Inspect its comparison
+before drawing conclusions. `FirstObserved` applies only to visible reads.
+`Repeated` means the same output appeared earlier on that target.
+`Changed` requires different output for the same request. `DifferentRequest`
+leaves the cause of an output difference unresolved. A matching output
+takes precedence over a matching request, then the latest completion wins.
+
+Other statuses explain missing or conflicting targets, ambiguous repeats,
+or a lack of verified reads or repeats. These leave novelty unknown.
+Repetition alone cannot establish retry intent, learning or recovery.
+
 ### Capture nested Codex commands
 
 In a Codex `functions.exec` cell, run `trace-store boundary` as the
@@ -268,6 +326,25 @@ Return one structured receipt per finished command in the same cell.
 For parallel commands, keep each result with its own marker. The helper
 adds a line to stdout, so strip it before parsing command output.
 It does not install a hook or change shell permissions.
+
+For a command whose target the harness cannot parse, use
+`trace-store boundary --target /absolute/path` at the same position.
+It preserves the child marker and adds a second JSON line with hashes
+of the child ID and declared path. Strip both lines before parsing output.
+The helper never opens the target. The path can still appear in the
+shell command recorded by the host. Use the same command for the repeat.
+The reader resolves a relative read against its recorded absolute working
+directory and ignores `.` components in the operand. For example, a
+declaration of `/work/src/lib.rs` matches `cat ./src/lib.rs` from `/work`
+or `file:///work`. A local file URI must have an empty authority. The
+reader decodes each directory segment once and rejects malformed escapes,
+encoded separators, dot segments, controls, queries and fragments.
+Use absolute file paths without `..` or empty components for declarations.
+When a parsed relative path contains `..` or has only a symbolic working
+directory, the reader compares the exact directory and path together.
+It never consults the current filesystem or resolves symlinks.
+A declaration alone cannot verify a read or
+authenticate a command.
 
 Import the journal into a v4 store. Run the `nested_calls` query from
 `describe` or `trace_describe`. The [linker](../engine/crates/trace-store/src/link_nested.sql)
