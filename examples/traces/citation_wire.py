@@ -7,6 +7,7 @@ from io import BytesIO
 
 KINDS = "call result command command_completion mcp_completion model start tool_interruption".split()
 STATES = ["unknown", "ok", "error"]
+LINKED = 32  # must match trace_store::LINKED
 
 
 _encode = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
@@ -107,11 +108,11 @@ def observations(stream, ident, linked):
     while True:
         tag, = stream.read(1)
         code = tag & 63
-        if code >= 48:
+        kind, status = divmod(code & (LINKED - 1), 3)
+        if kind >= len(KINDS):
             raise ValueError("Unknown observation")
-        if code >= 24:
+        if code & LINKED:
             linked.append(ident)
-        kind, status = divmod(code % 24, 3)
         exit_code = None
         if tag & 64:
             n = number(stream)

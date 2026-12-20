@@ -4,6 +4,9 @@ use super::invalid;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use rmcp::{ErrorData, model::JsonObject};
 use serde_json::{Value, json};
+use trace_store::{KINDS, LINKED, STATES};
+// Bits 6 and 7 carry the exit flag and record end, so codes must fit in six bits.
+const _: () = assert!(LINKED * 2 <= 64);
 
 fn malformed() -> ErrorData {
     invalid("Use a canonical citation request for the configured scope")
@@ -111,17 +114,6 @@ fn code(value: &str, values: &[&str]) -> Result<u8, ErrorData> {
         .map(|i| i as u8)
         .ok_or_else(malformed)
 }
-const STATES: &[&str] = &["unknown", "ok", "error"];
-const KINDS: &[&str] = &[
-    "call",
-    "result",
-    "command",
-    "command_completion",
-    "mcp_completion",
-    "model",
-    "start",
-    "tool_interruption",
-];
 
 type Record = (
     u64,
@@ -173,7 +165,7 @@ pub(super) fn pack(mut p: Value, request: Request) -> Result<(Value, usize), Err
             }
             let mut tag = code(kind, KINDS)? * 3 + code(state, STATES)?;
             if linked.iter().any(|x| x == id) {
-                tag += 24;
+                tag += LINKED as u8;
             }
             if i + 1 == events.len() {
                 tag |= 128;
