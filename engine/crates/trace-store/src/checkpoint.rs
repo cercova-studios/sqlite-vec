@@ -142,7 +142,24 @@ struct State {
     results: Vec<Value>,
     exhausted: bool,
     acknowledged: bool,
+    /// A step that fails the same way on every retry against the pinned snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<Value>,
 }
+
+// Errors a pinned, validated source reproduces on every retry. Unlisted codes
+// (busy, locked, interrupted, changed source) roll back and can be retried.
+const PERMANENT: &[&str] = &[
+    "invalid_input",
+    "invalid_cursor",
+    "invalid_evidence",
+    "unsupported_evidence",
+    "result_too_large",
+    "sqlite_error",
+    "SQLITE_ERROR",
+    "SQLITE_AUTH",
+    "SQLITE_TOOBIG",
+];
 
 // Only called on the named results of checked windows. Another observation
 // sharing the same journal record cannot establish the anchor's outcome.
@@ -192,7 +209,10 @@ impl State {
     }
 
     fn ready(&self, p: &Plan) -> bool {
-        self.exhausted || self.results.len() == p.steps.len() || self.satisfied(p)
+        self.exhausted
+            || self.failed.is_some()
+            || self.results.len() == p.steps.len()
+            || self.satisfied(p)
     }
 
     fn body(&self, p: &Plan) -> Vec<u8> {
@@ -216,6 +236,9 @@ impl State {
             "recovery": "unknown",
             "results": self.results
         });
+        if let Some(failed) = &self.failed {
+            answer["failed"] = failed.clone();
+        }
         if p.policy == Policy::LinkedFailures {
             answer["satisfied"] = json!(self.satisfied(p));
         }
@@ -371,9 +394,18 @@ impl Checkpoint {
             ));
         }
         self.plan.validate_source(&self.source)?;
-        state.results.push(self.plan.run(&self.source, expected)?);
+        match self.plan.run(&self.source, expected) {
+            Ok(result) => state.results.push(result),
+            // End the job instead of retrying it forever. Earlier results stay deliverable.
+            Err(e) if PERMANENT.contains(&e.code) => {
+                state.failed = Some(json!({"step": expected, "error": e.json()}));
+            }
+            Err(e) => return Err(e),
+        }
         if self.input_bytes + state.body(&self.plan).len() > self.plan.budget {
-            state.results.pop();
+            if state.failed.take().is_none() {
+                state.results.pop();
+            }
             state.exhausted = true;
         }
         state.save(&tx, &self.id)?;

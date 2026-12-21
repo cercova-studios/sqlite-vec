@@ -717,6 +717,8 @@ let id = Checkpoint::id(&input);
    `job.progress()?`. While `ready` is false, call
    `job.advance(progress.completed)?` and use the returned progress.
    A stale position fails. Reload progress after another worker wins.
+   Other errors, such as a busy or changed source, leave the position
+   unchanged. Retry after the cause clears.
 3. If ready and unacknowledged, call `job.pending()?`. The library reruns
    committed reads to check their results against the pinned source. Use
    deterministic queries with a stable order. On a changed snapshot or
@@ -733,7 +735,12 @@ delivery. The results array follows execution order and shares the envelope's
 scope, version and source hash.
 
 A step that cannot fit stops the job with `coverage: "budget"` and keeps
-the preceding results. Missing fetches, incomplete windows and truncated
+the preceding results. A step that the pinned source rejects on every try
+also stops the job and keeps the preceding results. Examples are an invalid
+request, SQL the guard refuses, unsupported evidence and an anchor too large
+for its window. The answer then has `failed: {"step": N, "error": {...}}`,
+where `N` is the position in execution order, and coverage stays incomplete.
+Fix the plan and start a separate investigation. Missing fetches, incomplete windows and truncated
 queries keep coverage incomplete through later successful reads. Complete
 coverage applies only to the specified reads. It cannot establish absence
 outside the query or prove recovery. Recovery stays unknown.
@@ -769,7 +776,8 @@ have complete coverage and show an error on the anchor itself. If all pass,
 the job returns `satisfied: true` and skips the remaining context. Skipping
 context leaves overall coverage incomplete. Otherwise the job returns
 `satisfied: false` and reads context in its original order until the plan
-ends or the byte cap stops it. A guard error still fails the read.
+ends or the byte cap stops it. A window that the guards reject ends the job
+with `failed` and `satisfied: false`.
 The delivery check reruns committed steps, including after a restart.
 
 Omit the policy or use `"ordered"` when every step is required. Ordered

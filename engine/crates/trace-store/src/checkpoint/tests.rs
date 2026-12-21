@@ -426,3 +426,27 @@ fn incomplete_evidence_never_satisfies_a_goal() {
         assert!(!failed_anchor(packet));
     }
 }
+
+#[test]
+fn a_permanent_step_error_ends_the_job_and_keeps_earlier_results() {
+    let f = Fixture::new(
+        json!([window(), {"name":"query","args":{"sql":"SELECT * FROM sqlite_master"}}, window()]),
+        8192,
+    );
+    let mut job = f.start();
+    assert_eq!(job.advance(0).unwrap().completed, 1);
+    let progress = job.advance(1).unwrap();
+    assert!(progress.ready && progress.completed == 1);
+    let mut reopened = f.open();
+    assert_eq!(reopened.progress().unwrap(), progress);
+    assert_eq!(reopened.advance(1).unwrap_err().code, "stale_checkpoint");
+    let bytes = reopened.pending().unwrap();
+    assert_eq!(progress.bytes, f.input.len() + bytes.len());
+    let v = parse_json(&bytes).unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), 1);
+    assert_eq!(v["failed"]["step"], 1);
+    assert_eq!(v["failed"]["error"]["error"], "SQLITE_AUTH");
+    assert_eq!(v["coverage"], "incomplete");
+    reopened.acknowledge(&bytes).unwrap();
+    assert!(f.open().progress().unwrap().acknowledged);
+}

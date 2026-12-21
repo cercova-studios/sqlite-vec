@@ -243,7 +243,9 @@ supplies the scope and retains the SHA-256 ID of the original plan bytes.
 Each advance takes an immediate transaction on that file, checks the
 committed position and uses the existing pinned read path. The stored
 prefix determines progress and byte consumption. Answer delivery rechecks
-the source and preserves incomplete coverage. A separate acknowledgement
+the source and preserves incomplete coverage. A step error that the pinned
+source reproduces ends the job with a recorded `failed` step; other errors
+roll back and can be retried. A separate acknowledgement
 allows at-least-once delivery across process exits. See the
 [restart contract](docs/trace-store.md#resume-a-rust-investigation-after-a-crash).
 
