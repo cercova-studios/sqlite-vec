@@ -1,0 +1,25 @@
+engine/crates/trace-store/src/checkpoint.rs
+  s_bdd8b82aec38ce::t_e6de632a3732c2 145-147,150-163,212-215,239-241,397-404,406-408
+engine/crates/trace-store/src/checkpoint/tests.rs
+  s_bdd8b82aec38ce::t_e6de632a3732c2 429-452
+ARCHITECTURE.md
+  s_bdd8b82aec38ce::t_2fd41b9a8e9707 246-248
+docs/trace-store.md
+  s_bdd8b82aec38ce::t_2fd41b9a8e9707 720-721,738-743,779-780
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "371267abacbbb2fd65d02734e4e2e047d85b500c",
+  "prompts": {},
+  "sessions": {
+    "s_bdd8b82aec38ce": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ed957f2c-61c0-450d-8d1c-863077caeba6",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
