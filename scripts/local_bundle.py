@@ -58,6 +58,8 @@ def build(output, profile):
         raise ValueError('local bundles currently require macOS or Linux')
     if not (REPO / 'sqlite-vec.c').is_file():
         raise ValueError('build requires the sqlite-vec source checkout; installed tools support verify')
+    if profile == 'exact-flat' and (sys.platform, platform.machine()) != ('darwin', 'arm64'):
+        raise ValueError('exact-flat requires macOS arm64')
     # Exclusive creation reserves a fresh destination; failed builds retain their log.
     output.mkdir(parents=True)
     (output / 'build.log').touch()
@@ -71,6 +73,8 @@ def build(output, profile):
             env.pop(key)
     env.update(CC='cc', AR='ar')
     native_flags = '-DSQLITE_ENABLE_FTS5'
+    if profile == 'exact-flat':
+        native_flags += ' -DSQLITE_VEC_ENABLE_EXACT_FLAT=1'
     if profile == 'ivf':
         native_flags += ' -DSQLITE_VEC_EXPERIMENTAL_IVF_ENABLE=1'
 
@@ -163,13 +167,16 @@ def build(output, profile):
         enabled = sqlite['vec_debug'].split('Build flags:', 1)[1].split()
         if ('ivf' in enabled) != (profile == 'ivf'):
             raise ValueError('built IVF capability does not match the requested profile')
+        if ('exact_flat' in enabled) != (profile == 'exact-flat'):
+            raise ValueError('built exact flat capability does not match the requested profile')
         manifest = dict(
             format='sqlite-vec-local-bundle/1', source_revision=revision, version=version,
             profile=profile, platform=dict(system=platform.system(), machine=platform.machine()),
             tools=dict(cc=capture(['cc', '--version']).splitlines()[0],
                        rustc=capture(['rustc', '-vV']), cargo=capture(['cargo', '--version'])),
             native_cflags=effective_flags, native_sqlite=sqlite, adapter_sqlite=adapter_sqlite,
-            features=dict(fts5=True, hnsw=True, ivf='ivf' in enabled, lance=False,
+            features=dict(fts5=True, hnsw=True, exact_flat='exact_flat' in enabled,
+                          ivf='ivf' in enabled, lance=False,
                           rescore='rescore' in enabled, diskann='diskann' in enabled,
                           simd=[f for f in enabled if f in ('avx', 'neon')]),
             inputs=input_hashes, artifacts=artifacts,
@@ -187,7 +194,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     create = sub.add_parser('build', help='build committed HEAD into a new directory')
     create.add_argument('--output', required=True, type=Path)
-    create.add_argument('--profile', choices=['default', 'ivf'], default='default')
+    create.add_argument('--profile', choices=['default', 'ivf', 'exact-flat'], default='default')
     check = sub.add_parser('verify', help='check installed artifact sizes and SHA256 hashes')
     check.add_argument('directory', type=Path)
     args = parser.parse_args()

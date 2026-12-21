@@ -220,8 +220,13 @@ authorizer. A scoped extension-loading guard disables further loading even when
 loading fails. One serialized connection serves both transports. MCP executes handlers on a blocking worker so the protocol loop can receive cancellation.
 
 Each operation uses one explicit read transaction. Separate calls may observe
-different commits. Search ranks eligible flat float/L2 vectors with scalar distance
-SQL for deterministic cutoff ties. Keyword eligibility uses correlated `EXISTS`
+different commits. By default, search ranks eligible flat float/L2 vectors with scalar distance
+SQL for deterministic cutoff ties. The optional top-level `exact_flat` setting
+requires the [exact flat path](#adaptive-exact-flat-retrieval) on all configured
+vector tables. The adapter validates the schema in one snapshot and rechecks its
+generation in the query transaction. A schema change requires reopening the
+adapter. Dense and hybrid requests use the native ordinals as vector branch
+ranks. Callers cannot override the strategy. Keyword eligibility uses correlated `EXISTS`
 inside the FTS branch before its candidate limit; vector eligibility retains
 `IN`. The adapter combines branch ranks with RRF and fetches
 evidence by stable corpus/document IDs. Traversal reuses distinct-node native BFS
@@ -496,6 +501,40 @@ is retained. No new cache, rowid mapping or persisted state is introduced.
 `xFilter` flushes pending flat writes before either read strategy, so own writes,
 savepoints and rollback continue through the existing SQLite transaction path.
 BLOB length checks and read failures retain the whole-chunk error path.
+
+### Adaptive exact flat retrieval
+
+Build on macOS arm64 with SQLite 3.38 or later using
+`CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just prefix=exact loadable`.
+Default builds and other production targets omit the extra hidden columns.
+This feature is independent of the bounded `vec_strict_knn` aggregate.
+
+```sql
+CREATE VIRTUAL TABLE items USING vec0(embedding float[2]);
+INSERT INTO items(rowid, embedding) VALUES (20, '[1,0]'), (10, '[1,0.000000001]');
+SELECT rowid, distance, exact_rank FROM items
+WHERE embedding MATCH x'0000000000000000' AND exact_k = 1
+ORDER BY exact_rank;
+```
+
+Row 20 wins even though both distances round to 1. Bind a finite float32 BLOB
+and an integer `exact_k` from 1 through 4096. Use one native flat L2 float32
+column (1–4096 dimensions), implicit signed rowid and no additional columns.
+Names that collide with `exact_k` or `exact_rank` disable the feature for that
+table. Use `rowid IN (SELECT id FROM eligible)` with integer IDs for filtering
+before cutoff. NULLs contribute no IDs. Other filters, MMR and ordinary `k`
+cannot be combined with this plan. Apply pagination outside a materialized
+result and order by the one-based rank. Distance is for display only. A
+selected distance outside float32 range fails the query.
+
+The MATCH payload in `idxStr` starts with `R` only for explicit `exact_k`.
+Projection alone leaves ordinary queries unchanged and returns NULL for rank.
+The existing chunk bitmap and transaction path feed `sqlite-vec-exact.c`.
+Its max-heap retains at most k keys (88 bytes each on arm64) ordered by exact
+squared distance then signed rowid. Binary64 estimates discard only candidates
+separated from the cutoff by a conservative margin. Other candidates use
+integer arithmetic in units of 2^-298. Unsupported floating-point modes
+disable pruning. No persisted index or migration is required.
 
 ### IVF cell write batching
 

@@ -36,6 +36,10 @@ Or run C unit tests directly:
 just test-unit
 ```
 
+For deterministic cutoff ties on macOS arm64, see
+[adaptive exact flat retrieval](ARCHITECTURE.md#adaptive-exact-flat-retrieval).
+It orders float32 L2 matches by exact squared distance and signed row ID.
+
 ### 2. SQL Example (`vec0` + HNSW + RRF Hybrid)
 
 ```sql

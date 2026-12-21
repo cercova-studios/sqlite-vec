@@ -145,6 +145,8 @@ fn identifier(name: &str) -> Result<String> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    exact_flat: bool,
     database: String,
     extension: String,
     corpora: Map<String, Value>,
@@ -209,6 +211,10 @@ fn authorizer(ctx: AuthContext<'_>) -> Authorization {
         {
             Authorization::Allow
         }
+        Pragma {
+            pragma_name: "schema_version",
+            pragma_value: None,
+        } => Authorization::Allow,
         Pragma { pragma_name, .. }
             if [
                 "table_xinfo",
@@ -226,6 +232,7 @@ fn authorizer(ctx: AuthContext<'_>) -> Authorization {
 }
 
 pub struct Adapter {
+    exact_schema: Option<i64>,
     db: Connection,
     corpora: Vec<(String, Corpus)>,
     extension_version: String,
@@ -364,6 +371,8 @@ impl Adapter {
             db.load_extension(extension, None::<&str>)?;
         }
         db.execute_batch("pragma query_only=on")?;
+        // Pin schema validation and the generation it describes to one snapshot.
+        let validation = db.unchecked_transaction()?;
         for (name, c) in &corpora {
             if let Some(repair) = &c.revision_repair {
                 let edges = revision_repair::edge_corpus(&corpora, name, c, repair)?;
@@ -404,10 +413,28 @@ impl Adapter {
                     "vectors must be vec0(embedding float[dimensions]) without options",
                 ));
             }
+            if config.exact_flat {
+                let columns: i64 = db.query_row(
+                    "select count(*) from pragma_table_xinfo(?1) where hidden=1
+                     and name in ('exact_k','exact_rank')",
+                    [&c.vectors],
+                    |r| r.get(0),
+                )?;
+                if columns != 2 {
+                    return Err(reject("configuration", "explicit exact flat support required"));
+                }
+            }
         }
+        let exact_schema = if config.exact_flat {
+            Some(db.query_row("pragma main.schema_version", [], |r| r.get(0))?)
+        } else {
+            None
+        };
+        validation.commit()?;
         db.authorizer(Some(authorizer))?;
         let extension_version = db.query_row("select vec_version()", [], |r| r.get(0))?;
         Ok(Self {
+            exact_schema,
             db,
             corpora,
             extension_version,
@@ -769,17 +796,43 @@ impl Adapter {
         };
         let limit = limit as usize;
         let mut branches = Vec::new();
+        let mut strategy = "exhaustive_scalar_l2";
+        let mut ties = "score desc,id asc; branch score asc,id asc";
         if mode != "lexical" {
             let vector = self.vector(c, a)?;
-            let sql = format!(
-                "with eligible as materialized ({}) select rowid id,vec_distance_l2(embedding,:vector) distance from \"{}\" where rowid in (select id from eligible) order by distance,rowid limit :cap",
-                c.eligible(),
-                c.vectors
-            );
+            let sql = if let Some(schema) = self.exact_schema {
+                let current: i64 = self.db.query_row("pragma main.schema_version", [], |r| r.get(0))?;
+                if current != schema {
+                    return Err(reject("configuration", "schema changed, reopen adapter"));
+                }
+                strategy = "exact_flat_l2";
+                ties = "score desc,id asc; vector exact squared L2 asc,id asc; keyword score asc,id asc";
+                format!(
+                    r#"with eligible as materialized ({})
+                       select rowid id,distance,exact_rank from "{}"
+                       where embedding match :vector and exact_k=:cap
+                         and rowid in (select id from eligible) order by exact_rank"#,
+                    c.eligible(),
+                    c.vectors
+                )
+            } else {
+                format!(
+                    r#"with eligible as materialized ({})
+                       select rowid id,vec_distance_l2(embedding,:vector) distance from "{}"
+                       where rowid in (select id from eligible) order by distance,rowid limit :cap"#,
+                    c.eligible(),
+                    c.vectors
+                )
+            };
             let rows = self.rows(
                 &sql,
                 named_params! {":tenant":c.tenant,":as_of":c.as_of,":vector":vector,":cap":cap},
             )?;
+            if self.exact_schema.is_some()
+                && rows.iter().enumerate().any(|(i, row)| row["exact_rank"].as_u64() != Some(i as u64 + 1))
+            {
+                return Err(reject("database_error", "inconsistent exact rank"));
+            }
             if rows.iter().any(|r| r["distance"].is_null()) {
                 return Err(reject(
                     "database_error",
@@ -883,7 +936,7 @@ impl Adapter {
             return Ok(json!({"rows":ordered,"mode":mode,"requested":limit,"candidate_union":union,
                 "candidates_requested":cap,"branches":info,"approximation":false,
                 "completeness_domain":"bounded_candidate_union","score":"minilm_logit_higher_is_better",
-                "dense_strategy":"exhaustive_scalar_l2","tie_policy":"score desc,id asc; branch score asc,id asc",
+                "dense_strategy":strategy,"tie_policy":ties,
                 "preset":"cascade15","shortlist_count":shortlist}));
         }
         ordered.truncate(limit);
@@ -898,7 +951,7 @@ impl Adapter {
             json!({"returned":ordered.len(),"rows":ordered,"mode":mode,"requested":limit,"candidate_union":union,
             "candidates_requested":cap,"branches":info,"truncated":union>limit,"complete":union<=limit,
             "approximation":false,"completeness_domain":"bounded_candidate_union","score":"rrf_60_higher_is_better",
-            "dense_strategy":"exhaustive_scalar_l2","tie_policy":"score desc,id asc; branch score asc,id asc"}),
+            "dense_strategy":strategy,"tie_policy":ties}),
         )
     }
 
