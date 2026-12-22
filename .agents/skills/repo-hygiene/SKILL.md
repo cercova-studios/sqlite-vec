@@ -1,6 +1,6 @@
 ---
 name: repo-hygiene
-description: Enforce sqlite-vec fork repository hygiene: keep only code and contributor instructions in git, route granular docs to the GitHub Wiki, track experiments/TODOs/bugs in GitHub Issues with gh issue artifact, preserve multi-agent checkouts and personal-fork remotes, and guard architectural complexity with archgraph. Use before adding docs, finishing a feature/refactor, cleaning a branch, or auditing repo health.
+description: "Enforce sqlite-vec fork repository hygiene: keep only code and contributor instructions in git, route granular docs to the GitHub Wiki, track experiments/TODOs/bugs in GitHub Issues with gh issue artifact, preserve multi-agent checkouts and personal-fork remotes, and guard architectural complexity with archgraph. Use before adding docs, finishing a feature/refactor, cleaning a branch, or auditing repo health."
 ---
 
 # Repository Hygiene for `sqlite-vec`
@@ -54,7 +54,23 @@ Wiki edits require explicit user authorization for the current task. When author
 
 ## 4. Architectural & Code Quality Guardrails
 
-When `archgraph` MCP is available in the session, use it to prevent structural erosion before committing nontrivial edits:
+### Architecture review
+
+Use the existing ArchGraph MCP for nontrivial code changes. If unavailable,
+report the gap and inspect dependencies and the source diff manually.
+
+1. Pin the base revision and scope. For an unfamiliar area, use `analyze_repo`
+   and `get_graph_view`. Run `inspect_module` on affected modules before editing.
+   Check upstream callers against the source, including dynamic dependencies.
+2. Before handoff or commit, run `diff_architecture` against the pinned base
+   with the same scope. Verify alerts against changed code. If an unchanged
+   symbol is flagged, compare identical inputs to isolate baseline noise.
+   Fix regressions or document the evidence and tradeoff for each exception.
+3. At integration milestones, use `get_trajectory(record=true)` on comparable
+   snapshots of the same project. Review recurring cycles, clones and complexity
+   growth for consolidation. Record the affected owner and next decision.
+
+### Review signals
 
 - **Scope:** Exclude non-core directories when measuring production health: `["experiments/**", "examples/**", "tests/**", "bindings/rust/sqlite-vec.c", "**/target/**", "**/node_modules/**"]`.
 - **Zero Rust cycles:** Keep `engine/` module graphs acyclic (`0` Rust SCCs). Place integration tests that depend on higher layers (e.g., `Engine`) under `crates/<name>/tests/` rather than inside lower modules like `router.rs`.

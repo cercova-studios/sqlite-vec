@@ -22,16 +22,41 @@ map. This skill works across agent hosts and does not require private chat acces
 3. **Orient:** read `ARCHITECTURE.md` and the project wiki's current decisions,
    results, [Roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Roadmap),
    and [Development handoff archive](https://github.com/cercova-studios/sqlite-vec/wiki/Development-Handoff-Archive).
-   Inspect open tasks and recorded experiments via
-   `gh issue list -R cercova-studios/sqlite-vec` and `gh issue artifact list <N>`.
-   Recheck current source, branch and tests before trusting old status. Codex
-   chats are optional provenance, not required context.
+
+## Check work in progress
+
+1. **Find related work.** Look up the capability and its owner in the
+   [integration roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Integration-Roadmap).
+   Search [issues](https://github.com/cercova-studios/sqlite-vec/issues) and
+   [pull requests](https://github.com/cercova-studios/sqlite-vec/pulls) by
+   problem or behavior. Include closed experiments and merged changes.
+2. **Check local progress.** Run `git status --short --branch` and
+   `git worktree list`. Inspect recent changes in the relevant branch with
+   `git log -5 --oneline <branch> -- <path>`. Coordinate any overlap before editing.
+   A worktree alone does not establish activity. If remote checks are
+   unavailable, report the gap and use local evidence.
+3. **Choose what to reuse.** Read the implementation, callers and tests.
+   Check prior protocols and results with
+   `gh issue artifact list <N> -R cercova-studios/sqlite-vec`. Identify what
+   you can extend, what remains unanswered and which check will settle it.
+
+## Review a structural change
+
+1. **Before editing**, trace callers, dependencies and the source of truth.
+   Compare the smallest extension with the proposed design. Which files and
+   consumers would each of two likely follow-ups affect?
+2. **Before handoff**, run the [architecture review](../repo-hygiene/SKILL.md#architecture-review)
+   and test the affected behavior. Check for duplicate interfaces, stale
+   adapters and complexity shifted to callers.
+3. **Summarize briefly** what you reused or retired, why any new complexity
+   is justified, which guarantees you verified and what remains uncertain.
+   Name the evidence that would change the decision.
 
 ## Fix an issue or investigate a strategy
 
-Inspect Git status and coordinate active file ownership before editing. Isolate
-builds from another contributor's dirty sources. Reproduce a defect with a focused
-regression; for research, state a question, fixed inputs and an independent oracle.
+Isolate builds from another contributor's dirty sources. Reproduce a defect
+with a focused regression. For research, state a question, fixed inputs and
+an independent oracle.
 Read callers and transaction behavior before changing the implementation. Preserve
 the SQLite-only C dependency boundary and existing CLI/MCP/read-only contracts.
 
