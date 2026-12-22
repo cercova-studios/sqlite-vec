@@ -17,7 +17,7 @@ const USAGE: &str = "\
 usage: vecsearch [--data-dir PATH] [--format toon|json] <command> [args]
 commands:
   serve [--bind 127.0.0.1:9200]       Start HTTP ES/OS REST server (VECSEARCH_COLD_SEARCH_COUNTERS=1 adds counters to /_health)
-  mcp                                  Start stdio MCP server (TOON/AXI outputs)
+  mcp [--allow-writes]                 Start stdio MCP with read tools only unless writes are enabled
   indices                              List indices
   create <index> [mapping-json|-]      Create typed index
   delete <index> [--execute]           Preview or delete index (dry-run by default)
@@ -593,6 +593,23 @@ async fn run() -> Result<i32, DslError> {
         return Ok(2);
     };
 
+    if cmd == "mcp" {
+        let allow_writes = match (args.next().as_deref(), args.next()) {
+            (None, None) => false,
+            (Some("--allow-writes"), None) => true,
+            _ => {
+                return Err(DslError::invalid(
+                    "invalid MCP arguments",
+                    "use mcp [--allow-writes]",
+                ));
+            }
+        };
+        mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes)
+            .await
+            .map_err(|reason| DslError::Storage { reason })?;
+        return Ok(0);
+    }
+
     let mut engine = Engine::open(&data_dir)?;
     if cmd == "serve" && std::env::var("VECSEARCH_COLD_SEARCH_COUNTERS").as_deref() == Ok("1") {
         engine.enable_cold_search_counters();
@@ -611,12 +628,6 @@ async fn run() -> Result<i32, DslError> {
         "serve-grpc" => {
             let addr = parse_bind_addr(args, "serve-grpc", "127.0.0.1:50051")?;
             vecsearch_core::grpc::serve_grpc(engine, addr)
-                .await
-                .map_err(|reason| DslError::Storage { reason })?;
-            Ok(0)
-        }
-        "mcp" => {
-            mcp::serve_mcp(engine)
                 .await
                 .map_err(|reason| DslError::Storage { reason })?;
             Ok(0)

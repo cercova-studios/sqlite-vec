@@ -15,7 +15,7 @@ struct McpServer {
     tools: Vec<Tool>,
 }
 
-fn build_tools() -> Vec<Tool> {
+fn build_tools(allow_writes: bool) -> Vec<Tool> {
     let defs = [
         (
             "indices",
@@ -108,6 +108,7 @@ fn build_tools() -> Vec<Tool> {
     ];
 
     defs.into_iter()
+        .filter(|(_, _, _, read_only)| *read_only || allow_writes)
         .map(|(name, desc, schema, ro)| {
             let mut ann = ToolAnnotations::default();
             ann.read_only_hint = Some(ro);
@@ -139,6 +140,13 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Enforce the same host-selected catalog for direct and discovered calls.
+        if !self.tools.iter().any(|tool| tool.name == request.name) {
+            return Err(ErrorData::invalid_params(
+                "Tool unavailable. Call tools/list for enabled tools.",
+                None,
+            ));
+        }
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let engine = self.engine.clone();
@@ -261,10 +269,10 @@ impl ServerHandler for McpServer {
     }
 }
 
-pub async fn serve_mcp(engine: Arc<Engine>) -> Result<(), String> {
+pub async fn serve_mcp(engine: Arc<Engine>, allow_writes: bool) -> Result<(), String> {
     let server = McpServer {
         engine,
-        tools: build_tools(),
+        tools: build_tools(allow_writes),
     };
     let service = server
         .serve(rmcp::transport::stdio())

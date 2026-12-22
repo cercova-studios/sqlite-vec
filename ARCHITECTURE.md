@@ -183,6 +183,19 @@ with attachments managed via `gh issue artifact`, and indexed in the wiki's
 [Reproducing-Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments)
 page. Active experiments keep their scratch inputs outside tracked source directories.
 
+## Engine MCP tools
+
+`vecsearch mcp` exposes only `indices`, `search` and `get`. For a trusted client,
+start `vecsearch mcp --allow-writes` to also enable `create_index`, `bulk`,
+`undo` and `optimize`. The flag applies to the whole server process.
+`engine/crates/vecsearch-server/src/mcp.rs` checks each call against the same
+catalog it lists, before starting a worker. Disabled and unknown tools return
+JSON-RPC error `-32602`.
+
+This controls tool access. The engine still opens its storage normally and
+can create its data directory. CLI data commands and HTTP routes retain their
+own behavior.
+
 ## Native cold-search counters
 
 Start the native HTTP server with `VECSEARCH_COLD_SEARCH_COUNTERS=1 vecsearch serve`.
