@@ -221,8 +221,11 @@ a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
 the request and final citations against one budget. The optional MCP
 `trace_cite` tool projects only complete checked windows. It accounts for
 the request and delivery plus both stdio frames. Client boundaries use
-compact JSON in v1 or length-prefixed binary in v2. Both retain every
-observation. V2 also checks the ordered IDs on the server. The client must
+named JSON in v1, length-prefixed binary in v2 or compact JSON envelopes
+in v3. All retain every observation. V2 and v3 check ordered IDs on the
+server. V3 wraps the same binary bodies in unpadded base64url and charges
+the actual JSON widths at both boundaries. Its standalone client restores
+the named request and citation JSON locally without source access. The client must
 count its actual bytes and verify the ordered IDs before delivery. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
 

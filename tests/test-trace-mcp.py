@@ -433,6 +433,63 @@ class Stdio(unittest.TestCase):
             self.assertEqual(bad["error"], "invalid_evidence")
             self.assertNotIn("v1", bad)
 
+    def test_standalone_json_envelopes(self):
+        db = self.root / "envelopes.db"
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", ROOT / "examples/traces/child.ndjson", "--db", db,
+            "--scope", "study", "--format", "codex"]))
+        q = dict(snapshot=info["source_sha256"], scope="study", run=1,
+                 ids=[1, 2, 3, 4], anchor=2, budget=1024)
+        outer = wire.encode_envelope(q)
+        argv = [ENGINE / "trace-mcp", db, "study"]
+        sink = BytesIO()
+        blocked = wire.Client(sink, BytesIO(), 100000, dict(META, pad="x"*600))
+        for bad in (outer+b" ", outer[:-1], b'{"v3":"AA","v3":"AA"}', outer):
+            with self.assertRaises(ValueError):
+                blocked.cite_envelope(bad)
+        self.assertEqual((sink.getvalue(), blocked.last_id), (b"", 100000))
+        with server(argv) as peer:
+            tool = next(t for t in peer.rpc("tools/list")["tools"] if t["name"] == "trace_cite")
+            if SCHEMA:
+                Draft202012Validator(tool["inputSchema"]).validate(json.loads(outer))
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            client = wire.Client(proc.stdin, proc.stdout, 100000, META)
+            delivery, spent = client.cite_envelope(outer)
+            restored, body, packet = wire.decode_envelope(delivery)
+            self.assertEqual(restored, wire.encode(q))
+            self.assertEqual(hashlib.sha256(body).hexdigest(),
+                             "5bd8bd0fb0923310593a69e8d35d08c253f16147753c3b609d19694fcaaa812c")
+            self.assertEqual(packet["linked_ids"], q["ids"])
+            for bad in (delivery+b" ", delivery[:-1], outer, b'{"v3":"!"}'):
+                with self.assertRaises(ValueError):
+                    wire.decode_envelope(bad)
+            for change in (dict(ids=[1,2,3]), dict(snapshot="0"*64), dict(scope="other")):
+                with self.assertRaises(ValueError):
+                    client.cite_envelope(wire.encode_envelope(q | change))
+            params = dict(name="trace_cite", arguments=json.loads(outer), _meta=META)
+            frame = wire.encode(dict(jsonrpc="2.0", id=200001, method="tools/call", params=params))
+            def send(raw):
+                proc.stdin.write(raw + b"\n")
+                proc.stdin.flush()
+                return proc.stdout.readline()
+            reply = send(frame)
+            content = json.loads(reply)["result"]["structuredContent"]
+            if SCHEMA:
+                Draft202012Validator(tool["outputSchema"]).validate(content)
+            self.assertEqual(wire.unpack(content["v3"]), packet)
+            self.assertEqual(spent, len(outer)+len(frame)+1+len(reply)+len(delivery))
+            room = 1024 - spent
+            self.assertGreaterEqual(room, 0)
+            self.assertEqual(send(frame+b" "*room), reply)
+            self.assertIn("error", json.loads(send(frame+b" "*(room+1))))
+            for extra in (b'"v\\u0033":false,', b'"_frame":0,', b'"v2":"AA",'):
+                bad = frame.replace(b'"v3":', extra+b'"v3":')
+                self.assertEqual(json.loads(send(bad))["error"]["code"], -32602)
+            with sqlite3.connect(db) as writer:
+                writer.execute("UPDATE nested_calls SET receipt_id=3")
+            with self.assertRaises(ValueError):
+                client.cite_envelope(outer)
+
     def test_citation_cap_is_independent_of_window_size(self):
         # The verbose checked window can exceed the cap while the packed
         # exchange fits. Only the client-visible transfer may spend the cap.

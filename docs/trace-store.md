@@ -483,6 +483,36 @@ bytes. Startup and discovery are separate.
 Both routes return the same citation fields. An error ends the attempt.
 Use `client.cite` when MCP is mandatory or you need the extra window fields.
 
+#### Standalone MCP with compact JSON envelopes (v3)
+
+Use v3 when the recipient accepts compact JSON and needs to restore the
+named citations locally. It makes one `trace_cite` call without a local
+store or CLI fallback. Supply all observation IDs in source order.
+
+```python
+outer = citation_wire.encode_envelope(request)
+delivery, spent = client.cite_envelope(outer)
+request_json, citation_json, evidence = citation_wire.decode_envelope(delivery)
+```
+
+The outer request and delivery are each one compact UTF-8 JSON object
+`{"v3":"…"}` without whitespace or a line ending. The string is the
+unpadded base64url encoding of the corresponding v2 body without its
+outer length prefix. The delivery retains the embedded request length.
+Use the outer object as the tool arguments. The server returns the v1
+record encoding under `structuredContent.v3`. The client checks the IDs
+and anchor before combining the framed request and records for delivery.
+
+The budget includes both envelopes and both MCP frames with line feeds.
+Keep the metadata and request ID in the count. The client reserves 512
+bytes for a trusted error response and stops on the first failure.
+Longer IDs or metadata can prevent delivery. Setup and discovery are
+separate. The decoder restores the standard compact request field order
+(`snapshot`, `scope`, `run`, `ids`, `anchor`, `budget`) and the exact v1
+citation JSON. It does not preserve arbitrary input whitespace or key order.
+Use trusted transport and check the restored request against your expected
+investigation. Forwarding the expanded documents costs additional bytes.
+
 #### Packed client frames (v2)
 
 Use v2 only when both ends accept binary frames. Keep the same dedicated
@@ -499,7 +529,7 @@ The server compares the encoded IDs with the checked window. The client
 counts the packed request, every stdio exchange with LF and the packed
 delivery. Decode the delivery locally before using any evidence. Decoding
 checks membership and restores the v1 citation JSON and evidence packet.
-If you transfer JSON at either boundary, use v1 accounting instead.
+Use v1 for named JSON at both boundaries or v3 for compact JSON envelopes.
 
 Each binary frame starts with a two-byte big-endian body length. The
 request body uses the v1 snapshot, run, anchor and budget encoding,
@@ -879,7 +909,7 @@ count, byte position and SHA-256 of the entire file, including skipped scopes.
 | `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
 | `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
 | `trace_window` | Supply `snapshot`, `run`, `id` and `budget` | [Checked evidence for one call](#check-the-evidence-for-one-call) |
-| `trace_cite` | Supply one encoded investigation, `v1` or `v2` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
+| `trace_cite` | Supply one encoded investigation, `v1`, `v2` or `v3` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
 | `trace_report` | `{}` or `{"html":true}` | Retry summary or a standalone HTML string. The client decides where to save it |
 
 The host selects one trusted database and scope. Each call starts a fresh
