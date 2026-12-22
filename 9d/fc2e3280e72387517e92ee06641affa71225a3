@@ -1,0 +1,25 @@
+engine/crates/trace-store/src/diagnostics/journal.rs
+  s_982f7d27a2aa02::t_6eab01a465432d 32-39,43,103-104,106-113,130
+engine/crates/trace-store/src/diagnostics/tests.rs
+  s_982f7d27a2aa02::t_6eab01a465432d 405-436
+engine/crates/trace-store/src/diagnostics/target.rs
+  s_982f7d27a2aa02::t_6eab01a465432d 262-268,286,291-292,296-299,303
+docs/trace-store.md
+  s_982f7d27a2aa02::t_6eab01a465432d 554-558
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9dfc2e3280e72387517e92ee06641affa71225a3",
+  "prompts": {},
+  "sessions": {
+    "s_982f7d27a2aa02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
