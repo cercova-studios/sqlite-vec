@@ -25,7 +25,7 @@ commands:
   delete <index> [--execute]           Preview or delete index (dry-run by default)
   bulk <index> [--request-id ID] [--dry-run]   Ingest NDJSON from stdin
   get <index> <id>                     Fetch full document by _id
-  search <index> [query-json|-] [--full] [--fields a,b]
+  search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
   fetch <index> [citations-json|-]      Verify and read 1 to 64 search citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)

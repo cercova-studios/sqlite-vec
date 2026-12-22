@@ -14,14 +14,27 @@ vec=engine/target/debug/vecsearch
 data=$(mktemp -d)
 "$vec" --data-dir "$data" ingest-code code engine/crates/vecsearch-server
 "$vec" --data-dir "$data" --format json search code '{"query":{"match":{"body":"indices"}},"size":2}' > "$data/hits.json"
-jq '.coverage, .citations' "$data/hits.json"
+jq '.coverage, .hits.hits, .citations' "$data/hits.json"
 jq '.citations' "$data/hits.json" | "$vec" --data-dir "$data" fetch code -
 ```
 
 The import prints the commit, indexed file and span counts, skipped entry count
-and undo request ID. Search returns citations in hit order when full source
-documents are available. An explicit `_source` field list or `false` suppresses
-the citation array contents. A citation identifies its index, document, path,
+and undo request ID. For a single non-fuzzy `body` term on code, search
+returns JSON with a path and `[line_number, text]` pairs per hit. The
+corresponding entry in `citations` contains `index`, `id` and `check`.
+Pass it unchanged in a citation array to fetch the surrounding indexed span.
+
+Line selection ignores ASCII case and preserves the spelling in the source.
+Full-text search can match separate tokens without a literal match. In that
+case the hit has an empty `lines` array, coverage is incomplete and the
+citation still works. Line numbers refer to the file. Each line shows only
+the portion inside that span, without its newline.
+
+Use `--format json search INDEX QUERY --full` or set MCP `full` to true for the
+detailed response. Explicit projections, sorting, aggregations, rescoring,
+vector queries and mixed document pages bypass line selection.
+An explicit `_source` field list or `false` suppresses the citation array
+contents. A full citation identifies its index, document, path,
 revision, file and span hashes, zero-based half-open byte range and one-based
 inclusive lines. Long lines can cross spans.
 

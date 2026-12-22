@@ -13,7 +13,8 @@ fn citations_pin_indexed_bytes_and_expire_on_refresh() {
     assert_eq!(search["coverage"]["complete"], true);
     let citations = &search["citations"];
     assert_eq!(citations.as_array().unwrap().len(), 2);
-    assert_eq!(citations[0]["path"], "src/a.rs");
+    assert_eq!(search["hits"]["hits"][0]["path"], "src/a.rs");
+    assert_eq!(citations[0]["id"], "src/a.rs:0");
     let raw = citations.to_string();
     std::fs::write(dir.join("src/a.rs"), "fn replaced() {}").unwrap();
     let fetched = run(dir, &["fetch", "code", &raw]);
@@ -169,4 +170,70 @@ fn fts_page_at_candidate_limit_reports_more_rows() {
     );
     assert_eq!(all["coverage"]["complete"], true);
     assert_eq!(all["hits"]["total"]["value"], 102);
+}
+
+#[test]
+fn compact_lines_exclude_unrelated_text_and_fetch_checked_context() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let text = "before\r\nfn needle() {} // é\r\nprivate_context\nneedle();\n";
+    std::fs::write(dir.join("src/a.rs"), text).unwrap();
+    git(dir, &["commit", "-qam", "context"]);
+    run(
+        dir,
+        &[
+            "ingest-code",
+            "code",
+            dir.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    let query = r#"{"query":{"match":{"body":"needle"}}}"#;
+    let compact = run(dir, &["search", "code", query]);
+    assert!(!compact.to_string().contains("private_context"));
+    let hits = compact["hits"]["hits"].as_array().unwrap();
+    let pos = hits
+        .iter()
+        .position(|hit| hit["path"] == "src/a.rs")
+        .unwrap();
+    assert_eq!(
+        hits[pos]["lines"],
+        json!([[2, "fn needle() {} // é"], [4, "needle();"]])
+    );
+    let citation = &compact["citations"][pos];
+    let fetch = run(dir, &["fetch", "code", &json!([citation]).to_string()]);
+    assert_eq!(fetch["rows"][0]["body"], text);
+    let full = run(dir, &["search", "code", query, "--full"]);
+    assert_eq!(fetch["rows"][0]["citation"], full["citations"][pos]);
+    assert_eq!(full["hits"]["hits"][pos]["_source"]["body"], text);
+    let explicit = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"match":{"body":"needle"}},"_source":true}"#,
+        ],
+    );
+    assert_eq!(explicit["hits"], full["hits"]);
+    let mismatch = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"match":{"body":"private-context"}}}"#,
+        ],
+    );
+    assert_eq!(mismatch["hits"]["hits"][0]["lines"], json!([]));
+    assert_eq!(mismatch["coverage"]["complete"], false);
+    let duplicate = json!([citation, &full["citations"][pos]]);
+    assert!(
+        !cli(dir, &["fetch", "code", &duplicate.to_string()])
+            .status
+            .success()
+    );
+    let mut tampered = citation.clone();
+    tampered["check"] = json!("0".repeat(64));
+    let failed = cli(dir, &["fetch", "code", &json!([tampered]).to_string()]);
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("stale"));
+    assert!(failed.stdout.is_empty());
 }

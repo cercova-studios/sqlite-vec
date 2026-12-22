@@ -136,6 +136,33 @@ fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
         let content = &found["result"]["structuredContent"];
         assert_eq!(content["citations"], cli["citations"]);
         assert_eq!(content["coverage"], cli["coverage"]);
+        let query = json!({"query":{"match":{"body":"needle"}}});
+        let compact = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":query}}),
+        );
+        let page = &compact["result"]["structuredContent"];
+        assert_eq!(
+            *page,
+            common::run(dir, &["search", "code", &query.to_string()])
+        );
+        assert_eq!(compact["result"]["content"][0]["text"], page.to_string());
+        let context = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":page["citations"]}}),
+        );
+        assert_eq!(
+            context["result"]["structuredContent"]["rows"][0]["citation"],
+            cli["citations"][0]
+        );
+        let full = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":query,"full":true}}),
+        );
+        assert_eq!(
+            full["result"]["structuredContent"]["citations"],
+            cli["citations"]
+        );
         let mut citations = cli["citations"].clone();
         citations[1]["byte_end"] = json!(1);
         let fetch = |citations: &Value| json!({"name":"fetch","arguments":{"index":"code","citations":citations}});

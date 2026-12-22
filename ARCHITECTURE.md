@@ -217,6 +217,13 @@ one snapshot. A changed citation fails the batch before delivery. Missing
 documents produce incomplete coverage. The host trusts the importer and index
 writers for file identity. Fetch never opens paths supplied by the client.
 
+For a simple single-term `body` match over code, the CLI and MCP server
+select literal matching lines from the checked spans after ranking. Compact
+citations bind the index and document ID to the SHA-256 digest of the full
+serialized citation. Fetch recomputes the digest from the current span and
+returns the full citation with its bytes. The digest detects changes and
+does not authenticate writers. Detailed searches still return full citations.
+
 Single-shard top-level lexical queries probe one extra candidate. When it
 exists, `hits.total.relation` is `gte` and the count is a lower bound. The
 probe stays out of the ranked page and aggregates. Scatter/gather preserves

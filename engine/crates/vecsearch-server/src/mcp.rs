@@ -25,7 +25,7 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
         ),
         (
             "search",
-            "Search an index. Code hits include citations for fetch. Check coverage before claiming completeness.",
+            "Search an index. Simple body matches on code return numbered lines and citations for fetch. Set full for complete spans. Check coverage before claiming completeness.",
             json!({
                 "type":"object",
                 "properties":{
