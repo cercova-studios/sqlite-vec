@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>Retry outcomes</title>
+<style>
+body{{max-width:48rem;margin:auto;padding:4vw;background:#f7f7f2;color:#163331;font:1rem/1.55 system-ui;overflow-wrap:anywhere}}
+h1,h2,b{{font-family:Georgia,serif;font-weight:normal;line-height:1.12}}h1,b{{font-size:clamp(2rem,6vw,3rem)}}
+section{{background:#005c52;color:white;padding:1.5rem;display:flex;flex-wrap:wrap;gap:2rem}}
+section div{{flex:1 1 12rem}}b{{display:block}}table,meter{{width:100%}}td,th{{padding:.5rem;text-align:left}}
+td:last-child{{width:45%}}summary{{cursor:pointer;padding:.6rem 0}}pre{{white-space:pre-wrap}}code,pre{{font-size:.85rem}}
+</style><main><small>TRACE REPORT / {scope} · {runs} runs · {events} events</small>
+<h1>Which retries recovered?</h1>
+<p>Of {failures} initial failures, {repeated} were retried with the same tool and arguments.
+{recovered} recovered before the run ended.</p>
+<section><div><b>{rate}</b>Recovered among repeated failures</div>
+<div><b>{mean}</b>Mean tokens to recovery</div></section>
+<p>{tokens} tokens across {covered} recoveries with complete usage.
+{missing} recoveries lacked complete usage. Each interval excludes the failure and includes the success.</p>
+<h2>All initial failures</h2><table>{rows}</table>
+<p>Unresolved calls were retried without success. Abandoned calls had no unchanged retry.
+Interrupted runs and those missing an end event (unknown) are counted separately when recovery was not observed.</p>
+<h2>Source evidence</h2><p>First example per outcome. Byte offsets start at zero. Hashes cover the entire line including any newline.</p>
+{evidence}<p>Source SHA-256<br><code>{digest}</code></p></main></html>

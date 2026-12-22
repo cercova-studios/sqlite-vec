@@ -206,6 +206,55 @@ of sparsity and contribute only to the totals. Failed requests contribute nothin
 Counters live in memory for the lifetime of the engine. Remote shard scans belong
 to the engine executing them.
 
+## Local trace analytics
+
+`engine/crates/trace-store` owns journal ingestion, read-only investigation
+and retry reports. Its Codex and Claude Code adapters retain source offsets
+and digests. Only the writer imports new records. The CLI and
+`engine/crates/trace-mcp` share the same read operations.
+
+`WindowReader` checks the requested snapshot and linked records before
+returning an evidence window or direct citations. Event IDs are local to
+a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
+the request and final citations against one budget. The optional MCP
+`trace_cite` tool projects only complete checked windows. It accounts for
+the request and delivery plus both stdio frames. Client boundaries use
+compact JSON in v1 or length-prefixed binary in v2. Both retain every
+observation. V2 also checks the ordered IDs on the server. The client must
+count its actual bytes and verify the ordered IDs before delivery. See the
+[trace store guide](docs/trace-store.md) for scope and byte accounting.
+
+`trace_store::diagnostics::inspect` reads one pinned JSONL prefix directly.
+It checks Codex timing or Claude Code ancestry, matches requests and
+compares successful same-target reads. The optional second `boundary`
+line declares a Codex target. The reader separates declarations from
+observed evidence and returns citations without raw payloads.
+`diagnostics/target.rs` resolves relative paths against recorded absolute
+POSIX directories or local file URIs. It labels literal command fallbacks
+separately from harness-parsed reads. A script
+operand identifies an entry point and cannot serve as a read. This path
+does not persist diagnostic content or change the agent store schema.
+
+## Local trace checkpoints
+
+`engine/crates/trace-store/src/checkpoint.rs` persists a bounded read plan
+and its ordered results in a separate, trusted SQLite file. The Rust host
+supplies the scope and retains the SHA-256 ID of the original plan bytes.
+Each advance takes an immediate transaction on that file, checks the
+committed position and uses the existing pinned read path. The stored
+prefix determines progress and byte consumption. Answer delivery rechecks
+the source and preserves incomplete coverage. A step error that the pinned
+source reproduces ends the job with a recorded `failed` step; other errors
+roll back and can be retried. A separate acknowledgement
+allows at-least-once delivery across process exits. See the
+[restart contract](docs/trace-store.md#resume-a-rust-investigation-after-a-crash).
+
+The optional `linked_failures` policy orders named windows before context
+reads on creation and resume. Only complete checked windows with an error
+on every requested anchor can stop the plan early. The checkpoint derives
+satisfaction from the committed prefix. Skipped context keeps coverage
+incomplete and recovery stays unknown. Ordered plans remain the default.
+
 ## Optional search adapter
 
 `examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary

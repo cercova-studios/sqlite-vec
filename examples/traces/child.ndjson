@@ -1,0 +1,4 @@
+{"type":"session_meta","payload":{"id":"s"}}
+{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"p","internal_chat_message_metadata_passthrough":{"turn_id":"t"},"name":"exec"}}
+{"type":"event_msg","payload":{"type":"item_completed","thread_id":"s","turn_id":"t","item":{"type":"CommandExecution","id":"child","status":"failed","exit_code":7,"aggregated_output":"{\"trace_child_v1\":\"ddc9e669194254cef019a29d3619a2c16592e5d52e1a81e98b01bd52319149a3\"}\n"}}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"p","internal_chat_message_metadata_passthrough":{"turn_id":"t"},"output":[{"type":"input_text","text":"{\"chunk_id\":\"x\",\"wall_time_seconds\":0,\"exit_code\":7,\"output\":\"{\\\"trace_child_v1\\\":\\\"ddc9e669194254cef019a29d3619a2c16592e5d52e1a81e98b01bd52319149a3\\\"}\\n\"}"}]}}

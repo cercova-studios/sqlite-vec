@@ -1,0 +1,784 @@
+# Investigate a growing trace
+
+Use `trace-store` to investigate Codex and Claude Code sessions in a local
+SQLite database. Agents can join events and cite source lines without reading
+prompts or tool output. Journals with explicit retry links use a separate
+[single-journal store](#try-two-imports).
+The CLI and MCP server call the [same Rust library](../engine/crates/trace-store/src/lib.rs)
+and bundle SQLite. Each executable runs independently without Python. Existing
+`trace-store/v1` databases can be opened and extended in place.
+
+From the repository root, build the two command-line tools with Cargo.
+
+```sh
+cargo build --release --locked --manifest-path engine/Cargo.toml -p trace-store
+export PATH="$PWD/engine/target/release:$PATH"
+```
+
+## Investigate failures across sessions
+
+This example uses two synthetic journals. It needs `jq` to select a query
+from discovery. Run it from the repository root after building the CLI.
+
+```sh
+work=$(mktemp -d)
+demo() { trace-store "$@" --db "$work/agents.db" --scope demo; }
+demo ingest examples/traces/codex.ndjson --format codex
+demo ingest examples/traces/claude.ndjson --format claude-code
+demo describe > "$work/snapshot.json"
+pin=$(jq -r .source_sha256 "$work/snapshot.json")
+sql=$(jq -r .investigations.tool_health "$work/snapshot.json")
+demo query --snapshot "$pin" --sql "$sql"
+demo query --snapshot "$pin" --sql "$sql" --html > "$work/tools.html"
+failures=$(jq -r .investigations.tool_failures "$work/snapshot.json")
+demo query --snapshot "$pin" --sql "$failures"
+```
+
+Expect one confirmed Claude Code tool failure and two Codex calls with
+unknown status. One Codex call has no result. The other contains a command
+that exited with code 2. A command exit alone cannot establish tool failure.
+
+Use `investigations` in `describe` or `trace_describe` to choose a starting
+query. Each value is editable SQL. Pin the same snapshot for every call.
+
+| Query | What to inspect |
+| --- | --- |
+| `session_health` | One row per run. Calls split into OK, error, returned with unknown status, and missing. Interruptions and command receipts are separate counts. |
+| `session_usage` | Latest cumulative Codex snapshot or sum of the last observation per Claude Code message. Compare samples with input and output coverage before using totals. |
+| `completion_health` | Codex items by run and kind in v2 and later. Errors and nonzero exits can overlap. |
+| `completion_failures` | Fetch the item by run and ID to check an explicit failure or nonzero exit in v2 and later. |
+| `linked_completions` | In v3 and later, fetch each direct MCP call, completion and output by run and the three event IDs. The completion supplies the status. |
+| `nested_calls` | In v4, inspect command outcomes by parent. Fetch all four event IDs with the same run and snapshot. |
+| `tool_health` | Calls and errors by harness and tool. Missing results are a subset of unknown results. |
+| `tool_failures` | Fetch `run` and `id` for the error receipt, then `run` and `call_id` for the original call. |
+| `command_failures` | Nonzero command receipts. Fetch the returned `run` and `id` to verify the source line. |
+| `missing_results` | Calls without a later linked result at this snapshot. An append may resolve them. |
+
+### Check the evidence for one call
+
+Use the `run` and `id` from a failure row. For a marked Codex command, use
+`child_id` from the `nested_calls` investigation. The example below uses
+the first failure in the demo.
+
+```sh
+row=$(demo query --snapshot "$pin" --sql "$failures" | jq '.rows[0]')
+demo window --snapshot "$pin" --run "$(echo "$row" | jq '.[1]')" \
+  --id "$(echo "$row" | jq '.[5]')" --budget 1024
+```
+
+The `linked-records-v1` policy requires a pinned `agent-traces/v4` store.
+It accepts a call, result, linked MCP completion or marked child completion.
+The reader rechecks the session manifest, link witnesses and citation ranges
+in one transaction. Ambiguous links return `invalid_evidence`. A Codex file
+change has no independent completion witness, so its chain returns
+`unsupported_evidence`; use `fetch` or `query` instead. On
+`stale_snapshot`, repeat discovery and select the anchor again.
+
+Each member contains `[line, offset, size, digest, observations]` in source
+order. Each observation contains `[id, kind, status, exit_code]`. Its array
+position identifies it within that record. Only `linked_ids` belong to the
+selected chain. Other observations on those lines provide context.
+Count each cited range once using `source_bytes`.
+
+By default, the budget covers 1,024 to 16,384 bytes of compact UTF-8 JSON,
+excluding framing, request bytes and the MCP text copy. The reader drops whole records,
+starting with the last record that does not contain the anchor. It never drops
+the anchor's record: if that record alone exceeds the budget, the window returns
+`result_too_large`. Check `omitted` for
+`[line, offset, size, reason]`. A truncated window withholds the chain and
+parent outcome. More than 512 selected observations also returns `result_too_large`.
+Missing results yield `missing` coverage. Even `complete` evidence can leave
+the parent outcome unknown. Child failure alone says nothing about parent
+success. Neither adapter records explicit corrective links, so recovery stays
+unknown.
+
+Use a trusted local store. The reader cannot detect every change to decoded
+metadata or reread the journal. To verify a citation, check the original
+prefix against `journal_bytes` and `journal_sha256`, hash the cited bytes
+including the newline, and check the observation at its recorded position.
+Run and event IDs apply only within one snapshot.
+
+### Limit a window exchange to 1 KiB
+
+Pass `--compact` to `window` or set `compact: true` on `trace_window`.
+Use `budget: 1024` and serialize requests without extra whitespace.
+MCP clients must read `structuredContent`. Compact successes have an empty
+`content` array. Omit the flag for named fields and a text copy.
+
+The same guard selects and validates evidence in both formats. Compact mode
+also limits a successful exchange to the requested budget. MCP counts the
+original request and the modern JSON-RPC response, including both newlines.
+The older protocol can use fewer bytes. The CLI counts each argument including
+its terminator, the executable path as invoked and stdout including its newline.
+If the exchange is too large, shorten the request or increase the budget.
+The cap excludes discovery, startup, errors and other calls. A long request
+can spend the budget before the server reads it.
+
+The compact object contains one `v1` array. Read its fields in this order.
+
+```text
+[scope, source_sha256, run, anchor, budget, harness, journal_sha256,
+ journal_bytes, coverage, parent_status, members, omitted]
+```
+
+1. Use zero-based codes for harness (`codex`, `claude-code`), coverage
+   (`complete`, `missing`, `truncated`) and status (`unknown`, `ok`, `error`).
+2. Each member is `[line, offset, size, digest, first_id, observations]`.
+   Add each observation's zero-based position to `first_id` to get its ID.
+   Each observation is a tag or `[tag, exit_code]` when an exit code exists.
+3. Tags of 32 or more identify linked IDs in source order. Subtract 32
+   from those tags. Divide the resulting tag by three. The remainder is the
+   status code. The integer quotient indexes `call`, `result`, `command`,
+   `command_completion`, `mcp_completion`, `model`, `start`, `tool_interruption`.
+4. Sum member sizes for `source_bytes`. Omitted ranges keep their normal
+   format. This encoding fixes `version` to `agent-traces/v4`, `policy` to
+   `linked-records-v1` and `recovery` to `unknown`.
+
+### Deliver citations within one budget
+
+When the caller already knows the snapshot and IDs, use `trace-store cite`
+to return just the source citations. This keeps the checked window in the
+same process. It avoids transferring an intermediate packet and sending
+the citations a second time. For the Claude Code failure in the demo, run
+
+```sh
+echo "$row" | jq -c --arg pin "$pin" \
+  '{snapshot:$pin,scope:"demo",run:.[1],ids:[.[4],.[5]],anchor:.[5],budget:1024}' |
+  demo cite
+```
+
+Send one compact JSON object per line. Include the complete linked IDs or
+all observations in source order. The anchor must be among them. The reader
+checks these IDs against the independently derived window. It returns
+`scope`, `snapshot`, `run` and `citations`. Each citation is
+`[id, kind, line, offset, size, digest]`. All observations on each selected
+line appear together. Use `window` when you also need statuses or coverage.
+
+Each successful delivery charges all arguments with their terminators,
+the input line and the output line, including any newlines. Use short
+relative paths when space is tight. Incomplete evidence, a mismatched ID
+list or an overrun returns an error and ends the stream. No partial
+citations are emitted. Charge retries, discovery and any further forwarding
+separately. A request already over budget cannot be recalled.
+
+Rust hosts can reuse `WindowReader::cite` and pass their framing cost in
+bytes. The returned JSON has no newline. This direct path starts at the
+pinned request and ends at the delivered citations. Wrapping an additional
+MCP exchange between those endpoints consumes a separate transfer.
+
+### Deliver checked citations through MCP
+
+Use `trace_cite` on a trusted, dedicated stdio connection when you already
+know the pinned scope, snapshot, run, anchor and **all** observation IDs
+in source order. Use `trace_window` for journal length and prefix digest,
+partial coverage or omitted records. Both tools use the same checked reader.
+The citation tool refuses incomplete evidence. Its budget limits only the
+client-visible exchange: the server checks the window at the 16,384-byte
+maximum because that verbose packet never crosses the client boundary. It preserves source ranges,
+full record digests, observation IDs, kinds, states, exit codes and link
+membership. Recovery remains unknown.
+
+The [reference client](../examples/traces/citation_wire.py) accepts the
+same compact request JSON as direct delivery. After initialization, pass
+the binary streams and the last request ID to one client for the lifetime
+of the connection. Use one request at a time. For protocols that require
+per-request metadata, also pass `meta` to the constructor.
+
+```python
+client = citation_wire.Client(proc.stdin, proc.stdout, last_id)
+body, evidence, total_bytes = client.cite(outer_json_bytes)
+```
+
+The client rejects extra outer whitespace before sending. It checks the RPC ID and exact observation list before delivering
+the citation JSON. It charges the outer bytes, framed requests and responses
+including LF, and the final document. The default makes one attempt.
+Optional busy retries share the same budget. A failed request may itself
+exceed the budget. Count discovery, startup and any further forwarding
+separately. Discard the connection after a framing or correlation error.
+
+For v1, the server charges compact UTF-8 JSON for the outer request with all
+observation IDs and the final document, plus the actual request frame
+and the response envelope for the negotiated protocol. Longer request IDs,
+whitespace and per-request metadata can prevent delivery at 1 KiB.
+Increase the budget explicitly when needed. The client must check the
+actual total even when the server accepts a request.
+
+#### Packed client frames (v2)
+
+Use v2 only when both ends accept binary frames. Keep the same dedicated
+connection and protocol metadata. Pass all IDs in source order, including
+other observations in each cited record.
+
+```python
+outer = citation_wire.pack_request(request)
+delivery, total_bytes = client.cite_packed(outer)
+body, evidence = citation_wire.decode_delivery(delivery)
+```
+
+The server compares the encoded IDs with the checked window. The client
+counts the packed request, every stdio exchange with LF and the packed
+delivery. Decode the delivery locally before using any evidence. Decoding
+checks membership and restores the v1 citation JSON and evidence packet.
+If you transfer JSON at either boundary, use v1 accounting instead.
+
+Each binary frame starts with a two-byte big-endian body length. The
+request body uses the v1 snapshot, run, anchor and budget encoding,
+then a framed UTF-8 scope and all IDs as unsigned LEB128 integers.
+`arguments.v2` encodes this body as unpadded base64url. The response
+uses the v1 record encoding under `structuredContent.v2`. The delivery
+body contains the framed request followed by the decoded record bytes.
+Keep it on the trusted connection. The frame provides no authentication.
+
+#### Citation format v1
+
+Both `arguments.v1` and `structuredContent.v1` are unpadded base64url.
+Integers use unsigned LEB128. The request contains the 32 snapshot bytes,
+run, anchor, budget minus 1,024, then the UTF-8 scope. The response uses
+the scope, snapshot and run of the matching request. Do not detach or
+reuse replies across connections.
+
+1. Read a header byte. Bits 0–1 encode parent status and bit 2 encodes
+   the harness using the compact window codes. Bits 3–6 indicate explicit
+   coordinates for records one through four. Bit 7 is reserved.
+2. For explicit coordinates, read line, byte offset and first observation
+   ID. Otherwise advance one line, the previous record size and the previous
+   observation count. The first record always has explicit coordinates.
+3. Read the record size, 32 digest bytes and observation tags. The low six
+   bits of each tag use the compact window codes. Bit 6 adds a ZigZag-encoded
+   exit code after the tag. Bit 7 marks the last observation in the record.
+   Repeat through the end of the response.
+
+### Read older agent stores
+
+New stores index events by run and source line. On older v4 stores, the
+first window for a session checks source order and records the boundaries
+in memory. Keep the MCP server, Rust reader or `cite` stream open to reuse
+that work on Unix. The reader retains up to 200 KiB of position bits for at
+most 64 sessions. It rereads the evidence inside each transaction.
+Database changes invalidate cached positions. Evicted sessions, writes
+and new processes can require another scan. No database migration runs.
+
+For frequent cold starts, replay the same journals in the same order into a
+separate new database. Compare snapshot hashes and citations before switching
+the configured path. Keep the original database available for rollback.
+
+### Export or replay a query page
+
+Use `query --html` for a standalone document, `query --html-json` for a JSON
+envelope, or `trace_query` with `html: true` for the same envelope over MCP.
+The envelope replaces `columns` and `rows` with `html` and keeps page metadata.
+The export includes **SQL, bindings, scope and selected values**. Review it
+before sharing. The server never writes the file.
+
+1. Check the exit status before opening the file. One report covers one page.
+   For more rows, use a unique order and pass the next cursor with the same query.
+   If HTML exceeds 64 KiB, reduce the page size, projected columns or bindings.
+2. Copy the JSON under **Replay this page** into `trace_query` or pipe it to
+   `demo query --input-json`. Add `--html` to regenerate the document.
+   Specify each of `snapshot`, `limit` and `cursor` at most once across JSON and flags.
+3. If the source advanced, the replay returns `stale_snapshot`. Start again
+   with discovery. A pin cannot restore old data or stabilize nondeterministic SQL.
+
+## Import Codex and Claude Code
+
+Choose one session file per import. Replace the two paths below with local
+JSONL files. Use a fresh database for the first import. The scope labels
+**all** imported records, so select files from the intended project yourself.
+
+```sh
+work=$(mktemp -d)
+agent_trace() { trace-store "$@" --db "$work/agents.db" --scope project; }
+agent_trace ingest /path/to/rollout.jsonl --format codex
+agent_trace ingest /path/to/session.jsonl --format claude-code
+agent_trace describe
+agent_trace query --sql 'SELECT harness, calls, errors, unknown_results FROM runs ORDER BY run'
+agent_trace query --sql 'SELECT run,id,turn,exit_code FROM events WHERE kind = ? AND exit_code <> 0 ORDER BY run,id' --params '["command"]'
+agent_trace report --html > "$work/summary.html"
+```
+
+Repeat the same import after the journal grows. A replay returns
+`inserted=0`. The importer verifies the stored byte prefix before appending.
+Each session allows 64 MiB, 200,000 lines and 200,000 observations. Lines
+must fit in 1 MiB including the newline, or 4 MiB for Codex in v3 and later.
+A changed prefix, partial
+line or conflicting session ID rolls back the batch. Wait for a stable file
+on `source_busy`. Use a new store for a rewritten session.
+
+### Follow an active journal
+
+Run one foreground writer per explicit path. Both harnesses can share the
+same agent database and scope. For example, using the function above, run
+
+```sh
+agent_trace watch /path/to/session.jsonl --format claude-code --interval-ms 1000
+```
+
+The writer polls every second by default. Choose 100 to 60000 milliseconds.
+Stop with Ctrl-C and rerun to resume. Use `--polls N` for a finite run.
+Each poll reads through the last complete line available at its start.
+The writer checks the saved prefix before appending. It skips idle reads
+based on length and modification time and rechecks every 60 polls and on
+the final poll. A new session ID at the same path starts another run.
+
+Read stdout as JSON Lines. The first receipt and subsequent changes include
+`pending` when bytes remain beyond the checkpoint. An incomplete last line
+can leave `pending: true` even at a successful finite exit. A `waiting`
+record indicates a missing file, missing identity or events, or temporary
+contention. If that condition persists through the last poll, the writer exits
+with an error. A malformed complete record or changed committed prefix stops
+the writer and rolls back the batch. After a snapshot advances, describe
+again and restart the investigation with the new pin.
+
+### Inspect diagnostic evidence before a repeat
+
+Use the local Rust API on a pinned Codex or Claude Code journal. Supply
+the complete bytes through a newline and the SHA-256 recorded for that
+prefix. Keep the source and report private.
+
+```rust
+let report = trace_store::diagnostics::inspect(harness, &prefix, &expected_sha256)?;
+for failure in &report.failures {
+    for read in &report.reads {
+        if failure.related_reads.contains(&read.result) {
+            println!("{:?} at line {}", read.comparison, read.result.line);
+        }
+    }
+}
+```
+
+Each report covers one session, up to 64 MiB and 4,096 tool calls.
+Oversized inputs fail. Pin a shorter complete prefix to move the cutoff.
+Citations identify the record by line, byte offset, size and digest.
+Claude Code citations also identify the zero-based content block.
+Reports omit paths, commands and output text. The reader examines the
+original journal in memory and leaves the SQLite store unchanged.
+
+Codex matches the command, working directory, source and thread of
+completed commands. Both source order and execution timestamps must
+place the diagnostic between the failure and the next attempt.
+Claude Code matches the tool name and typed input on the same ancestry
+branch. Both harnesses require a successful read of the same target.
+The reader requires successful, nonempty output. For Claude Code, a
+`Read` result must match the file state. For Codex, inspect `target_source`
+on the failure and the read to see how the reader identified the file.
+
+| Source | What it establishes |
+|---|---|
+| `declared` | The caller supplied a target bound to the Codex child ID. |
+| `parsed_read`, `parsed_path` | Codex supplied one parsed path. Only a read can supply diagnostic output. |
+| `literal_read` | The unparsed command is a single literal `cat FILE` or `rtk read FILE`. |
+| `script_operand` | A simple Python or Node invocation names a script. This identifies the entry point only. |
+| `claude_file` | The Claude Code input supplies a file path. |
+
+The fallback accepts a narrow set of literal operands. It never executes
+shell text. Compound commands, shell expansion and multiple operands
+require other evidence. A null source means the target is unknown.
+An observed output change can reflect formatting or truncation. It
+does not prove the underlying file changed.
+
+`EvidenceObserved` means a qualifying read occurred. Inspect its comparison
+before drawing conclusions. `FirstObserved` applies only to visible reads.
+`Repeated` means the same output appeared earlier on that target.
+`Changed` requires different output for the same request. `DifferentRequest`
+leaves the cause of an output difference unresolved. A matching output
+takes precedence over a matching request, then the latest completion wins.
+
+Other statuses explain missing or conflicting targets, ambiguous repeats,
+or a lack of verified reads or repeats. These leave novelty unknown.
+Repetition alone cannot establish retry intent, learning or recovery.
+
+### Capture nested Codex commands
+
+In a Codex `functions.exec` cell, run `trace-store boundary` as the
+first command in the same shell as the work. The command prints one JSON
+line containing the SHA-256 of `CODEX_TOOL_CALL_ID`. It opens no database.
+The example stops before running the work if Codex omits that variable.
+Use the release build from the repository root.
+
+```js
+const result = await tools.exec_command({
+  cmd: "engine/target/release/trace-store boundary && cargo fmt --manifest-path engine/Cargo.toml -p trace-store -- --check"
+})
+const [marker, ...output] = result.output.split("\n")
+text({ ...result, output: marker + "\n" })
+// Inspect output.join("\n") separately. Only the marker belongs in the receipt.
+```
+
+Return one structured receipt per finished command in the same cell.
+For parallel commands, keep each result with its own marker. The helper
+adds a line to stdout, so strip it before parsing command output.
+It does not install a hook or change shell permissions.
+
+For a command whose target the harness cannot parse, use
+`trace-store boundary --target /absolute/path` at the same position.
+It preserves the child marker and adds a second JSON line with hashes
+of the child ID and declared path. Strip both lines before parsing output.
+The helper never opens the target. The path can still appear in the
+shell command recorded by the host. Use the same command for the repeat.
+The reader resolves a relative read against its recorded absolute working
+directory and ignores `.` components in the operand. For example, a
+declaration of `/work/src/lib.rs` matches `cat ./src/lib.rs` from `/work`
+or `file:///work`. A local file URI must have an empty authority. The
+reader decodes each directory segment once and rejects malformed escapes,
+encoded separators, dot segments, controls, queries and fragments.
+Use absolute file paths without `..` or empty components for declarations.
+When a parsed relative path contains `..` or has only a symbolic working
+directory, the reader compares the exact directory and path together.
+That spelling cannot equal an absolute declaration, so a declaration on the
+same command identifies its target. An exact parsed path that disagrees
+with the declaration rejects the journal. Output counts as a declaration
+only when its first line is a child marker; a marker for another call
+rejects the journal, and other output is read normally.
+It never consults the current filesystem or resolves symlinks.
+A declaration alone cannot verify a read or
+authenticate a command.
+
+Import the journal into a v4 store. Run the `nested_calls` query from
+`describe` or `trace_describe`. The [linker](../engine/crates/trace-store/src/link_nested.sql)
+checks the command ID against its recorded output and the returned marker.
+It also checks the session, turn, event order, exit code and status. A
+duplicate receipt or conflicting ID can revoke a link on a later append.
+The marker provides correlation only. Treat the journal as untrusted data.
+
+This requires a Codex host that records the child output and the parent
+receipt. Unmarked calls, missing receipts, detached commands that finish
+in another cell, file edits and nested MCP calls have no such link.
+A failed child can belong to a successful investigation. The parent's
+status remains independent.
+
+### Adapter contract
+
+The [Rust adapter](../engine/crates/trace-store/src/adapter.rs) identifies a
+session by harness and hashed journal ID. `ingest_agent` maps each source
+line to zero or more observations. Unrecognized record kinds contribute
+to the source hash but produce no observations. The [writer](../engine/crates/trace-store/src/agent.rs)
+assigns IDs in source order and commits each batch with its checkpoint.
+New stores use [agent-traces/v4](../engine/crates/trace-store/src/agent.sql).
+Existing v1 through v3 stores retain their original decoding rules on reads
+and appends. To use v4, import the original journals into a separate empty
+database. Refresh pins and event IDs there. Reimporting cannot add missing markers.
+
+| Relation | Interpretation |
+| --- | --- |
+| `sessions`, `runs` | One run per session. A turn starts at a Codex task start or a Claude Code user prompt. Turn zero precedes the first observed start. |
+| `events` | Source observations, including duplicates. Use `run,id` to fetch an event. Verify its `digest` against `size` bytes at `offset` in the original file. Several observations may cite the same line. |
+| `spans` | Each tool call ID pairs with its first later result in the same session. Claude Code uses the tool result error flag. A Codex output alone leaves status unknown. Unlinked outputs remain separate events. |
+| `completions` | Latest Codex command, MCP call or file change per run, kind and hashed item ID in v2 and later. Failed items count as errors. Completed items with a conflicting nonzero exit have unknown status. |
+| `mcp_links` | In v3 and later, one verified chain per run and hashed call ID. A linked span keeps the output in `result_id` and cites the status in `completion_id`. |
+| `nested_calls` | One row per linked child command. `parent_id` identifies the outer call and `child_id` identifies the command completion. `result_id` and `receipt_id` cite the outer output and the command receipt on that line. |
+| `models` | Latest Claude Code usage record per message ID. Cache reads and writes have separate columns. Codex reports cumulative usage in `events` with `kind='cumulative_usage'`. Never sum those snapshots. |
+| `outcomes` | Confirmed tool failures have unknown recovery. Neither adapter infers retries from repeated calls. |
+
+The [writer checks](../engine/crates/trace-store/src/link_mcp.sql) for one
+Codex function call, one MCP completion and one function output in that order.
+All three must share the call ID and turn. The completion must belong to the
+session, match the MCP server, tool and parsed argument object, and report
+`completed` or `failed`. The writer stores hashes for matching and omits
+argument values. A later duplicate revokes the link at the next snapshot.
+Missing evidence, timing alone and nested script operations leave the outer
+status unknown. A linked failure appears in both tool and completion counts.
+Do not add these totals.
+
+In v2 and later a Claude Code user record
+with `toolUseResult.interrupted=true` contributes one interruption.
+Its explicit errors remain errors and otherwise successful tool results
+on that record become unknown. Zero counts mean no observations in this
+projection. Cache fields can overlap input tokens across harnesses.
+Missing fields contribute nothing to sums. A wholly missing field stays null.
+
+Codex structured command receipts appear as `command` events. A nonzero
+exit applies to the command alone. Receipts only cover recognizable
+structured outputs. Treat their contents as untrusted observations.
+Missing usage and recovery costs remain null. This store omits prompts,
+arguments, raw results and source paths. Tool and model names, timestamps,
+counts and hashes can still reveal sensitive metadata.
+
+Pin the top-level `source_sha256` from `describe` across calls. It covers
+the ordered session manifest. For one journal, use `sessions.source_sha256`
+and `sessions.bytes` to verify the imported prefix. MCP reads the most
+recent committed snapshot. It does not watch files or run imports.
+
+## Try two imports
+
+Run these commands from the repository root. They create
+a private temporary directory. Keep the database in a persistent directory
+for regular use.
+
+```sh
+work=$(mktemp -d)
+trace() { trace-store "$@" --db "$work/demo.db" --scope demo; }
+head -n 2 examples/retries.ndjson > "$work/events.jsonl"
+trace ingest "$work/events.jsonl"
+tail -n +3 examples/retries.ndjson >> "$work/events.jsonl"
+trace ingest "$work/events.jsonl"
+trace describe
+```
+
+The first import inserts two events. The second inserts five. Repeating the
+last import returns `inserted=0`. The receipt includes the total scoped event
+count, byte position and SHA-256 of the entire file, including skipped scopes.
+
+## Connect an MCP client
+
+1. Import the demo above or choose an existing database and its bound scope.
+2. From the repository root, build the optional [Rust stdio server](../engine/crates/trace-mcp/src/main.rs).
+   Building only `trace-store` leaves the MCP SDK out of the CLI.
+
+   ```sh
+   cargo build --locked --release --manifest-path engine/Cargo.toml -p trace-mcp
+   printf '%s\n' "$PWD/engine/target/release/trace-mcp" "$work/demo.db"
+   ```
+
+3. Set the client's stdio command to the first printed path. Pass only the
+   database path and exact scope. Remove the script argument from older configurations.
+   For clients that
+   accept `mcpServers`, replace the example paths below with the printed paths.
+
+   ```json
+   {
+     "mcpServers": {
+       "traces": {
+         "command": "/absolute/path/to/trace-mcp",
+         "args": ["/absolute/path/to/demo.db", "demo"]
+       }
+     }
+   }
+   ```
+
+4. Start with `trace_describe` and empty arguments. The single-journal demo
+   below has seven events and two runs. For the agent example, use
+   `agents.db` and `project` and run the SQL returned by discovery.
+   Copy `source_sha256` to the optional `snapshot` argument on later
+   reads. On `stale_snapshot`, restart the investigation with a fresh description.
+
+| Tool | Example arguments | Result |
+| --- | --- | --- |
+| `trace_describe` | `{}` | Scope, snapshot, counts, schema, functions and budgets |
+| `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
+| `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
+| `trace_window` | Supply `snapshot`, `run`, `id` and `budget` | [Checked evidence for one call](#check-the-evidence-for-one-call) |
+| `trace_cite` | Supply one encoded investigation, `v1` or `v2` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
+| `trace_report` | `{}` or `{"html":true}` | Retry summary or a standalone HTML string. The client decides where to save it |
+
+The host selects one trusted database and scope. Each call starts a fresh
+read-only transaction on a blocking worker. On Unix, windows can reuse one
+dedicated connection and its prepared statements. The reader checks file
+identity and the pinned snapshot on every call. It discards the connection
+on a read failure. Other operations open separate connections. A concurrent call receives
+a busy error. Retry after the active transaction closes. Cancellation and
+the ten-second response timeout signal SQLite through its progress handler.
+Cancellation is cooperative. A worker can finish later if blocked on I/O.
+The server exposes no ingestion tool, arbitrary file reader or network listener.
+The 64 KiB response limit applies before MCP wraps the JSON as structured
+content and text.
+
+## Investigate a single-journal snapshot
+
+1. Run `describe` to discover the tables, columns, allowed functions and limits.
+   Pin its `source_sha256` across reads. A pin detects changes. The database
+   retains only the latest snapshot.
+2. Start with an aggregate. Bind values with `--params` as a JSON object for
+   named parameters or an array for positional parameters.
+3. Inspect the matching events. Save the snapshot hash, scope, SQL, parameters
+   and citations with any conclusions.
+
+```sh
+pin=$(trace describe | jq -r .source_sha256)
+trace query --snapshot "$pin" --sql '
+  SELECT e.tool, count(*) AS failures, count(o.win) AS recoveries,
+         count(o.cost) AS measured, avg(o.cost) AS mean_tokens
+  FROM outcomes o JOIN events e USING (run,seq)
+  GROUP BY e.tool ORDER BY failures DESC, e.tool'
+trace query --snapshot "$pin" --params '{"run":1}' <<'SQL'
+SELECT seq,id,parent,tool,status,tokens,offset,size,digest
+FROM events WHERE run=:run ORDER BY seq
+SQL
+trace report --snapshot "$pin" --html > "$work/retries.html"
+trace fetch --run 1 --id 12 --snapshot "$pin"
+```
+
+The first command uses `jq` for convenience. You can also copy the digest
+directly from `trace describe`. The demo shows one recovery for `fetch`
+after 18 tokens. Run 1 connects the
+failed call 10 to retry 12 through `parent`. The interrupted `check` run has
+no measured recovery. Omit `--html` for the [JSON report and outcome definitions](trace-report.md).
+Check the exit status before opening redirected output.
+
+| Relation | How to use it |
+| --- | --- |
+| `events` | One row per `(run, seq)`. Join a parent by run and ID. The call signature hashes the tool and arguments. Cite the original line with its zero-based byte offset, size including any newline and SHA-256 digest. |
+| `runs` | Counts include retries. A null terminal means no observed end. Check `missing_usage` before interpreting `known_tokens`, which sums reported usage only. |
+| `outcomes` | One row per initial failed call. Join `seq`, `retry` or `win` to the corresponding event sequence in that run. A null cost means no observed recovery or incomplete usage. |
+
+## Operate the single-journal store
+
+Follow the [input contract](trace-report.md). Each import requires complete
+records and gap-free sequences per run. Runs may remain open across imports.
+The whole journal can contain up to 200,000 records or 64 MiB, whichever comes
+first, with at most 1 MiB per line. Keep the journal stable during import.
+Terminate the previous record with a newline before appending another.
+
+Each `ingest` rehashes the stored prefix to detect corrections or truncation.
+Read cost grows with file size. Only appended records need parsing, and only
+affected runs need validation. Adding a newline to a previously unterminated
+record updates its citation. Events and the checkpoint commit together.
+An invalid batch leaves the previous snapshot intact. An unsuccessful first
+import can leave an empty database file.
+
+- For incomplete input or `source_busy`, wait for complete records and retry.
+  For `SQLITE_BUSY`, let the competing reader or writer finish and repeat the
+  command. The SQLite lock wait is two seconds.
+- For `source_changed`, use a fresh database for the corrected or rotated file.
+  Keep the original journal to verify citations. For `wrong_scope` or
+  `wrong_store`, check the path, scope and version (`trace-store/v1`).
+- For `stale_snapshot`, repeat discovery and rerun the investigation against
+  the new hash. Each read checks its pin and reads data in one transaction.
+
+## Agent boundaries
+
+Give the agent read access to a trusted local database. Reserve `ingest` for
+the writer. Scope binds the database and filters the single-journal format. File
+permissions control access. Treat tool names as untrusted data. The database
+retains names, identifiers, usage and hashes. It omits raw arguments and
+payloads. Hashes may disclose equality or allow guesses about sensitive values.
+
+`query` accepts one read-only SQLite statement via `--sql` or stdin. It allows
+the relations and functions listed by `describe` for the selected format. Writes,
+attachments, extension loading and direct checkpoint reads are denied.
+Use up to 8 KiB of SQL, 64 columns and 64 scalar bindings in 64 KiB of JSON.
+Return text, finite numbers or null. The five-second SQLite progress check
+is cooperative. Use OS resource isolation for untrusted workloads.
+
+Read `rows` in `columns` order. Use `returned` for the page count. The default is 50 rows. Set `--limit` from
+1 through 200. Output is capped at 64 KiB. For deterministic queries with
+a unique ordering, repeat the same SQL and bindings with `--cursor` set to
+`next_cursor` when `truncated` is true. Each page reruns the query and skips
+rows already returned. A cursor detects changes to the snapshot, scope, SQL
+or bindings. It cannot stabilize time-dependent expressions or unordered SQL.
+After 999,999 skipped rows, or for deep pages, use a key range instead, for example
+`WHERE (run,seq) > (?,?) ORDER BY run,seq` on events. Count with SQL to obtain
+a total. A SQL `LIMIT` restricts the query itself.
+
+Success exits 0. Runtime errors return JSON with `error` and `message` on stdout
+and exit 1. Invalid command syntax exits 2.
+
+## Check MCP compatibility
+
+Run [the stdio tests](../tests/test-trace-mcp.py) from a contributor checkout
+with native build prerequisites and the SQLite headers available.
+
+```sh
+just loadable
+cargo build --locked --manifest-path engine/Cargo.toml -p trace-mcp -p trace-store
+python3 tests/test-trace-store.py
+python3 tests/test-trace-report.py
+cargo test --locked --manifest-path engine/Cargo.toml -p trace-store -p trace-mcp
+python3 tests/test-trace-mcp.py -v
+```
+
+Python 3.11+ runs the CLI and protocol test drivers. Rust replays the
+[frozen v1 fixtures](../engine/crates/trace-store/tests/legacy.rs).
+The tests exercise modern per-request metadata, discovery, caching hints,
+tools and legacy initialization against disposable stores. To validate the
+messages and tool schemas independently, use a test environment with
+`jsonschema` 4 and set `MCP_SCHEMA` to a local copy of the
+[official 2026-07-28 schema](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/schema/2026-07-28/schema.json).
+Use `ENGINE_BIN` to override the debug binary directory.
+
+## Resume a Rust investigation after a crash
+
+Use `trace_store::checkpoint::Checkpoint` for a **fixed sequence of local
+reads**. The Rust host owns a separate private SQLite file per job. It can
+restart without holding the source database open between steps. CLI and MCP
+clients retain their existing read-only interfaces for investigations.
+
+Build the plan once. Use the scope and `source_sha256` from the agent store
+and a fresh nonce for each independent job. For example, to investigate a
+known event and inspect its linked records, construct these JSON bytes in Rust.
+
+```rust
+let input = serde_json::to_vec(&serde_json::json!({
+    "nonce": job_nonce,
+    "scope": scope,
+    "snapshot": source_sha256,
+    "budget": 4096,
+    "steps": [
+        {"name":"window","args":{"run":run,"id":anchor,"budget":4096}},
+        {"name":"fetch","args":{"run":run,"id":anchor}}
+    ]
+}))?;
+let id = Checkpoint::id(&input);
+```
+
+1. Save the ID and checkpoint path in trusted job metadata before calling
+   `Checkpoint::create(path, source, scope, &input)`. Use a new file in a
+   private directory. The file contains query text, parameters and evidence.
+2. On restart call `Checkpoint::resume(path, source, scope, &id)`. Read
+   `job.progress()?`. While `ready` is false, call
+   `job.advance(progress.completed)?` and use the returned progress.
+   A stale position fails. Reload progress after another worker wins.
+   Other errors, such as a busy or changed source, leave the position
+   unchanged. Retry after the cause clears.
+3. If ready and unacknowledged, call `job.pending()?`. The library reruns
+   committed reads to check their results against the pinned source. Use
+   deterministic queries with a stable order. On a changed snapshot or
+   evidence mismatch, inspect the source and start a separate investigation.
+4. Deduplicate by job ID at the destination. After durable acceptance call
+   `job.acknowledge(&body)?`. A crash between receipt and acknowledgement
+   can deliver the same bytes again. Keep the file and ID through recovery.
+
+Plans accept 1–32 steps, a 1–128 byte nonce and a 1,024–16,384 byte budget.
+Use first-page `query`, named `window` or `fetch` requests. The budget covers
+the exact plan bytes and one JSON answer. Progress and resume are local
+calls. Account separately for any network traffic, retries or duplicate
+delivery. The results array follows execution order and shares the envelope's
+scope, version and source hash.
+
+A step that cannot fit stops the job with `coverage: "budget"` and keeps
+the preceding results. A step that the pinned source rejects on every try
+also stops the job and keeps the preceding results. Examples are an invalid
+request, SQL the guard refuses, unsupported evidence and an anchor too large
+for its window. The answer then has `failed: {"step": N, "error": {...}}`,
+where `N` is the position in execution order, and coverage stays incomplete.
+Fix the plan and start a separate investigation. Missing fetches, incomplete windows and truncated
+queries keep coverage incomplete through later successful reads. Complete
+coverage applies only to the specified reads. It cannot establish absence
+outside the query or prove recovery. Recovery stays unknown.
+
+Recovery starts after creation commits. If creation was interrupted, first
+try to resume with the saved ID. Preserve an unreadable file for diagnosis.
+Use a fresh path only after confirming no job was committed. Protect the
+file against replacement and rollback. Its checksum detects accidental
+damage and does not authenticate a hostile file.
+
+### Check known failures before reading optional context
+
+Set `"policy":"linked_failures"` in the plan to check every named window
+before running queries or fetches. Use a distinct `(run, id)` per window.
+Choose the failed result or completion as the anchor. A call ID alone cannot
+establish that the call failed. For example, this plan checks both targets
+before fetching context.
+
+```rust
+let input = serde_json::to_vec(&serde_json::json!({
+    "nonce": job_nonce, "scope": scope, "snapshot": source_sha256,
+    "budget": 4096, "policy": "linked_failures",
+    "steps": [
+        {"name":"fetch","args":{"run":run,"id":context_id}},
+        {"name":"window","args":{"run":run,"id":first_result,"budget":4096}},
+        {"name":"window","args":{"run":run,"id":second_result,"budget":4096}}
+    ]
+}))?;
+```
+
+Windows keep their relative order. Each must pass the existing link checks,
+have complete coverage and show an error on the anchor itself. If all pass,
+the job returns `satisfied: true` and skips the remaining context. Skipping
+context leaves overall coverage incomplete. Otherwise the job returns
+`satisfied: false` and reads context in its original order until the plan
+ends or the byte cap stops it. A window that the guards reject ends the job
+with `failed` and `satisfied: false`.
+The delivery check reruns committed steps, including after a restart.
+
+Omit the policy or use `"ordered"` when every step is required. Ordered
+plans retain their original output without a `satisfied` field.
