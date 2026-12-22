@@ -160,6 +160,20 @@ fn fts_page_at_candidate_limit_reports_more_rows() {
     assert_eq!(page["coverage"]["complete"], false);
     assert_eq!(page["coverage"]["truncated"], true);
     assert_eq!(page["hits"]["total"]["relation"], "gte");
+    assert_eq!(page["coverage"]["next_from"], 100);
+    let end = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"match":{"body":"needle"}},"from":100,"size":2}"#,
+        ],
+    );
+    assert_eq!(end["coverage"]["has_more"], false);
+    assert_eq!(end["coverage"]["truncated"], false);
+    let bounded = run(dir, &["identifier", "code", "needle", "--limit", "256"]);
+    assert_eq!(bounded["files"].as_array().unwrap().len(), 64);
+    assert_eq!(bounded["coverage"]["has_more"], true);
     let all = run(
         dir,
         &[
@@ -299,5 +313,140 @@ fn identifier_checks_whole_files_across_span_boundaries() {
     );
     for name in ["", "1abc", "a.b", "foo bar"] {
         assert!(!cli(dir, &["identifier", "code", name]).status.success());
+    }
+}
+
+#[test]
+fn bounded_pages_verify_lines_and_reject_stale_cursors() {
+    let root = fixture();
+    let d = root.path();
+    let page = run(d, &["identifier", "code", "needle", "--limit", "1"]);
+    assert_eq!(page["coverage"]["has_more"], true);
+    assert_eq!(page["coverage"]["complete"], false);
+    let cursor = page["coverage"]["next_cursor"].as_str().unwrap();
+    let next = [
+        "identifier",
+        "code",
+        "needle",
+        "--limit",
+        "1",
+        "--cursor",
+        cursor,
+    ];
+    let last = run(d, &next);
+    assert_eq!(last["coverage"]["has_more"], false);
+    assert_eq!(last["coverage"]["truncated"], false);
+    assert_eq!(last["coverage"]["complete"], false);
+    assert_eq!(last["coverage"]["next_cursor"], json!(null));
+    assert_eq!(last["files"][0]["citation"]["path"], "src/b.rs");
+    let batch = page["files"].to_string();
+    let verified = run(d, &["fetch", "code", &batch]);
+    assert_eq!(verified, json!({"verified_files":1,"verified_lines":1}));
+    let mut bad = page["files"].clone();
+    bad[0]["lines"][0][1] = json!("forged");
+    assert!(
+        !cli(d, &["fetch", "code", &bad.to_string()])
+            .status
+            .success()
+    );
+    assert!(
+        !cli(d, &["identifier", "code", "other", "--cursor", cursor])
+            .status
+            .success()
+    );
+    std::fs::write(d.join("src/b.rs"), "fn needle() { changed(); }").unwrap();
+    git(d, &["commit", "-qam", "changed"]);
+    run(
+        d,
+        &[
+            "ingest-code",
+            "code",
+            d.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    for args in [&next[..], &["fetch", "code", &batch]] {
+        let out = cli(d, args);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("stale"));
+    }
+}
+
+#[test]
+fn ranked_pages_stop_at_exact_end() {
+    let root = fixture();
+    let d = root.path();
+    let first = run(d, &["search", "code", r#"{"size":1}"#]);
+    assert_eq!(first["coverage"]["next_from"], 1);
+    for offset in [1, 2, 3] {
+        let page = run(
+            d,
+            &[
+                "search",
+                "code",
+                &json!({"size":1,"from":offset}).to_string(),
+            ],
+        );
+        assert_eq!(page["coverage"]["has_more"], false);
+        assert_eq!(page["coverage"]["truncated"], false);
+        assert_eq!(page["coverage"]["complete"], false);
+        assert_eq!(page["coverage"]["next_from"], json!(null));
+    }
+}
+
+#[test]
+fn byte_budget_and_line_limits_never_silently_drop_matches() {
+    let root = fixture();
+    let d = root.path();
+    let line = format!("word  {}", "é".repeat(32765));
+    std::fs::write(
+        d.join("src/a.rs"),
+        format!("{line}\nword\n{}", "word\n".repeat(256)),
+    )
+    .unwrap();
+    git(d, &["commit", "-qam", "large"]);
+    run(
+        d,
+        &[
+            "ingest-code",
+            "code",
+            d.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    let page = run(d, &["identifier", "code", "word", "--limit", "256"]);
+    assert_eq!(page["occurrences"], 1);
+    let fetch = |files: &serde_json::Value| cli(d, &["fetch", "code", &files.to_string()]);
+    assert!(fetch(&page["files"]).status.success());
+    let mut bad = page["files"].clone();
+    bad[0]["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([2, "word"]));
+    assert!(!fetch(&bad).status.success());
+    let next = run(
+        d,
+        &[
+            "identifier",
+            "code",
+            "word",
+            "--cursor",
+            page["coverage"]["next_cursor"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(next["occurrences"], 256);
+    assert_eq!(next["coverage"]["has_more"], true);
+    let mut too_many = next["files"].clone();
+    too_many[0]["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!([258, "word"]));
+    assert!(!fetch(&too_many).status.success());
+    for n in ["0", "257"] {
+        assert!(
+            !cli(d, &["identifier", "code", "word", "--limit", n])
+                .status
+                .success()
+        );
     }
 }

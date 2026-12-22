@@ -1,4 +1,4 @@
-use crate::evidence::{Citation, digest};
+use crate::citation::{Citation, digest};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};

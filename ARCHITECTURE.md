@@ -211,7 +211,7 @@ finds absent IDs inside the immediate write transaction. Upserts and deletes
 use the same derived-index maintenance, Session capture and receipt as bulk.
 Index creation is separate. A failed initial load can leave an empty index.
 
-`vecsearch-server/src/evidence.rs` checks each citation against the indexed
+`vecsearch-server/src/citation.rs` checks each citation against the indexed
 document and recomputes the span digest. One terms query reads a span batch in
 one snapshot. A changed citation fails the batch before delivery. Missing
 documents produce incomplete coverage. The host trusts the importer and index
@@ -232,6 +232,18 @@ common revision and each file digest. Exact identifier search and file
 fetch both use this path. The file check is SHA-256 over the compact JSON
 array of index, path, revision and file SHA-256. Missing or changed files
 reject the entire file batch.
+
+For bounded identifier pages the cursor binds the line offset to the query
+and the ordered file checks. A refreshed snapshot invalidates the cursor.
+Each request still scans the bounded index. Passing the files and lines
+to `fetch` checks the whole batch against one snapshot and returns counts.
+The limits apply to cited text, line count and file count. They do not
+cap the encoded JSON size or the cost of scanning the index.
+
+`vecsearch-server/src/evidence.rs` reports ranked pagination separately
+from answer completeness. Known remaining hits set `has_more` to true.
+Only a reliable exact end sets it to false. Offset pagination across
+separate ranked calls does not pin a snapshot.
 
 Single-shard top-level lexical queries probe one extra candidate. When it
 exists, `hits.total.relation` is `gte` and the count is a lower bound. The

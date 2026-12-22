@@ -136,6 +136,31 @@ fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
         let answer = &exact["result"]["structuredContent"];
         assert_eq!(*answer, common::run(dir, &["identifier", "code", "needle"]));
         let files = &answer["files"];
+        let first = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle","limit":1}}),
+        );
+        let page = &first["result"]["structuredContent"];
+        assert_eq!(
+            *page,
+            common::run(dir, &["identifier", "code", "needle", "--limit", "1"])
+        );
+        let verified = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":page["files"]}}),
+        );
+        assert_eq!(
+            verified["result"]["structuredContent"],
+            json!({"verified_files":1,"verified_lines":1})
+        );
+        let last = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle","cursor":page["coverage"]["next_cursor"]}}),
+        );
+        assert_eq!(
+            last["result"]["structuredContent"]["coverage"]["has_more"],
+            false
+        );
         let citations = json!([files[1]["citation"], files[0]["citation"]]);
         let read = rpc(
             "tools/call",

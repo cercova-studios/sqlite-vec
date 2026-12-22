@@ -1,4 +1,4 @@
-use crate::evidence::{Citation, checked, digest, stale};
+use crate::citation::{Citation, checked, digest, stale};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -113,7 +113,137 @@ fn snapshot(
         .collect()
 }
 
-pub fn search(engine: &Engine, index: &str, name: &str, cancel: Cancel) -> Result<Value, DslError> {
+const MAX_LINES: usize = 256;
+const MAX_BYTES: usize = 65536;
+const MAX_FILES: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    index: String,
+    name: String,
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+impl Request {
+    pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, DslError> {
+        let usage = || {
+            DslError::invalid(
+                "invalid identifier arguments",
+                "use identifier INDEX NAME [--limit 1..256] [--cursor TOKEN]",
+            )
+        };
+        let index = args.next().ok_or_else(usage)?;
+        let name = args.next().ok_or_else(usage)?;
+        let mut limit = None;
+        let mut cursor = None;
+        while let Some(flag) = args.next() {
+            let value = args.next().ok_or_else(usage)?;
+            match flag.as_str() {
+                "--limit" if limit.is_none() => limit = Some(value.parse().map_err(|_| usage())?),
+                "--cursor" if cursor.is_none() => cursor = Some(value),
+                _ => return Err(usage()),
+            }
+        }
+        Ok(Self {
+            index,
+            name,
+            limit,
+            cursor,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Excerpt {
+    citation: FileCitation,
+    lines: Vec<(usize, String)>,
+}
+
+fn page_cursor(snapshot: &str, offset: usize) -> String {
+    format!("{offset}.{}", digest(&format!("{snapshot}:{offset}")))
+}
+
+fn resume(cursor: Option<&str>, snapshot: &str) -> Result<usize, DslError> {
+    let Some(token) = cursor else { return Ok(0) };
+    let offset = token
+        .split_once('.')
+        .and_then(|(n, _)| n.parse().ok())
+        .ok_or_else(stale)?;
+    if offset == 0 || token != page_cursor(snapshot, offset) {
+        return Err(stale());
+    }
+    Ok(offset)
+}
+
+#[derive(Default)]
+struct Page {
+    files: Vec<Excerpt>,
+    occurrences: usize,
+    returned: usize,
+    bytes: usize,
+}
+
+impl Page {
+    fn push(
+        &mut self,
+        limit: Option<usize>,
+        path: &str,
+        check: &str,
+        number: usize,
+        line: &str,
+        count: usize,
+    ) -> Result<bool, DslError> {
+        let new_file = self.files.last().is_none_or(|f| f.citation.path != path);
+        if let Some(max) = limit {
+            if self.returned == max
+                || self.bytes + line.len() > MAX_BYTES
+                || (new_file && self.files.len() == MAX_FILES)
+            {
+                return Ok(false);
+            }
+        } else if self.returned == 65536 {
+            return Err(DslError::invalid(
+                "more than 65536 matching lines",
+                "use --limit to page results",
+            ));
+        }
+        if new_file {
+            self.files.push(Excerpt {
+                citation: FileCitation {
+                    path: path.into(),
+                    check: check.into(),
+                },
+                lines: Vec::new(),
+            });
+        }
+        self.files
+            .last_mut()
+            .unwrap()
+            .lines
+            .push((number, line.into()));
+        self.bytes += line.len();
+        self.occurrences += count;
+        self.returned += 1;
+        Ok(true)
+    }
+}
+
+pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value, DslError> {
+    let Request {
+        index,
+        name,
+        limit,
+        cursor,
+    } = request;
+    if limit.is_some_and(|n| !(1..=MAX_LINES).contains(&n)) {
+        return Err(DslError::invalid(
+            "invalid page limit",
+            "use 1 to 256 lines",
+        ));
+    }
     let mut chars = name.chars();
     if !chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) || !chars.all(is_xid_continue) {
         return Err(DslError::invalid(
@@ -121,35 +251,94 @@ pub fn search(engine: &Engine, index: &str, name: &str, cancel: Cancel) -> Resul
             "use a case-sensitive name such as parse_args",
         ));
     }
-    let mut files = Vec::new();
-    let mut occurrences = 0;
-    let mut remaining = 65536usize;
-    for (path, file) in snapshot(engine, index, &cancel)? {
-        let mut lines = Vec::new();
-        for (i, line) in file.body.lines().enumerate() {
-            let count = line
-                .split(|c| !is_xid_continue(c))
-                .filter(|word| *word == name)
-                .count();
-            if count > 0 {
-                remaining = remaining.checked_sub(1).ok_or_else(|| {
-                    DslError::invalid("more than 65536 matching lines", "index a smaller folder")
-                })?;
-                occurrences += count;
-                lines.push((i + 1, line));
-            }
-        }
-        if !lines.is_empty() {
-            let citation = FileCitation {
-                check: file.check(index, &path),
-                path,
-            };
-            files.push(json!({"citation":citation,"lines":lines}));
+    let source = snapshot(engine, &index, &cancel)?;
+    let limit = limit.or_else(|| cursor.as_ref().map(|_| MAX_LINES));
+    let checks: Vec<_> = source
+        .iter()
+        .map(|(path, file)| file.check(&index, path))
+        .collect();
+    let identity = digest(&json!([name, checks]).to_string());
+    let offset = resume(cursor.as_deref(), &identity)?;
+    let matches = source
+        .iter()
+        .zip(&checks)
+        .flat_map(|((path, file), check)| {
+            let name = &name;
+            file.body.lines().enumerate().filter_map(move |(i, line)| {
+                let count = line
+                    .split(|c| !is_xid_continue(c))
+                    .filter(|word| *word == name)
+                    .count();
+                (count > 0).then_some((path, check, i + 1, line, count))
+            })
+        });
+    let mut page = Page::default();
+    let mut more = false;
+    for (path, check, number, line, count) in matches.skip(offset) {
+        if !page.push(limit, path, check, number, line, count)? {
+            more = true;
+            break;
         }
     }
+    let Page {
+        files,
+        occurrences,
+        returned,
+        ..
+    } = page;
+    if returned == 0 && more {
+        return Err(DslError::invalid(
+            "matching line exceeds 65536 bytes",
+            "use unpaged identifier search",
+        ));
+    }
+    if offset > 0 && returned == 0 {
+        return Err(stale());
+    }
+    let next = more.then(|| page_cursor(&identity, offset + returned));
     Ok(
-        json!({"files":files,"occurrences":occurrences,"coverage":{"complete":true,"truncated":false}}),
+        json!({"files":files,"occurrences":occurrences,"coverage":{"complete":offset==0 && !more,
+        "truncated":more,"has_more":more,"next_cursor":next}}),
     )
+}
+
+pub fn verify(
+    engine: &Engine,
+    index: &str,
+    excerpts: Vec<Excerpt>,
+    cancel: Cancel,
+) -> Result<Value, DslError> {
+    let lines: usize = excerpts.iter().map(|e| e.lines.len()).sum();
+    let bytes: usize = excerpts
+        .iter()
+        .flat_map(|e| &e.lines)
+        .map(|(_, s)| s.len())
+        .sum();
+    if !(1..=MAX_FILES).contains(&excerpts.len())
+        || lines > MAX_LINES
+        || bytes > MAX_BYTES
+        || excerpts.iter().any(|e| e.lines.is_empty())
+    {
+        return Err(DslError::invalid(
+            "invalid verification batch",
+            "pass one bounded identifier page with at least one line",
+        ));
+    }
+    let mut files = snapshot(engine, index, &cancel)?;
+    for excerpt in &excerpts {
+        let FileCitation { path, check } = &excerpt.citation;
+        let file = files.remove(path).ok_or_else(stale)?;
+        if file.check(index, path) != *check {
+            return Err(stale());
+        }
+        let mut actual = file.body.lines().enumerate();
+        for (number, text) in &excerpt.lines {
+            if actual.find(|(i, _)| i + 1 == *number).map(|(_, s)| s) != Some(text.as_str()) {
+                return Err(stale());
+            }
+        }
+    }
+    Ok(json!({"verified_files":excerpts.len(),"verified_lines":lines}))
 }
 
 pub fn fetch(

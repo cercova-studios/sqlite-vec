@@ -15,13 +15,6 @@ struct McpServer {
     tools: Vec<Tool>,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IdentifierRequest {
-    index: String,
-    name: String,
-}
-
 fn build_tools(allow_writes: bool) -> Vec<Tool> {
     let defs = [
         (
@@ -47,14 +40,15 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
         ),
         (
             "identifier",
-            "Find a case-sensitive identifier across all indexed code. Each matching file has numbered lines and one citation for fetch.",
-            json!({"type":"object","properties":{"index":{"type":"string"},"name":{"type":"string"}},
+            "Find a case-sensitive identifier. Set limit for bounded pages. Follow coverage.next_cursor until has_more is false. Pass files to fetch to verify lines.",
+            json!({"type":"object","properties":{"index":{"type":"string"},"name":{"type":"string"},
+                "limit":{"type":"integer","minimum":1,"maximum":256},"cursor":{"type":"string"}},
                 "required":["index","name"],"additionalProperties":false}),
             true,
         ),
         (
             "fetch",
-            "Verify 1 to 64 distinct span citations from search or file citations from identifier in request order. Use one kind per batch.",
+            "Pass identifier files as citations to check up to 256 lines and 65536 text bytes without returning bodies. Bare file or span citations return full text. Use one kind per batch.",
             json!({
                 "type":"object",
                 "properties":{
@@ -214,10 +208,10 @@ impl ServerHandler for McpServer {
                     )
                 }
                 "identifier" => {
-                    let IdentifierRequest { index, name } = serde_json::from_value(args).map_err(|_| {
+                    let request = serde_json::from_value(args).map_err(|_| {
                         DslError::invalid("invalid identifier request", "pass index and name")
                     })?;
-                    let data = crate::identifier::search(&engine, &index, &name, Some(cancel_worker))?;
+                    let data = crate::identifier::search(&engine, request, Some(cancel_worker))?;
                     Ok((data.to_string(), data))
                 }
                 "fetch" => {

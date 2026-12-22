@@ -60,6 +60,30 @@ comments and strings. Each line appears once even if it contains several
 occurrences. The count includes every occurrence. Files sort by path and
 lines by number. An absent name returns an empty `files` array.
 
+### Verify a page without returning file bodies
+
+```sh
+"$vec" --data-dir "$data" identifier code build_tools --limit 32 > "$data/page.json"
+jq '.coverage' "$data/page.json"
+if jq -e '.files | length > 0' "$data/page.json" >/dev/null; then
+  jq '.files' "$data/page.json" | "$vec" --data-dir "$data" fetch code -
+fi
+```
+
+When `coverage.has_more` is true, repeat the identifier request with
+`--cursor TOKEN` using `coverage.next_cursor`. Keep the name and limit
+unchanged. Stop at false. Restart from the beginning after a stale cursor.
+In MCP, set `limit` and `cursor` on `identifier` and pass the page's entire
+`files` array as `citations` to `fetch`. The occurrence count is per page.
+
+Choose a limit from 1 to 256 lines. Each bounded page contains at most
+64 files and 65,536 UTF-8 bytes of line text. Metadata and JSON escaping add bytes.
+A single oversized matching line causes an error when it reaches the front
+of a page. Use unpaged search for that case. Verification checks the file
+citations and ordered line numbers and text in one snapshot. It returns
+`verified_files` and `verified_lines` or rejects the whole batch. It does
+not prove that the caller supplied every matching line.
+
 Both operations scan and verify the whole indexed snapshot in memory.
 Use a dedicated code index. Search rejects more than 65,536 matching
 lines without returning a partial result. Check the import receipt for
@@ -67,11 +91,13 @@ skipped files before treating the result as exhaustive for the folder.
 
 ## Read results safely
 
-- Check `coverage.complete`. It refers to matching indexed documents. It says
-  nothing about skipped files, relevance or completeness of an answer.
-  `truncated` means the result window omitted known hits. An approximate,
-  multi-shard or compound search can have both flags false. A total with
-  relation `gte` is a lower bound.
+- Check `coverage.complete` for single-response coverage. A final page can
+  omit earlier matches. `truncated` means known matches remain after the page.
+  For ranked search use `coverage.next_from` as the next `from` offset.
+  Stop at `has_more: false`. A null `has_more` means the end is unknown.
+  If more hits remain but there is no offset, check for a zero page size
+  or the 10,000-hit window limit. Keep the ranked index fixed while paging.
+  A total with relation `gte` is a lower bound.
 - Pass 1 to 64 distinct span citations from the same index to `fetch`. It returns
   rows in request order and reports absent IDs in `coverage.missing_ids`.
   A stale citation rejects the whole batch. Search again to obtain current

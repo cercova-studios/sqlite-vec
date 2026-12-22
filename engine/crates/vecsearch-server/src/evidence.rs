@@ -1,6 +1,6 @@
-use serde::{Deserialize, Serialize};
+use crate::citation::{Citation, checked, stale};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool};
 use vecsearch_core::Engine;
@@ -8,38 +8,6 @@ use vecsearch_dsl::{
     DslError, Hit, OutputFormat, Query, RenderOptions, SearchRequest, SearchResponse, TermsQuery,
     render_search,
 };
-
-pub fn digest(text: &str) -> String {
-    format!("{:x}", Sha256::digest(text.as_bytes()))
-}
-
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Citation {
-    pub index: String,
-    pub id: String,
-    pub revision: String,
-    pub path: String,
-    pub file_sha256: String,
-    pub span_sha256: String,
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub line_start: usize,
-    pub line_end: usize,
-}
-
-pub(crate) fn stale() -> DslError {
-    DslError::Conflict {
-        reason: "stale or invalid code citation".into(),
-        hint: "search the current index again".into(),
-    }
-}
-
-impl Citation {
-    fn check(&self) -> String {
-        digest(&serde_json::to_string(self).expect("serialize citation"))
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -68,30 +36,11 @@ impl Locator {
     }
 }
 
-pub(crate) fn checked(hit: &Hit) -> Result<(Citation, &str), DslError> {
-    let doc = hit.source.as_ref().ok_or_else(stale)?;
-    let span: Citation = serde_json::from_value(doc["code_span"].clone()).map_err(|_| stale())?;
-    let body = doc["body"].as_str().ok_or_else(stale)?;
-    if hit.index != span.index
-        || hit.id != span.id
-        || doc["code_id"] != hit.id
-        || doc["path"] != span.path
-        || body.is_empty()
-        || body.len() > 4096
-        || span.line_start == 0
-        || span.line_end.checked_sub(span.line_start) != Some(body.lines().count() - 1)
-        || span.byte_end.checked_sub(span.byte_start) != Some(body.len())
-        || span.span_sha256 != digest(body)
-    {
-        return Err(stale());
-    }
-    Ok((span, body))
-}
-
 fn coverage(resp: &SearchResponse, req: &SearchRequest) -> Value {
     let total = resp.hits.total.value;
     let returned = resp.hits.hits.len();
-    let truncated = (returned as u64) < total;
+    let end = req.from + returned;
+    let truncated = (end as u64) < total;
     let exhaustive = matches!(
         &req.query,
         None | Some(
@@ -104,15 +53,23 @@ fn coverage(resp: &SearchResponse, req: &SearchRequest) -> Value {
                 | Query::MultiMatch(_),
         )
     );
-    let complete = exhaustive
+    let reliable = exhaustive
         && req.knn.is_none()
         && resp.shards.total == 1
         && resp.shards.successful == 1
-        && !truncated
         && !resp.timed_out
-        && !resp.strategy.approximate
-        && resp.hits.total.relation == "eq";
-    json!({"returned":returned,"complete":complete,"truncated":truncated,"missing_ids":[]})
+        && !resp.strategy.approximate;
+    let has_more = if truncated {
+        Some(true)
+    } else if reliable && resp.hits.total.relation == "eq" {
+        Some(false)
+    } else {
+        None
+    };
+    let next = (truncated && returned > 0 && end < 10_000).then_some(end);
+    let complete = req.from == 0 && has_more == Some(false);
+    json!({"returned":returned,"complete":complete,"truncated":truncated,"missing_ids":[],
+        "has_more":has_more,"next_from":next})
 }
 
 fn line_query<'a>(req: &'a SearchRequest, opts: &RenderOptions) -> Option<&'a str> {
@@ -218,6 +175,7 @@ pub struct Fetch {
 pub enum Batch {
     Spans(Vec<Locator>),
     Files(Vec<crate::identifier::FileCitation>),
+    Lines(Vec<crate::identifier::Excerpt>),
 }
 
 pub fn fetch(
@@ -227,6 +185,7 @@ pub fn fetch(
 ) -> Result<Value, DslError> {
     let Fetch { index, citations } = request;
     let citations = match citations {
+        Batch::Lines(lines) => return crate::identifier::verify(engine, &index, lines, cancel),
         Batch::Files(files) => return crate::identifier::fetch(engine, &index, files, cancel),
         Batch::Spans(spans) => spans,
     };

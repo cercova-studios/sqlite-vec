@@ -1,3 +1,4 @@
+mod citation;
 mod config;
 mod evidence;
 mod identifier;
@@ -28,7 +29,7 @@ commands:
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
-  identifier <index> <name>            Find exact code identifiers with file citations
+  identifier <index> <name> [--limit N] [--cursor TOKEN]  Find cited lines
   fetch <index> [citations-json|-]      Verify and read 1 to 64 span or file citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
@@ -659,9 +660,8 @@ async fn run() -> Result<i32, DslError> {
             Ok(0)
         }
         "identifier" => {
-            let [index, name]: [String; 2] = args.collect::<Vec<_>>().try_into()
-                .map_err(|_| DslError::invalid("invalid identifier arguments", "use identifier INDEX NAME"))?;
-            println!("{}", identifier::search(&engine, &index, &name, None)?);
+            let request = identifier::Request::parse(args)?;
+            println!("{}", identifier::search(&engine, request, None)?);
             Ok(0)
         }
         "fetch" => cmd_fetch(&engine, args),
