@@ -1,0 +1,29 @@
+ARCHITECTURE.md
+  s_982f7d27a2aa02::t_9e36d815905681 274-279
+docs/trace-store.md
+  s_982f7d27a2aa02::t_a1129181262f72 449-476
+engine/crates/trace-store/src/agent.rs
+  s_982f7d27a2aa02::t_68acbc15073183 65,67-68
+engine/crates/trace-store/src/agent_tests.rs
+  s_982f7d27a2aa02::t_625101457ddab2 5-47
+engine/crates/trace-store/src/lib.rs
+  s_982f7d27a2aa02::t_80a0752744e741 28
+engine/crates/trace-store/src/window_receipt.rs
+  s_982f7d27a2aa02::t_71424a7d907f4e 1-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "de99bd02a4d815132a4c334a845b641823dc9aab",
+  "prompts": {},
+  "sessions": {
+    "s_982f7d27a2aa02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
