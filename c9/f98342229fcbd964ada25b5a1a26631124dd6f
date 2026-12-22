@@ -1,0 +1,43 @@
+engine/crates/trace-store/src/checkpoint/tests.rs
+  s_ebe5ef68d37190::t_1f9452eed782c1 114-125,128,130
+  s_ebe5ef68d37190::t_ed653d6e23b44b 57,60-62,65-66,70-76,81-92,98-106,306-313,315-319
+  s_ebe5ef68d37190::t_91b99222bbdc0c 54-56,67-69,136-137,303-305,314,320
+  s_ebe5ef68d37190::t_0ffb6fce1e3593 53,58-59,63-64,77-80,93-97,107-113,129,131-135,231-232,296-297,455-456,462-463
+  s_ebe5ef68d37190::t_e268ca22927f57 261-262,265,269
+  s_ebe5ef68d37190::t_73b47274d6be97 126-127
+docs/trace-store.md
+  s_ebe5ef68d37190::t_0ffb6fce1e3593 866-878
+  s_ebe5ef68d37190::t_6b604f28f43401 855-858,861-864
+  s_ebe5ef68d37190::t_1c50e5daf87fc0 848-850,865
+  s_3bc9718e463817::t_5e394ad9b6457f 879
+engine/crates/trace-store/src/checkpoint.rs
+  s_ebe5ef68d37190::t_e268ca22927f57 329,331,376-411,413-416,440-450,459,461,477,489,495-506,512,534-541
+  s_ebe5ef68d37190::t_6b604f28f43401 353-354
+ARCHITECTURE.md
+  s_ebe5ef68d37190::t_6b604f28f43401 265-267
+  s_ebe5ef68d37190::t_0ffb6fce1e3593 275-279
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c9f98342229fcbd964ada25b5a1a26631124dd6f",
+  "prompts": {},
+  "sessions": {
+    "s_3bc9718e463817": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
