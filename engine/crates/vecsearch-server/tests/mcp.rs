@@ -241,3 +241,47 @@ fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
         );
     });
 }
+
+#[test]
+fn python_call_pages_match_cli_with_scope_inside_the_budget() {
+    let fixture = common::fixture();
+    let d = fixture.path();
+    std::fs::write(
+        d.join("src/calls.py"),
+        "def needle(): pass\n".to_owned() + &"obj.needle() # needle()\n".repeat(3000),
+    )
+    .unwrap();
+    common::git(d, &["add", "src"]);
+    common::git(d, &["commit", "-qm", "calls"]);
+    common::run(
+        d,
+        &[
+            "ingest-code",
+            "code",
+            d.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    with_data(&d.join("data"), &[], |rpc| {
+        let mut args = json!({"index":"code","name":"needle","kind":"call"});
+        let mut total = 0;
+        for _ in 0..3 {
+            let response = rpc("tools/call", json!({"name":"identifier","arguments":args}));
+            let page = &response["result"]["structuredContent"];
+            assert!(page.to_string().len() < 65536);
+            if total == 0 {
+                assert_eq!(
+                    *page,
+                    common::run(d, &["identifier", "code", "needle", "--kind", "call"])
+                );
+                assert_eq!(page["coverage"]["has_more"], true);
+            }
+            total += page["verification"]["verified_lines"].as_u64().unwrap();
+            if page["coverage"]["has_more"] == false {
+                break;
+            }
+            args["cursor"] = page["coverage"]["next_cursor"].clone();
+        }
+        assert_eq!(total, 3000);
+    });
+}

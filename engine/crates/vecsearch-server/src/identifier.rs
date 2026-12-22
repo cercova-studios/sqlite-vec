@@ -1,4 +1,5 @@
 use crate::citation::{Citation, checked, digest, stale};
+use crate::python_sites::{Kind, Sites};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -122,6 +123,7 @@ const MAX_FILES: usize = 64;
 pub struct Request {
     index: String,
     name: String,
+    kind: Option<Kind>,
     limit: Option<usize>,
     max_bytes: Option<usize>,
     cursor: Option<String>,
@@ -159,17 +161,21 @@ impl Request {
         let usage = || {
             DslError::invalid(
                 "invalid identifier arguments",
-                "use identifier INDEX NAME [--limit 1..256 | --max-bytes 1024..65536] [--cursor TOKEN]",
+                "use identifier INDEX NAME [--kind definition|call] [--limit 1..256 | --max-bytes 1024..65536] [--cursor TOKEN]",
             )
         };
         let index = args.next().ok_or_else(usage)?;
         let name = args.next().ok_or_else(usage)?;
         let mut limit = None;
+        let mut kind = None;
         let mut max_bytes = None;
         let mut cursor = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(usage)?;
             match flag.as_str() {
+                "--kind" if kind.is_none() => {
+                    kind = Some(serde_json::from_value(Value::String(value)).map_err(|_| usage())?)
+                }
                 "--limit" if limit.is_none() => limit = Some(value.parse().map_err(|_| usage())?),
                 "--max-bytes" if max_bytes.is_none() => {
                     max_bytes = Some(value.parse().map_err(|_| usage())?)
@@ -181,6 +187,7 @@ impl Request {
         Ok(Self {
             index,
             name,
+            kind,
             limit,
             max_bytes,
             cursor,
@@ -220,10 +227,14 @@ struct Page {
 }
 
 impl Page {
-    fn envelope(&self, identity: &str, offset: usize, more: bool) -> Value {
+    fn envelope(&self, identity: &str, offset: usize, more: bool, scope: Option<&Value>) -> Value {
         let next = more.then(|| page_cursor(identity, offset + self.returned));
-        json!({"occurrences":self.occurrences,"coverage":{"complete":offset==0 && !more,
-            "truncated":more,"has_more":more,"next_cursor":next}})
+        let mut data = json!({"occurrences":self.occurrences,"coverage":{"complete":offset==0 && !more,
+            "truncated":more,"has_more":more,"next_cursor":next}});
+        if let Some(scope) = scope {
+            data["scope"] = scope.clone();
+        }
+        data
     }
 
     // Count the exact bytes added inside the files array, including separators.
@@ -301,6 +312,8 @@ fn byte_page<'a>(
     budget: usize,
     identity: &str,
     offset: usize,
+    scope: Option<&Value>,
+    limit: Option<usize>,
 ) -> Result<(Page, bool), DslError> {
     let mut page = Page::default();
     let mut sizes = Vec::new();
@@ -311,7 +324,10 @@ fn byte_page<'a>(
             more = true;
             break;
         }
-        page.push(None, path, check, number, line, count)?;
+        if !page.push(limit, path, check, number, line, count)? {
+            more = true;
+            break;
+        }
         let size = page.last_size();
         if size > budget - used {
             page.pop(count);
@@ -328,7 +344,7 @@ fn byte_page<'a>(
                 "increase --max-bytes or use unpaged search",
             ));
         }
-        let mut header = page.envelope(identity, offset, more);
+        let mut header = page.envelope(identity, offset, more, scope);
         header["verification"] = receipt(page.files.len(), page.returned);
         header["files"] = json!([]);
         if used + header.to_string().len() + 1 <= budget {
@@ -341,49 +357,83 @@ fn byte_page<'a>(
     }
 }
 
+fn matching_lines<'a>(
+    source: &'a BTreeMap<String, File>,
+    checks: &'a [String],
+    name: &'a str,
+    sites: Option<&'a Sites<'_>>,
+) -> impl Iterator<Item = (&'a String, &'a String, usize, &'a str, usize)> {
+    source
+        .iter()
+        .zip(checks)
+        .flat_map(move |((path, file), check)| {
+            let counts = sites.and_then(|s| s.lines.get(path.as_str()));
+            file.body.lines().enumerate().filter_map(move |(i, line)| {
+                let count = if sites.is_some() {
+                    *counts?.get(&(i + 1))?
+                } else {
+                    line.split(|c| !is_xid_continue(c))
+                        .filter(|word| *word == name)
+                        .count()
+                };
+                (count > 0).then_some((path, check, i + 1, line, count))
+            })
+        })
+}
+
+fn line_page<'a>(
+    matches: impl Iterator<Item = (&'a String, &'a String, usize, &'a str, usize)>,
+    limit: Option<usize>,
+) -> Result<(Page, bool), DslError> {
+    let mut page = Page::default();
+    for (path, check, number, line, count) in matches {
+        if !page.push(limit, path, check, number, line, count)? {
+            return Ok((page, true));
+        }
+    }
+    Ok((page, false))
+}
+
 pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value, DslError> {
     request.validate()?;
     let Request {
         index,
         name,
+        kind,
         limit,
         max_bytes,
         cursor,
     } = request;
     let source = snapshot(engine, &index, &cancel)?;
-    let limit = limit.or_else(|| cursor.as_ref().map(|_| MAX_LINES));
+    let sites = kind
+        .map(|k| {
+            Sites::collect(
+                k,
+                &name,
+                source.iter().map(|(p, f)| (p.as_str(), f.body.as_str())),
+            )
+        })
+        .transpose()?;
+    let scope = sites.as_ref().map(|s| {
+        json!({"language":"python","kind":kind,"files":s.lines.len(),
+            "excluded_files":source.len()-s.lines.len()})
+    });
+    let max_bytes = max_bytes.or(kind.map(|_| MAX_BYTES));
+    let limit = limit.or_else(|| (cursor.is_some() && max_bytes.is_none()).then_some(MAX_LINES));
     let checks: Vec<_> = source
         .iter()
         .map(|(path, file)| file.check(&index, path))
         .collect();
-    let identity = digest(&json!([name, checks]).to_string());
+    let identity = match kind {
+        Some(k) => digest(&json!([name, k, checks]).to_string()),
+        None => digest(&json!([name, checks]).to_string()),
+    };
     let offset = resume(cursor.as_deref(), &identity)?;
-    let matches = source
-        .iter()
-        .zip(&checks)
-        .flat_map(|((path, file), check)| {
-            let name = &name;
-            file.body.lines().enumerate().filter_map(move |(i, line)| {
-                let count = line
-                    .split(|c| !is_xid_continue(c))
-                    .filter(|word| *word == name)
-                    .count();
-                (count > 0).then_some((path, check, i + 1, line, count))
-            })
-        });
-    let matches = matches.skip(offset);
+    let matches = matching_lines(&source, &checks, &name, sites.as_ref()).skip(offset);
     let (page, more) = if let Some(budget) = max_bytes {
-        byte_page(matches, budget, &identity, offset)?
+        byte_page(matches, budget, &identity, offset, scope.as_ref(), limit)?
     } else {
-        let mut page = Page::default();
-        let mut more = false;
-        for (path, check, number, line, count) in matches {
-            if !page.push(limit, path, check, number, line, count)? {
-                more = true;
-                break;
-            }
-        }
-        (page, more)
+        line_page(matches, limit)?
     };
     if page.returned == 0 && more {
         return Err(DslError::invalid(
@@ -394,7 +444,7 @@ pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value
     if offset > 0 && page.returned == 0 {
         return Err(stale());
     }
-    let mut response = page.envelope(&identity, offset, more);
+    let mut response = page.envelope(&identity, offset, more, scope.as_ref());
     if limit.is_some() || max_bytes.is_some() {
         // Verify the actual page against the same snapshot, before delivery.
         response["verification"] = check_lines(&index, source, &page.files)?;

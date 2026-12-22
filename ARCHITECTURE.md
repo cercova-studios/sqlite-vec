@@ -245,6 +245,13 @@ the full compact JSON response plus a newline fits. The server checks
 the final encoded size before delivery. The byte budget excludes MCP
 framing and its duplicate text representation. Neither mode bounds scan work.
 
+For a Python `kind` filter, `vecsearch-server/src/python_sites.rs` parses
+each indexed `.py` file with Tree-sitter in the Rust server. The parser
+walks one tree at a time and counts matching identifier tokens per line.
+The server includes the filter in cursor identity and scope in page sizing.
+It rejects a syntax error before returning evidence. Lexical requests
+skip parsing. The native SQLite extension has no parser dependency.
+
 `vecsearch-server/src/evidence.rs` reports ranked pagination separately
 from answer completeness. Known remaining hits set `has_more` to true.
 Only a reliable exact end sets it to false. Offset pagination across

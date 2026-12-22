@@ -60,6 +60,30 @@ comments and strings. Each line appears once even if it contains several
 occurrences. The count includes every occurrence. Files sort by path and
 lines by number. An absent name returns an empty `files` array.
 
+### Find Python definitions and calls
+
+```sh
+"$vec" --data-dir "$data" ingest-code scripts-code scripts
+"$vec" --data-dir "$data" identifier scripts-code main --kind definition
+"$vec" --data-dir "$data" identifier scripts-code main --kind call
+```
+
+Use `--kind definition` for Python function and method definitions, including
+`async def`. Use `--kind call` for direct and attribute calls such as
+`main()` and `app.main()`. In MCP, pass `kind` to `identifier`. Omit it for
+the default lexical search across all indexed text.
+
+The filter matches the exact spelling of the name in Python syntax.
+It ignores comments and literal text. It does not resolve aliases or
+determine which function runs. A multiline call cites the line containing
+the name, which can differ from the start of the expression.
+
+Check `scope.files` and `scope.excluded_files`. Coverage applies only to
+indexed `.py` files. The request fails if there are none or if Tree-sitter
+reports a parse error. Each filtered page is verified and defaults to
+65,536 bytes. Use a smaller byte budget or a line limit if needed.
+Keep the same kind on every continuation.
+
 ### Retrieve frequent identifiers with a byte budget
 
 ```sh

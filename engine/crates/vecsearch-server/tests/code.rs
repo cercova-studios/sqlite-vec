@@ -563,3 +563,91 @@ fn byte_pages_fit_the_wire_and_resume_without_gaps() {
         assert!(!out.status.success() && out.stdout.is_empty());
     }
 }
+
+#[test]
+fn python_sites_distinguish_calls_definitions_and_prose() {
+    let root = fixture();
+    let d = root.path();
+    let body = r#"# needle()
+text = """needle()"""
+async def needle(x):
+    return obj.needle(x) + needle(x)
+class Other:
+    def needle(self):
+        return (needle)(1)
+x = (obj
+     .needle(2))
+"#;
+    std::fs::write(d.join("src/demo.py"), body).unwrap();
+    git(d, &["add", "src"]);
+    git(d, &["commit", "-qm", "sites"]);
+    let refresh = || {
+        run(
+            d,
+            &[
+                "ingest-code",
+                "code",
+                d.join("src").to_str().unwrap(),
+                "--replace",
+            ],
+        )
+    };
+    refresh();
+    let find = |kind: &str| run(d, &["identifier", "code", "needle", "--kind", kind]);
+    let defs = find("definition");
+    assert_eq!(
+        defs["files"][0]["lines"],
+        json!([[3, "async def needle(x):"], [6, "    def needle(self):"]])
+    );
+    assert_eq!(
+        defs["scope"],
+        json!({"language":"python","kind":"definition","files":1,"excluded_files":2})
+    );
+    let calls = find("call");
+    assert_eq!(
+        calls["files"][0]["lines"],
+        json!([
+            [4, "    return obj.needle(x) + needle(x)"],
+            [7, "        return (needle)(1)"],
+            [9, "     .needle(2))"]
+        ])
+    );
+    assert_eq!(calls["occurrences"], 4);
+    assert_eq!(calls["verification"]["verified_lines"], 3);
+    assert_eq!(run(d, &["identifier", "code", "needle"])["occurrences"], 10);
+    let page = run(
+        d,
+        &[
+            "identifier",
+            "code",
+            "needle",
+            "--kind",
+            "call",
+            "--limit",
+            "1",
+        ],
+    );
+    let cursor = page["coverage"]["next_cursor"].as_str().unwrap();
+    assert!(
+        !cli(
+            d,
+            &[
+                "identifier",
+                "code",
+                "needle",
+                "--kind",
+                "definition",
+                "--cursor",
+                cursor
+            ]
+        )
+        .status
+        .success()
+    );
+    std::fs::write(d.join("src/demo.py"), "def needle(:\n").unwrap();
+    git(d, &["commit", "-qam", "incomplete"]);
+    refresh();
+    let out = cli(d, &["identifier", "code", "needle", "--kind", "call"]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Python"));
+}
