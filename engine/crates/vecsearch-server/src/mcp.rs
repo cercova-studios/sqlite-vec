@@ -7,7 +7,7 @@ use std::sync::{
 use vecsearch_core::Engine;
 use vecsearch_dsl::{
     CreateIndexRequest, DslError, OutputFormat, RenderOptions, SearchRequest, parse_bulk_ndjson,
-    render_bulk, render_error, render_indices, render_search,
+    render_bulk, render_error, render_indices,
 };
 
 struct McpServer {
@@ -25,7 +25,7 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
         ),
         (
             "search",
-            "Execute an ES/OS JSON _search query; returns compact TOON/AXI hits and aggregations.",
+            "Search an index. Code hits include citations for fetch. Check coverage before claiming completeness.",
             json!({
                 "type":"object",
                 "properties":{
@@ -35,6 +35,19 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
                 },
                 "required":["index","query"],
                 "additionalProperties":false
+            }),
+            true,
+        ),
+        (
+            "fetch",
+            "Verify 1 to 64 distinct code citations from search against the same index and return indexed text in request order.",
+            json!({
+                "type":"object",
+                "properties":{
+                    "index":{"type":"string"},
+                    "citations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object"}}
+                },
+                "required":["index","citations"],"additionalProperties":false
             }),
             true,
         ),
@@ -118,6 +131,18 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
         .collect()
 }
 
+impl McpServer {
+    fn require_enabled(&self, name: &str) -> Result<(), ErrorData> {
+        if self.tools.iter().any(|tool| tool.name == name) {
+            return Ok(());
+        }
+        Err(ErrorData::invalid_params(
+            "Tool unavailable. Call tools/list for enabled tools.",
+            None,
+        ))
+    }
+}
+
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -141,12 +166,7 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         // Enforce the same host-selected catalog for direct and discovered calls.
-        if !self.tools.iter().any(|tool| tool.name == request.name) {
-            return Err(ErrorData::invalid_params(
-                "Tool unavailable. Call tools/list for enabled tools.",
-                None,
-            ));
-        }
+        self.require_enabled(&request.name)?;
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         let engine = self.engine.clone();
@@ -168,16 +188,23 @@ impl ServerHandler for McpServer {
                     let raw = serde_json::to_string(&args["query"]).expect("serialize query");
                     let req = SearchRequest::parse_json(&raw)?;
                     let resp = engine.search(index, &req, Some(cancel_worker))?;
-                    let toon = render_search(
+                    crate::evidence::search(
                         &resp,
+                        &req,
                         &RenderOptions {
                             format: OutputFormat::Toon,
                             full,
                             index_hint: Some(index.to_string()),
                             ..Default::default()
                         },
-                    );
-                    Ok((toon, serde_json::to_value(&resp).expect("to_value")))
+                    )
+                }
+                "fetch" => {
+                    let request = serde_json::from_value(args).map_err(|_| {
+                        DslError::invalid("invalid fetch request", "pass index and citations from search")
+                    })?;
+                    let data = crate::evidence::fetch(&engine, request, Some(cancel_worker))?;
+                    Ok((data.to_string(), data))
                 }
                 "get" => {
                     let index = args["index"].as_str().ok_or_else(|| {

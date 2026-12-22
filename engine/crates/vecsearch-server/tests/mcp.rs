@@ -1,3 +1,4 @@
+mod common;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -6,9 +7,17 @@ use std::time::Duration;
 
 fn session(flags: &[&str], check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value)) {
     let dir = tempfile::tempdir().unwrap();
+    with_data(dir.path(), flags, check);
+}
+
+fn with_data(
+    dir: &std::path::Path,
+    flags: &[&str],
+    check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
+) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
         .arg("--data-dir")
-        .arg(dir.path())
+        .arg(dir)
         .arg("mcp")
         .args(flags)
         .stdin(Stdio::piped())
@@ -72,7 +81,7 @@ fn default_denies_direct_writes_and_lists_only_reads() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["indices", "search", "get"]);
+        assert_eq!(names, ["indices", "search", "fetch", "get"]);
         let result = rpc("tools/call", json!({"name":"indices","arguments":{}}));
         assert_eq!(result["result"]["structuredContent"]["indices"], json!([]));
     });
@@ -112,4 +121,36 @@ fn bad_flags_fail_before_opening_data() {
         assert!(!output.status.success());
         assert!(!path.exists());
     }
+}
+
+#[test]
+fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
+    let fixture = common::fixture();
+    let dir = fixture.path();
+    let cli = common::run(dir, &["search", "code", "{}"]);
+    with_data(&dir.join("data"), &[], |rpc| {
+        let found = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":{}}}),
+        );
+        let content = &found["result"]["structuredContent"];
+        assert_eq!(content["citations"], cli["citations"]);
+        assert_eq!(content["coverage"], cli["coverage"]);
+        let mut citations = cli["citations"].clone();
+        citations[1]["byte_end"] = json!(1);
+        let fetch = |citations: &Value| json!({"name":"fetch","arguments":{"index":"code","citations":citations}});
+        let error = rpc("tools/call", fetch(&citations));
+        assert_eq!(error["result"]["isError"], true);
+        assert_eq!(error["result"]["structuredContent"]["status"], 409);
+        assert!(error["result"]["structuredContent"].get("rows").is_none());
+        let good = rpc("tools/call", fetch(&cli["citations"]));
+        assert_eq!(
+            good["result"]["structuredContent"],
+            common::run(dir, &["fetch", "code", &cli["citations"].to_string()])
+        );
+        assert_eq!(
+            rpc("tools/call", json!({"name":"ingest-code","arguments":{}}))["error"]["code"],
+            -32602
+        );
+    });
 }

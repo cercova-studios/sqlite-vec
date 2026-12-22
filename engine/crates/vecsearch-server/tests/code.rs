@@ -1,0 +1,172 @@
+mod common;
+use common::*;
+use serde_json::json;
+
+#[test]
+fn citations_pin_indexed_bytes_and_expire_on_refresh() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let folder = dir.join("src");
+    let folder = folder.to_str().unwrap();
+    let query = r#"{"query":{"match":{"body":"needle"}}}"#;
+    let search = run(dir, &["search", "code", query]);
+    assert_eq!(search["coverage"]["complete"], true);
+    let citations = &search["citations"];
+    assert_eq!(citations.as_array().unwrap().len(), 2);
+    assert_eq!(citations[0]["path"], "src/a.rs");
+    let raw = citations.to_string();
+    std::fs::write(dir.join("src/a.rs"), "fn replaced() {}").unwrap();
+    let fetched = run(dir, &["fetch", "code", &raw]);
+    assert_eq!(fetched["rows"][0]["body"], "fn needle() {} // é\n");
+    assert_eq!(fetched["coverage"]["complete"], true);
+    assert!(!cli(dir, &["ingest-code", "code", folder]).status.success());
+    std::fs::remove_file(dir.join("src/b.rs")).unwrap();
+    git(dir, &["commit", "-qam", "changed"]);
+    run(dir, &["ingest-code", "code", folder, "--replace"]);
+    let stale = cli(dir, &["fetch", "code", &raw]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    assert!(stale.stdout.is_empty());
+    let removed = run(dir, &["fetch", "code", &json!([citations[1]]).to_string()]);
+    assert_eq!(
+        removed["coverage"]["missing_ids"],
+        json!([citations[1]["id"]])
+    );
+    assert_eq!(removed["coverage"]["complete"], false);
+    assert_eq!(
+        run(dir, &["search", "code", query])["hits"]["total"]["value"],
+        0
+    );
+}
+
+#[test]
+fn checked_spans_preserve_utf8_crlf_and_request_order() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let source = format!("{}é\r\nsecond line\n{}", "x".repeat(4095), "λ".repeat(2100));
+    std::fs::write(dir.join("src/a.rs"), &source).unwrap();
+    git(dir, &["commit", "-qam", "long lines"]);
+    let receipt = run(
+        dir,
+        &[
+            "ingest-code",
+            "code",
+            dir.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    let search = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"term":{"path":"src/a.rs"}}}"#,
+        ],
+    );
+    let mut spans = search["citations"].as_array().unwrap().clone();
+    spans.sort_by_key(|s| s["byte_start"].as_u64().unwrap());
+    assert!(spans.len() > 2);
+    spans.reverse();
+    let fetched = run(dir, &["fetch", "code", &json!(spans).to_string()]);
+    let rows = fetched["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), spans.len());
+    let mut end = source.len();
+    for (row, span) in rows.iter().zip(&spans) {
+        assert_eq!(row["citation"], *span);
+        let start = span["byte_start"].as_u64().unwrap() as usize;
+        assert_eq!(span["byte_end"], end);
+        assert_eq!(row["body"], source[start..end]);
+        assert_eq!(
+            span["line_start"],
+            source[..start].matches('\n').count() + 1
+        );
+        assert_eq!(span["line_end"], source[..end].lines().count());
+        end = start;
+    }
+    assert_eq!(end, 0);
+    run(
+        dir,
+        &[
+            "undo",
+            "code",
+            receipt["request_id"].as_str().unwrap(),
+            "--execute",
+        ],
+    );
+    assert_eq!(
+        run(dir, &["search", "code", "{}"])["hits"]["total"]["value"],
+        2
+    );
+}
+
+#[test]
+fn search_pages_and_input_validation() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let page = run(dir, &["search", "code", r#"{"size":1}"#]);
+    assert_eq!(page["coverage"]["truncated"], true);
+    assert_eq!(page["coverage"]["complete"], false);
+    let span = &page["citations"][0];
+    for bad in [json!([]), json!([span, span]), json!(vec![span; 65])] {
+        assert!(
+            !cli(dir, &["fetch", "code", &bad.to_string()])
+                .status
+                .success()
+        );
+    }
+    for field in ["index", "revision", "path", "file_sha256", "span_sha256"] {
+        let mut forged = span.clone();
+        forged[field] = json!("changed");
+        assert!(
+            !cli(dir, &["fetch", "code", &json!([forged]).to_string()])
+                .status
+                .success()
+        );
+    }
+    let projected = run(dir, &["search", "code", r#"{"_source":false}"#]);
+    assert_eq!(projected["citations"], json!([]));
+    let empty = run(
+        dir,
+        &["search", "code", r#"{"query":{"match":{"body":"absent"}}}"#],
+    );
+    assert_eq!(empty["coverage"]["complete"], true);
+    assert_eq!(empty["coverage"]["returned"], 0);
+}
+
+#[test]
+fn fts_page_at_candidate_limit_reports_more_rows() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let folder = dir.join("src");
+    for i in 0..100 {
+        std::fs::write(folder.join(format!("item{i}.rs")), "needle\n").unwrap();
+    }
+    git(dir, &["add", "src"]);
+    git(dir, &["commit", "-qm", "candidate boundary"]);
+    run(
+        dir,
+        &["ingest-code", "code", folder.to_str().unwrap(), "--replace"],
+    );
+    let page = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"match":{"body":"needle"}},"size":100}"#,
+        ],
+    );
+    assert_eq!(page["coverage"]["returned"], 100);
+    assert_eq!(page["coverage"]["complete"], false);
+    assert_eq!(page["coverage"]["truncated"], true);
+    assert_eq!(page["hits"]["total"]["relation"], "gte");
+    let all = run(
+        dir,
+        &[
+            "search",
+            "code",
+            r#"{"query":{"match":{"body":"needle"}},"size":102}"#,
+        ],
+    );
+    assert_eq!(all["coverage"]["complete"], true);
+    assert_eq!(all["hits"]["total"]["value"], 102);
+}

@@ -1,4 +1,6 @@
 mod config;
+mod evidence;
+mod ingest;
 mod http_api;
 mod mcp;
 
@@ -10,7 +12,7 @@ use std::sync::Arc;
 use vecsearch_core::Engine;
 use vecsearch_dsl::{
     CreateIndexRequest, DslError, OutputFormat, RenderOptions, SearchRequest, parse_bulk_ndjson,
-    render_bulk, render_error, render_indices, render_search,
+    render_bulk, render_error, render_indices,
 };
 
 const USAGE: &str = "\
@@ -24,6 +26,8 @@ commands:
   bulk <index> [--request-id ID] [--dry-run]   Ingest NDJSON from stdin
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]
+  ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
+  fetch <index> [citations-json|-]      Verify and read 1 to 64 search citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
   export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
@@ -302,19 +306,15 @@ fn cmd_search(
         SearchRequest::parse_json(&raw)?
     };
     let resp = engine.search(&index, &req, None)?;
-    print!(
-        "{}",
-        render_search(
-            &resp,
-            &RenderOptions {
-                format,
-                fields,
-                full,
-                index_hint: Some(index),
-                ..Default::default()
-            },
-        )
-    );
+    let options = RenderOptions {
+        format,
+        fields,
+        full,
+        index_hint: Some(index),
+        ..Default::default()
+    };
+    let (text, _) = evidence::search(&resp, &req, &options)?;
+    println!("{text}");
     Ok(0)
 }
 
@@ -576,6 +576,26 @@ fn cmd_export_snapshot(
     Ok(0)
 }
 
+fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
+    let usage = || DslError::invalid("invalid fetch arguments", "use fetch INDEX CITATIONS_JSON or pipe a citation array");
+    let index = args.next().ok_or_else(usage)?;
+    let raw = args.next();
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let citations = serde_json::from_str(&read_arg_or_stdin(raw)?).map_err(|_| usage())?;
+    println!("{}", evidence::fetch(engine, evidence::Fetch { index, citations }, None)?);
+    Ok(0)
+}
+
+fn mcp_writes(mut args: impl Iterator<Item = String>) -> Result<bool, DslError> {
+    match (args.next().as_deref(), args.next()) {
+        (None, None) => Ok(false),
+        (Some("--allow-writes"), None) => Ok(true),
+        _ => Err(DslError::invalid("invalid MCP arguments", "use mcp [--allow-writes]")),
+    }
+}
+
 async fn run() -> Result<i32, DslError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ambient = AmbientConfig::discover(&cwd);
@@ -594,16 +614,7 @@ async fn run() -> Result<i32, DslError> {
     };
 
     if cmd == "mcp" {
-        let allow_writes = match (args.next().as_deref(), args.next()) {
-            (None, None) => false,
-            (Some("--allow-writes"), None) => true,
-            _ => {
-                return Err(DslError::invalid(
-                    "invalid MCP arguments",
-                    "use mcp [--allow-writes]",
-                ));
-            }
-        };
+        let allow_writes = mcp_writes(args)?;
         mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes)
             .await
             .map_err(|reason| DslError::Storage { reason })?;
@@ -641,6 +652,11 @@ async fn run() -> Result<i32, DslError> {
         "delete" => cmd_delete(&engine, args, format),
         "bulk" => cmd_bulk(&engine, &ambient, args, format),
         "get" => cmd_get(&engine, args),
+        "ingest-code" => {
+            println!("{}", ingest::ingest(&engine, &args.collect::<Vec<_>>())?);
+            Ok(0)
+        }
+        "fetch" => cmd_fetch(&engine, args),
         "search" => cmd_search(&engine, &ambient, args, format),
         "undo" => cmd_undo(&engine, args, format),
         "optimize" => cmd_optimize(&engine, args, format),

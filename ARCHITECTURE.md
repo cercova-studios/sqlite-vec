@@ -185,7 +185,7 @@ page. Active experiments keep their scratch inputs outside tracked source direct
 
 ## Engine MCP tools
 
-`vecsearch mcp` exposes only `indices`, `search` and `get`. For a trusted client,
+`vecsearch mcp` exposes only `indices`, `search`, `fetch` and `get`. For a trusted client,
 start `vecsearch mcp --allow-writes` to also enable `create_index`, `bulk`,
 `undo` and `optimize`. The flag applies to the whole server process.
 `engine/crates/vecsearch-server/src/mcp.rs` checks each call against the same
@@ -195,6 +195,32 @@ JSON-RPC error `-32602`.
 This controls tool access. The engine still opens its storage normally and
 can create its data directory. CLI data commands and HTTP routes retain their
 own behavior.
+
+### Indexed code citations
+
+The [code search CLI](docs/code-search.md) imports a committed Git subtree.
+`engine/crates/vecsearch-server/src/ingest.rs` pins HEAD once, reads regular
+blobs by object ID and stores UTF-8 spans as ordinary versioned documents.
+Each ID combines the repository-relative path and starting byte offset.
+The server stores the revision, file and span SHA-256 digests, byte range and
+line numbers with the text. Only the local CLI selects a folder.
+
+`Engine::replace_documents` requires a nonempty snapshot and an exact schema
+match on one local SQLite shard. In `vecsearch-core/src/shard.rs`, replacement
+finds absent IDs inside the immediate write transaction. Upserts and deletes
+use the same derived-index maintenance, Session capture and receipt as bulk.
+Index creation is separate. A failed initial load can leave an empty index.
+
+`vecsearch-server/src/evidence.rs` checks each citation against the indexed
+document and recomputes the span digest. One terms query reads the batch in
+one snapshot. A changed citation fails the batch before delivery. Missing
+documents produce incomplete coverage. The host trusts the importer and index
+writers for file identity. Fetch never opens paths supplied by the client.
+
+Single-shard top-level lexical queries probe one extra candidate. When it
+exists, `hits.total.relation` is `gte` and the count is a lower bound. The
+probe stays out of the ranked page and aggregates. Scatter/gather preserves
+the lower bound when any contributing shard reports one.
 
 ## Native cold-search counters
 

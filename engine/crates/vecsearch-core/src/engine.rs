@@ -259,6 +259,16 @@ impl Engine {
         self.router(index)?.bulk(ops, request_id, dry_run)
     }
 
+    /// Replace a single local index atomically, only if its schema still matches.
+    pub fn replace_documents(
+        &self,
+        index: &str,
+        expected: &CreateIndexRequest,
+        documents: &BTreeMap<String, Value>,
+    ) -> Result<BulkResponse, DslError> {
+        self.router(index)?.single()?.replace_documents(expected, documents)
+    }
+
     pub fn bulk_binary(
         &self,
         index: &str,

@@ -7,6 +7,9 @@ Extends the dependency-free C vector extension into a **SQLite-first local datas
 
 ## Components
 
+[Search committed code with vecsearch](docs/code-search.md) and fetch the
+indexed text behind a citation. The CLI and MCP server report incomplete results.
+
 Use the [native Rust trace store](docs/trace-store.md) to investigate Codex and
 Claude Code sessions together through read-only SQL or the
 [local MCP server](docs/trace-store.md#connect-an-mcp-client). For journals with
