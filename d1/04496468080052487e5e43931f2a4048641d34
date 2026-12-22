@@ -1,0 +1,105 @@
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_b3473f6d0956b6::t_ebe6e5d4fa4aa2 390-411
+  s_b3473f6d0956b6::t_332d6cb5d4d27b 84-96,347,350,353,357,360,443
+  s_2d526ab6d382df::t_ec4f335c916d48 300-346,348-349,351-352,354-356,358-359,361-389,412-442,444-462
+engine/crates/vecsearch-server/src/mcp.rs
+  s_b3473f6d0956b6::t_c5ef9210663735 18-26,30-31,36,42,47-54,112,117-118,129,200,211-221,226,228-230,235-238,267-269,396,425,428,433
+  s_b3473f6d0956b6::t_1455c4f7b7b6c6 27-29,32-35,37-41,43-46,113-116,119-128,201-210,222-225,231-234,274-388,390,426,429-432
+docs/agent-onboarding.md
+  s_b3473f6d0956b6::t_56231b639cd31b 125,177-178,209
+engine/crates/vecsearch-dsl/src/lib.rs
+  s_b3473f6d0956b6::t_d00007e4307c70 6
+  s_b3473f6d0956b6::t_83544d66e6c925 7
+engine/crates/vecsearch-dsl/src/request_json.rs
+  s_b0db90e5f8b56a::t_d7a57e492b2e44 1-60,67-78
+  s_b3473f6d0956b6::t_d8a6f83ebd680b 61-66
+engine/crates/vecsearch-server/src/http_api.rs
+  s_b3473f6d0956b6::t_b146bdf821f1b5 133
+engine/crates/vecsearch-core/src/shard.rs
+  s_b3473f6d0956b6::t_1314a72c11dd00 193
+engine/crates/vecsearch-core/src/graph.rs
+  s_b3473f6d0956b6::t_ab19d6d75bbe5a 14-60,64,208,211-220,236,255,283,315-352
+  s_b3473f6d0956b6::t_1a47de519dadbe 65,74,113,120,122-206,221,228,233-234,251,256,282,289,305,307,354
+  s_2d526ab6d382df::t_b83b150d972ffc 1-13,61-63,66-73,75-112,114-119,121,207,209-210,222-227,229-232,235,237-250,252-254,257-281,284-288,290-304,306,308-314,353
+engine/crates/vecsearch-dsl/src/error.rs
+  s_b3473f6d0956b6::t_20288dad1ca5d7 26-27,76,136-139
+  s_99e223ed516d15::t_80afd22b702485 140
+scripts/local_bundle.py
+  s_b3473f6d0956b6::t_eff7bb9717bfb9 105,110,139-145,150,162-163
+engine/crates/vecsearch-core/src/lib.rs
+  s_b3473f6d0956b6::t_ce185a97679380 3
+engine/crates/vecsearch-dsl/src/bulk.rs
+  s_b3473f6d0956b6::t_63a5b4d14c184b 50,88
+docs/graph.md
+  s_b3473f6d0956b6::t_8d764fc7d4852a 1-63
+docs/local-bundle.md
+  s_b3473f6d0956b6::t_3ac9967a9cd470 19,34-36,94,96-97,100-104,107-117
+engine/crates/vecsearch-server/src/frames.rs
+  s_b0db90e5f8b56a::t_d7a57e492b2e44 1-10,12-75,85-108,110-117
+  s_b3473f6d0956b6::t_032e1d772d1b21 11
+  s_b3473f6d0956b6::t_c09c186665916a 76-84,109
+tests/bundle.py
+  s_b3473f6d0956b6::t_fd0a62b6f881dd 144-152,154-197
+engine/crates/vecsearch-dsl/src/mapping.rs
+  s_b3473f6d0956b6::t_a0ba93d1463e69 227
+engine/crates/vecsearch-dsl/src/query.rs
+  s_b3473f6d0956b6::t_22d418d9b33842 544
+ARCHITECTURE.md
+  s_b3473f6d0956b6::t_be6b3ce0221f0d 188-189,200-214
+  s_24a0ce7b3663c7::t_112783b53bdcda 215
+README.md
+  s_b3473f6d0956b6::t_a947f601ea4162 22
+engine/crates/vecsearch-core/src/grpc.rs
+  s_b3473f6d0956b6::t_92825b91f4aee3 116
+engine/crates/vecsearch-server/src/main.rs
+  s_b3473f6d0956b6::t_1e32c482e6258f 7,31-33,618
+  s_b3473f6d0956b6::t_4998ad68703e1f 587-610,696
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d104496468080052487e5e43931f2a4048641d34",
+  "prompts": {},
+  "sessions": {
+    "s_24a0ce7b3663c7": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a27196-5554-7172-bfd9-e687405112d3",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_2d526ab6d382df": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27196-5554-7172-bfd9-e687405112d3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_99e223ed516d15": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b0db90e5f8b56a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b3473f6d0956b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
