@@ -275,6 +275,41 @@ class Stdio(unittest.TestCase):
             self.assertEqual(expected, window())
             self.assertNotIn("event_line", [r[1] for r in writer.execute("PRAGMA index_list(events)")])
 
+    def test_canonical_route_is_selected_before_io(self):
+        db = self.root / "exact.db"
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", ROOT / "examples/traces/child.ndjson", "--db", db,
+            "--scope", "study", "--format", "codex"]))
+        q = dict(snapshot=info["source_sha256"], scope="study", run=1,
+                 ids=[1, 2, 3, 4], anchor=2, budget=1024)
+        config = dict(store=STORE, db=db, scope="study")
+        outer = wire.encode(q)
+        tx = BytesIO()
+        client = wire.Client(tx, BytesIO(), 100000, META)
+        body, route, spent = client.cite_or_direct(outer, **config)
+        self.assertEqual(route, "direct")
+        self.assertEqual(hashlib.sha256(body).hexdigest(),
+                         "5bd8bd0fb0923310593a69e8d35d08c253f16147753c3b609d19694fcaaa812c")
+        argv = [STORE, "cite", "--db", db, "--scope", "study", "--exact-ids"]
+        self.assertEqual(spent, len(outer)+len(body)+1+sum(len(os.fsencode(x))+1 for x in argv))
+        for bad in [outer+b" ", wire.encode(dict(q, snapshot="0"*64)),
+                    wire.encode(dict(q, scope="other")), wire.encode(dict(q, ids=[1,2,3])),
+                    outer.replace(b'"run":1', b'"run":true,"run":1')]:
+            with self.assertRaises(ValueError):
+                client.cite_or_direct(bad, **config)
+        self.assertEqual((tx.getvalue(),client.last_id), (b"",100000))
+        large = wire.encode(dict(q, budget=4096))
+        # No reply. A second attempt against the working store would succeed.
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            client.cite_or_direct(large, **config)
+        self.assertEqual(tx.getvalue().count(b"\n"), 1)
+        with subprocess.Popen([ENGINE/"trace-mcp",db,"study"],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+            peer = wire.Client(proc.stdin, proc.stdout, 100000, META)
+            remote, route, total = peer.cite_or_direct(large, **config)
+            self.assertEqual((remote,route), (body,"mcp"))
+            self.assertLessEqual(total,4096)
+
     def test_citation_budget(self):
         db = self.root / "child.db"
         source = ROOT / "examples/traces/child.ndjson"

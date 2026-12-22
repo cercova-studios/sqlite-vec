@@ -2,6 +2,8 @@
 
 import base64
 import json
+import os
+import subprocess
 from io import BytesIO
 
 
@@ -194,6 +196,55 @@ def decode_delivery(delivery):
     return _citations(q, packet), packet
 
 
+def _canonical(outer):
+    if type(outer) is not bytes or len(outer) > 16384:
+        raise ValueError("Expected bounded JSON bytes")
+    q = _decode(outer.decode())
+    params = dict(name="trace_cite", arguments=arguments(q))
+    if outer != encode(q) or len(outer) >= q["budget"]:
+        raise ValueError("Use compact JSON within the transfer budget")
+    return q, params
+
+
+def _reply_bound(q, request_id, modern):
+    # One header, at most four records (four u64 coordinates plus SHA-256),
+    # and a tag plus an optional signed exit code per observation.
+    count = len(q["ids"])
+    raw = 1 + min(4, count) * (4 * 10 + 32) + count * 11
+    result = dict(content=[], structuredContent={"v1": ""})
+    if modern:
+        result["resultType"] = "complete"
+    reply = encode(dict(jsonrpc="2.0", id=request_id, result=result))
+    largest = 2**63 - 1
+    kind = max(KINDS, key=len)
+    rows = [[i, kind, largest, largest, largest, "0"*64] for i in q["ids"]]
+    final = encode(dict(scope=q["scope"], snapshot=q["snapshot"], run=q["run"], citations=rows))
+    return len(reply) + 1 + (raw * 8 + 5) // 6 + len(final)
+
+
+def _direct(outer, q, store, db, scope):
+    # The native CLI consumes the original request and emits the final JSON.
+    # A separate forwarding hop would require an additional debit.
+    cmd = [store, "cite", "--db", db, "--scope", scope, "--exact-ids"]
+    cost = sum(len(os.fsencode(arg)) + 1 for arg in cmd) + len(outer)
+    if cost + 512 > q["budget"]:
+        raise ValueError("Insufficient space for local error response")
+    proc = subprocess.run(cmd, input=outer, capture_output=True, check=False)
+    spent = cost + len(proc.stdout) + len(proc.stderr)
+    if spent > q["budget"]:
+        raise ValueError("Transfer budget exceeded")
+    if proc.returncode or proc.stderr or not proc.stdout.endswith(b"\n"):
+        raise ValueError(f"Local citation refused after {spent} bytes")
+    final = proc.stdout[:-1]
+    doc = _decode(final.decode())
+    for key in ("scope", "snapshot", "run"):
+        if encode(doc[key]) != encode(q[key]):
+            raise ValueError("Mismatched local citation identity")
+    if encode([row[0] for row in doc["citations"]]) != encode(q["ids"]):
+        raise ValueError("Unexpected citation membership")
+    return final, "direct", spent
+
+
 class Client:
     """Own an initialized, dedicated binary stdio connection. One call at a time."""
 
@@ -202,10 +253,13 @@ class Client:
         self.last_id = last_id
         self.meta = meta
 
+    def _frame(self, params):
+        return encode(dict(jsonrpc="2.0", id=self.last_id + 1, method="tools/call", params=params)) + b"\n"
+
     def _exchange(self, params, remaining):
+        frame = self._frame(params)
         self.last_id += 1
         request_id = self.last_id
-        frame = encode(dict(jsonrpc="2.0", id=request_id, method="tools/call", params=params)) + b"\n"
         if len(frame) >= remaining:
             raise ValueError("Transfer budget exceeded")
         if self.stdin.write(frame) != len(frame):
@@ -223,18 +277,26 @@ class Client:
 
     def cite(self, outer, *, attempts=1):
         """Retry only busy errors. Never accept detached response data or byte estimates."""
-        if type(outer) is not bytes or len(outer) > 16384:
-            raise ValueError("Expected bounded JSON bytes")
-        q = _decode(outer.decode())
-        params = dict(name="trace_cite", arguments=arguments(q))
-        if len(outer) != len(encode(q)) or len(outer) >= q["budget"]:
-            raise ValueError("Use compact JSON within the transfer budget")
+        q, params = _canonical(outer)
         raw, spent = self._call(params, len(outer), q["budget"], attempts)
         packet = _records(raw)
         final = _citations(q, packet)
         if spent + len(final) > q["budget"]:
             raise ValueError("Transfer budget exceeded")
         return final, packet, spent + len(final)
+
+    def cite_or_direct(self, outer, *, store, db, scope):
+        """Choose one trusted route before I/O. Return JSON, route and charged bytes."""
+        q, params = _canonical(outer)
+        if q["scope"] != scope:
+            raise ValueError("Wrong configured scope")
+        if self.meta is not None:
+            params["_meta"] = self.meta
+        bound = _reply_bound(q, self.last_id + 1, self.meta is not None)
+        if len(outer) + len(self._frame(params)) + max(512, bound) > q["budget"]:
+            return _direct(outer, q, store, db, scope)
+        final, _, spent = self.cite(outer)
+        return final, "mcp", spent
 
     def cite_packed(self, outer, *, attempts=1):
         q = unpack_request(outer)

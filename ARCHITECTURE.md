@@ -226,6 +226,13 @@ observation. V2 also checks the ordered IDs on the server. The client must
 count its actual bytes and verify the ordered IDs before delivery. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
 
+For exact JSON, `WindowReader::cite_exact` verifies all observation IDs
+and keeps the full checked window local. The reference client's opt-in
+`cite_or_direct` chooses a single route before I/O. It uses the host's
+trusted local CLI when it cannot bound the MCP exchange within the cap.
+The canonical request and response then cross the local CLI boundary
+once. The client reports this as direct delivery. A failed call is terminal.
+
 `trace_store::diagnostics::inspect` reads one pinned JSONL prefix directly.
 It checks Codex timing or Claude Code ancestry, matches requests and
 compares successful same-target reads. The optional second `boundary`

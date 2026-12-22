@@ -151,6 +151,16 @@ class TraceStore(unittest.TestCase):
         self.assertEqual(body["snapshot"], pin)
         self.assertEqual([r[:3] for r in body["citations"]],
                          [[2,"model",2],[3,"call",2],[4,"result",3]])
+        exact = [*cmd, "--exact-ids"]
+        all_ids = json.dumps(query | {"ids": [2,3,4]}, separators=(",", ":")).encode()
+        self.assertEqual(subprocess.check_output(exact, input=all_ids), first)
+        room = 1024 - len(first) - len(all_ids) - sum(len(os.fsencode(x))+1 for x in exact)
+        self.assertGreaterEqual(room, 0)
+        self.assertEqual(subprocess.check_output(exact, input=all_ids+b" "*room), first)
+        for invalid in [raw, all_ids+b" "*(room+1), all_ids.replace(b"1024",b"1023")]:
+            refused = subprocess.run(exact, input=invalid, capture_output=True)
+            self.assertEqual(refused.returncode, 1)
+            self.assertNotIn("citations", json.loads(refused.stdout))
         for _, _, _, start, length, digest in body["citations"]:
             self.assertEqual(hashlib.sha256(source.read_bytes()[start:start+length]).hexdigest(), digest)
         pad = 1024 - len(first) - len(raw) - sum(len(os.fsencode(arg))+1 for arg in cmd)
