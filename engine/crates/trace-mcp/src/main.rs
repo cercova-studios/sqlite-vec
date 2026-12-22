@@ -70,7 +70,7 @@ fn tools() -> Vec<Tool> {
         ),
         (
             "trace_cite",
-            "Send one pinned investigation using v1 JSON or v2 packed client framing. Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
+            "Send one pinned investigation. Use v1 for named JSON, v2 for binary frames or v3 for compact JSON envelopes with local decoding. Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
             json!({"v1":{"type":"string","minLength":47,"maxLength":1024,"pattern":"^[A-Za-z0-9_-]+$"}}),
             vec![],
             json!({"v1":{"type":"string"}}),
@@ -93,7 +93,8 @@ fn tools() -> Vec<Tool> {
             "required":required,"additionalProperties":false});
             if name == "trace_cite" {
                 schema["properties"]["v2"] = json!({"type":"string","maxLength":8192,"minLength":51,"pattern":"^[A-Za-z0-9_-]+$"});
-                schema["oneOf"] = json!([{"required":["v1"]},{"required":["v2"]}]);
+                schema["properties"]["v3"] = schema["properties"]["v2"].clone();
+                schema["oneOf"] = json!([{"required":["v1"]},{"required":["v2"]},{"required":["v3"]}]);
             }
             let mut ann = ToolAnnotations::default();
             ann.read_only_hint = Some(true);
@@ -122,7 +123,8 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     }
     if name == "trace_cite" {
         fields["v2"] = json!({"type":"string"});
-        success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]}]});
+        fields["v3"] = json!({"type":"string"});
+        success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]},{"required":["v3"]}]});
     }
     if name == "trace_report" {
         success["oneOf"] = json!([{"required":["html"]},{"required":["outcomes","failures"]}]);
@@ -520,7 +522,7 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
     } else if params["name"] == "trace_cite" {
         if let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) {
             // Never trust a caller-supplied frame length.
-            if args.len() == 1 && (args.contains_key("v1") || args.contains_key("v2")) {
+            if args.len() == 1 && ["v1", "v2", "v3"].iter().any(|key| args.contains_key(*key)) {
                 args.insert("_frame".into(), json!(frame.len()));
             } else {
                 args.clear();

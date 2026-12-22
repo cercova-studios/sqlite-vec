@@ -188,12 +188,43 @@ def _citations(q, packet):
     return encode(dict(scope=q["scope"], snapshot=q["snapshot"], run=q["run"], citations=rows))
 
 
-def decode_delivery(delivery):
-    body = _body(delivery)
+def _decode_body(body):
     end = 2 + int.from_bytes(body[:2], "big")
     q = unpack_request(body[:end])
     packet = _records(body[end:])
-    return _citations(q, packet), packet
+    return q, _citations(q, packet), packet
+
+
+def decode_delivery(delivery):
+    _, citations, packet = _decode_body(_body(delivery))
+    return citations, packet
+
+
+def _envelope(raw):
+    return encode({"v3": _b64(raw)})
+
+
+def _payload(document):
+    if type(document) is not bytes or len(document) > 16384:
+        raise ValueError("Expected bounded JSON bytes")
+    obj = _decode(document.decode())
+    if not isinstance(obj, dict) or not isinstance(obj.get("v3"), str):
+        raise ValueError("Expected a v3 envelope")
+    raw = _raw(obj["v3"])
+    if document != _envelope(raw):
+        raise ValueError("Expected one compact v3 envelope")
+    return raw
+
+
+def encode_envelope(request):
+    """Encode a pinned request in the standard snapshot/scope/run/ids/anchor/budget order."""
+    return _envelope(_body(pack_request(request)))
+
+
+def decode_envelope(delivery):
+    """Restore named request bytes, citation bytes and evidence without a local store."""
+    q, citations, packet = _decode_body(_payload(delivery))
+    return encode(q), citations, packet
 
 
 def _canonical(outer):
@@ -306,6 +337,24 @@ class Client:
         if spent + len(delivery) > q["budget"]:
             raise ValueError("Transfer budget exceeded")
         return delivery, spent + len(delivery)
+
+    def cite_envelope(self, outer):
+        """One standalone MCP call. Charge compact JSON at both client boundaries."""
+        request = _frame(_payload(outer))
+        q = unpack_request(request)
+        params = dict(name="trace_cite", arguments=_decode(outer.decode()))
+        if self.meta is not None:
+            params["_meta"] = self.meta
+        # Reserve a bounded error reply before sending on the dedicated connection.
+        if len(outer) + len(self._frame(params)) + 512 > q["budget"]:
+            raise ValueError("Insufficient transfer budget for a refusal")
+        raw, spent = self._call(params, len(outer), q["budget"], 1)
+        delivery = _envelope(request + raw)
+        total = spent + len(delivery)
+        if total > q["budget"]:
+            raise ValueError("Transfer budget exceeded")
+        _citations(q, _records(raw))
+        return delivery, total
 
     def _call(self, params, spent, budget, attempts):
         if self.meta is not None:
