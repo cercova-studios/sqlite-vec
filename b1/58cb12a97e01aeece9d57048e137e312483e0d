@@ -1,0 +1,31 @@
+experiments/trace-power-loss/.gitignore
+  s_982f7d27a2aa02::t_56cb8d2a66f513 1
+experiments/trace-power-loss/Cargo.lock
+  s_982f7d27a2aa02::t_43c4a385f6ef76 1-552
+experiments/trace-power-loss/Cargo.toml
+  s_982f7d27a2aa02::t_918abf0eea7101 1-15
+experiments/trace-power-loss/README.md
+  s_982f7d27a2aa02::t_61ba7f6caca04b 1-165
+experiments/trace-power-loss/src/job.rs
+  s_982f7d27a2aa02::t_14afe3bb6a7498 1-341
+experiments/trace-power-loss/src/main.rs
+  s_982f7d27a2aa02::t_28a414b65afb63 1-354
+experiments/trace-power-loss/window.json
+  s_982f7d27a2aa02::t_a24a1e0f7b4800 1-54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b158cb12a97e01aeece9d57048e137e312483e0d",
+  "prompts": {},
+  "sessions": {
+    "s_982f7d27a2aa02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
