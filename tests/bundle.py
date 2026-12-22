@@ -154,6 +154,7 @@ CREATE TABLE edges(src INTEGER,dst INTEGER);
         config = dict(database='search.db', extension=str(extension.relative_to(self.project)), corpora=dict(demo=dict(
             documents='documents', vectors='vectors', fts='lexical', edges='edges', tenant='ours',
             as_of=100, dimensions=2)))
+        config['exact_flat'] = manifest['features'].get('exact_flat', False)
         path = self.project / 'config.json'
         path.write_text(json.dumps(config))
         binary = local / 'bin/sqlite-vec-search-lab'
@@ -165,6 +166,8 @@ CREATE TABLE edges(src INTEGER,dst INTEGER);
         results = [json.loads(line) for line in output.splitlines()]
         self.assertTrue(all(r['ok'] for r in results), results)
         self.assertIn(manifest['adapter_sqlite']['version'], json.dumps(results[0]))
+        expected = 'exact_flat_l2' if config['exact_flat'] else 'exhaustive_scalar_l2'
+        self.assertEqual(results[1]['dense_strategy'], expected)
         self.assertIn('source:1', json.dumps(results[2]))
         rejected = json.loads(self.run_command([binary,'--config',path,'cli'],
             json.dumps(dict(op='write',corpus='demo',args={}))+'\n', expected=1))
@@ -190,7 +193,7 @@ CREATE TABLE edges(src INTEGER,dst INTEGER);
             self.assertTrue(ready, 'MCP tools/list timed out')
             tools = json.loads(proc.stdout.readline())
             self.assertEqual({t['name'] for t in tools['result']['tools']},
-                             {'describe','search','fetch','traverse','reach','witness'})
+                             {'describe','search','fetch','traverse','reach','witness','query'})
             proc.stdin.close()
             self.assertEqual(proc.wait(timeout=10),0,proc.stderr.read())
 

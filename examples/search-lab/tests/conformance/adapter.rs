@@ -572,3 +572,54 @@ fn witness_mcp_cancellation_leaves_session_reusable() {
         }
     }
 }
+
+#[test]
+fn exact_flat_requires_host_opt_in_and_preserves_branch_order() {
+    let fixture = Fixture::new();
+    fixture.configure(|config| config["exact_flat"] = json!(true));
+    let db = fixture.db();
+    let available: bool = db
+        .query_row(
+            "select exists(select 1 from pragma_table_xinfo('vectors') where name='exact_k')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let search = request(
+        "search",
+        json!({"mode":"dense","vector":[0,0],"candidates":1}),
+    );
+    if !available {
+        let result = batch(command(&fixture.config, "cli"), super::records(&[search]));
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("explicit exact flat support required")
+        );
+        return;
+    }
+    // Both distances display as 1. Only row 2 has exact squared distance 1.
+    db.execute_batch(
+        "update vectors set embedding='[3,0]';
+                      update vectors set embedding='[1,0.000000001]' where rowid=1;
+                      update vectors set embedding='[1,0]' where rowid=2;",
+    )
+    .unwrap();
+    let mut cli = fixture.cli();
+    let mut mcp = fixture.mcp();
+    let reply = cli.call(search.clone());
+    assert_eq!(reply["dense_strategy"], "exact_flat_l2");
+    assert_eq!(reply["rows"][0]["id"], 2);
+    assert_eq!(reply["rows"][0]["vector_rank"], 1);
+    let other = mcp.tool(3, search.clone());
+    assert_eq!(clean(other["structuredContent"].clone()), clean(reply));
+    // Maintenance can advance schema_version without changing the vector table.
+    for maintenance in ["vacuum", "analyze"] {
+        db.execute_batch(maintenance).unwrap();
+        assert_eq!(cli.call(search.clone())["error"]["code"], "configuration");
+        cli = fixture.cli();
+        assert_eq!(cli.call(search.clone())["rows"][0]["id"], 2);
+    }
+    db.execute_batch("create table changed(x)").unwrap();
+    assert_eq!(cli.call(search)["error"]["code"], "configuration");
+}

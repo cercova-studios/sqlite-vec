@@ -29,6 +29,14 @@ enabled profile and installed artifact sizes/SHA256 hashes.
 `--profile default` enables FTS5 and HNSW. `--profile ivf` also enables experimental
 IVF; choose a different output directory for each profile. Every build uses fresh
 native and Cargo target directories, so profiles cannot reuse stale artifacts.
+
+On macOS arm64, `--profile exact-flat` adds adaptive exact L2 retrieval to
+the default profile. Check `features.exact_flat` in the manifest. Set
+`"exact_flat": true` in the top-level search adapter config to opt in.
+Ordinary MATCH and default adapter requests retain their existing behavior.
+Use a new output directory and the default profile to roll back after removing
+the setting.
+
 Build flags are controlled by the builder. Native SIMD flags target the build host;
 use the bundle on a compatible OS/architecture/CPU. Cross-compilation is not supported.
 

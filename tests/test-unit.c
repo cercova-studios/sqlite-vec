@@ -3223,7 +3223,22 @@ static void test_knn_batch_shared_scan(void) {
   printf("  All vec_knn_batch shared-scan tests passed.\n");
 }
 
+#if VEC_EXACT_ADAPTIVE
+#include <fenv.h>
+static void test_exact_rounding_guard(void) {
+  int saved = fegetround();
+  assert(fesetround(FE_TONEAREST) == 0);
+  assert(exact_can_prune());
+  assert(fesetround(FE_UPWARD) == 0);
+  assert(!exact_can_prune());
+  assert(fesetround(saved) == 0);
+}
+#endif
+
 int main() {
+#if VEC_EXACT_ADAPTIVE
+  test_exact_rounding_guard();
+#endif
   printf("Starting unit tests...\n");
 #ifdef SQLITE_VEC_ENABLE_AVX
   printf("SQLITE_VEC_ENABLE_AVX=1\n");
