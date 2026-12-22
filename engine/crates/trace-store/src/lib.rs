@@ -23,6 +23,7 @@ mod store;
 mod window;
 pub use window::{KINDS, LINKED, STATES};
 mod window_reader;
+pub mod window_receipt;
 pub use window_reader::WindowReader;
 
 pub use encoding::parse_json;

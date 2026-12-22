@@ -396,6 +396,34 @@ reuse replies across connections.
    exit code after the tag. Bit 7 marks the last observation in the record.
    Repeat through the end of the response.
 
+### Account for a Rust client answer
+
+For a named `trace_window` response, check the JSON-RPC request ID and pass
+the response's `result` object to `trace_store::window_receipt::named_window`.
+It returns the borrowed structured packet and its size in bytes for
+`Window::packet_bytes`. The client compares the text copy with the serialized
+packet and parses the text only if the bytes differ. Mismatched content,
+duplicate keys in the text and tool errors fail the check. Compact responses
+have no text copy and use the compact decoding procedure above.
+
+After verifying the evidence, pass the exact logical request bytes and
+ordered `Window` projections to `trace_store::window_receipt::encode_with_receipt`.
+The returned `Answer` contains the projected JSON body and an in-memory
+receipt. Use `encode_without_receipt(&windows)` for the same body without
+hashing or accounting. Both functions expect verified inputs. Neither
+function checks lineage or grants access to a store.
+
+Count each source record once per window, even when it has several cited
+observations. Use decoded packet sizes for compact responses. Only a
+verified successful correction counts as recovered. A zero recovery
+count can include unknown outcomes.
+
+The receipt hashes the answer body and counts logical request and response
+bytes. It excludes transport framing, discovery and retries. Measure these
+separately for a transfer limit. Use `observation` to record elapsed
+nanoseconds and peak resident bytes separately from the deterministic
+receipt. The library sends and persists neither record.
+
 ### Read older agent stores
 
 New stores index events by run and source line. On older v4 stores, the

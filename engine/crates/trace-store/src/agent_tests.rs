@@ -2,6 +2,49 @@ use crate::{Harness::*, Request, ingest_agent, read};
 use serde_json::json;
 use std::fs;
 
+#[test]
+fn manifest_reuses_statement_but_rereads_the_pin() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE manifest(scope,snapshot,events,version);
+        INSERT INTO manifest VALUES ('study','first',1,'agent-traces/v4');",
+    )
+    .unwrap();
+    // SQLite calls the authorizer at prepare time, not on each execution.
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let count = prepares.clone();
+    db.authorizer(Some(move |ctx: AuthContext<'_>| {
+        if matches!(
+            ctx.action,
+            AuthAction::Read {
+                table_name: "manifest",
+                column_name: "snapshot"
+            }
+        ) {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    }))
+    .unwrap();
+    assert_eq!(crate::snapshot(&db, "study", Some("first")).unwrap().2, 1);
+    db.execute_batch("UPDATE manifest SET snapshot='next', events=2")
+        .unwrap();
+    assert_eq!(
+        crate::snapshot(&db, "study", Some("first"))
+            .unwrap_err()
+            .code,
+        "stale_snapshot"
+    );
+    assert_eq!(crate::snapshot(&db, "study", Some("next")).unwrap().2, 2);
+    assert_eq!(prepares.load(Ordering::Relaxed), 1);
+}
+
 const CODEX: &str = concat!(
     r#"{"type":"session_meta","payload":{"id":"private-session"}}"#,
     "\n",
