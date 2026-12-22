@@ -18,6 +18,9 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
   investigate     Discover cited failures. --budget 1024..16384 [--limit 1..32]
                   [--journals MANIFEST] Group repeats from pinned sources.
                   [--compact] Use f1 findings or g1 repeat groups.
+                  [--selection linked|index] One page with --total-budget.
+                  Prefer linked f1 findings or return i1 event IDs for local
+                  journal expansion. Omit --limit for index. No cursor or journals.
                   [--total-budget 1024..1048576] Count successful CLI exchanges.
                   Continue with --snapshot SHA256 --cursor TOKEN.
   query           Run one read-only SELECT with --sql SQL or stdin.
@@ -49,6 +52,7 @@ fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
             "limit",
             "cursor",
             "journals",
+            "selection",
             "compact",
             "total-budget",
         ],
@@ -352,6 +356,9 @@ fn execute(action: &str, args: &Args) -> Result<Value> {
         "describe" => Request::Describe {},
         "investigate" => Request::Delivery {
             host: trace_store::Investigation {
+                selection: trace_store::Selection::parse(
+                    args.get("selection").map(String::as_str),
+                )?,
                 journals: args.get("journals").map(Into::into),
                 compact: args.contains_key("compact"),
                 total_budget: args

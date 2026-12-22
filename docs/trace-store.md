@@ -51,6 +51,56 @@ parent outcome stays unknown. Recovery always stays unknown.
    classes are exhausted from this position. On `stale_snapshot`, restart
    from page one. Keep results from different snapshots separate.
 
+### Choose evidence for one small exchange
+
+Use `--selection linked` to prioritize failures with a verified call or
+parent link. The server ranks candidates before the row limit, verifies
+each selected chain and returns full `f1` citations. A linked failure can
+take more bytes than a standalone failure. Use chronological paging when
+you need every finding.
+
+If your Rust client already has the exact journal bytes, use
+`--selection index` to locate more failures in one exchange.
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection index --budget 1024 --total-budget 1024
+```
+
+For MCP, call `trace_investigate` with
+`{"selection":"index","budget":1024,"total_budget":1024}`.
+Both selections require a cumulative budget and return one page. Omit the
+cursor and repeat grouping. You can include a snapshot pin. Selection
+determines the output format even when `compact` is set. Rust callers
+constructing `Investigation` explicitly can use
+`selection: Selection::Chronological` to keep the default behavior.
+
+The index accepts no `limit`. It covers at most 128 failures in 32 runs,
+in run and event order. Each entry in `findings` represents one run.
+Check `coverage` even when `next_cursor` is null. Both `budget` and
+`limit` indicate a partial result. Recovery remains unknown.
+
+1. Check the response scope, snapshot and coverage on the trusted connection.
+2. For each item, read `i1` as `[run, harness, encoded]`. Select the local
+   journal prefix for that run. The harness codes are 0 for Codex and
+   1 for Claude Code.
+3. Call `trace_store::resolve_index(&item, &journal_bytes)?` for the named
+   findings. The reader hashes the entire prefix and decodes events through
+   the last referenced record. It rejects changed or appended bytes and
+   mismatched findings. Use only the original prefix for a growing journal.
+
+The exchange budget includes the successful request and response. Local
+journal reads and expanded results stay in the client. Transferring a
+journal or forwarding the expanded answer costs additional bytes.
+
+The unpadded base64url payload starts with the 32-byte journal SHA-256
+and the 32-byte SHA-256 of the concatenated compact named finding objects
+in server field order, without separators. Each subsequent unsigned LEB128
+tag encodes the positive anchor ID delta from the previous anchor (initially
+zero) in the high bits and the number of other events in the low two bits.
+Read that many ZigZag-encoded unsigned LEB128 offsets relative to the
+anchor, in event order. These checks detect mismatches. They do not
+authenticate the server.
+
 ### Fit general findings into a small exchange
 
 Use `investigate --compact --budget 1024 --total-budget 1024` with your
@@ -395,6 +445,34 @@ reuse replies across connections.
    bits of each tag use the compact window codes. Bit 6 adds a ZigZag-encoded
    exit code after the tag. Bit 7 marks the last observation in the record.
    Repeat through the end of the response.
+
+### Account for a Rust client answer
+
+For a named `trace_window` response, check the JSON-RPC request ID and pass
+the response's `result` object to `trace_store::window_receipt::named_window`.
+It returns the borrowed structured packet and its size in bytes for
+`Window::packet_bytes`. The client compares the text copy with the serialized
+packet and parses the text only if the bytes differ. Mismatched content,
+duplicate keys in the text and tool errors fail the check. Compact responses
+have no text copy and use the compact decoding procedure above.
+
+After verifying the evidence, pass the exact logical request bytes and
+ordered `Window` projections to `trace_store::window_receipt::encode`.
+The returned `Answer` contains the projected JSON body and an in-memory
+receipt. Use `encode_without_receipt(&windows)` for the same body without
+hashing or accounting. Both functions expect verified inputs. Neither
+function checks lineage or grants access to a store.
+
+Count each source record once per window, even when it has several cited
+observations. Use decoded packet sizes for compact responses. Only a
+verified successful correction counts as recovered. A zero recovery
+count can include unknown outcomes.
+
+The receipt hashes the answer body and counts logical request and response
+bytes. It excludes transport framing, discovery and retries. Measure these
+separately for a transfer limit. Use `observation` to record elapsed
+nanoseconds and peak resident bytes separately from the deterministic
+receipt. The library sends and persists neither record.
 
 ### Read older agent stores
 

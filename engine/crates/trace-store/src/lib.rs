@@ -16,13 +16,16 @@ pub use query_report::query_report;
 pub mod checkpoint;
 mod citations;
 pub mod diagnostics;
-pub use window::investigate::Investigation;
+mod failure_index;
+pub use failure_index::resolve_index;
+pub use window::investigate::{Investigation, Selection};
 mod record_index;
 mod report;
 mod store;
 mod window;
 pub use window::{KINDS, LINKED, STATES};
 mod window_reader;
+pub mod window_receipt;
 pub use window_reader::WindowReader;
 
 pub use encoding::parse_json;
@@ -158,7 +161,12 @@ fn execute(
             budget,
             limit,
             cursor,
-        } => return host.page(db, context, pin, budget, limit.unwrap_or(32), cursor),
+        } => {
+            if host.selection == Selection::Index && limit.is_some() {
+                return Err(Error::invalid("Omit limit for the failure index"));
+            }
+            return host.page(db, context, pin, budget, limit.unwrap_or(32), cursor);
+        }
         Request::Window {
             run,
             id,

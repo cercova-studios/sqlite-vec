@@ -250,6 +250,15 @@ investigations, `window/investigate/compact.rs` encodes the same checked
 citations as `f1`, sharing record coordinates and retaining every SHA-256.
 The cursor binds the representation so a continuation cannot switch it.
 
+Two optional single-page selections use the same link and record checks.
+`linked` orders linked failures before standalone commands in SQL before
+applying the row limit. `index` groups checked event IDs by run. Each
+`i1` item commits to the journal prefix and the exact named findings.
+`engine/crates/trace-store/src/failure_index.rs` resolves one item locally
+with the v4 adapter and checks both digests before returning evidence.
+The client must already have the source prefix and trust the server for
+scope, link verification and coverage. Neither selection accepts a cursor.
+
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
 the imported prefixes and projects repeat chains from the diagnostic
@@ -261,6 +270,13 @@ before delivery. Compact grouped delivery binds the
 tuple format to the cursor and preserves whole groups, source pins and
 diagnostic comparisons. The host must serialize calls and
 prevent cursor replay. This read-only path stores no spending ledger.
+
+The Rust client module `trace_store::window_receipt` checks that named MCP
+window responses have matching text and structured content. It reuses the
+serialized packet size for client accounting. The default `encode` function
+serializes verified windows in answer order and computes an in-memory receipt.
+Use `encode_without_receipt` to skip accounting and return the same body.
+The CLI and MCP wire formats stay unchanged.
 
 ## Local trace checkpoints
 

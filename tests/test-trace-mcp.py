@@ -99,6 +99,34 @@ class Peer:
         return result
 
 
+def expand_index(item):
+    run, harness, encoded = item["i1"]
+    data = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    journal, stream = data[:32].hex(), BytesIO(data[64:])
+
+    def unsigned():
+        value = 0
+        for shift in range(0, 70, 7):
+            byte, = stream.read(1)
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError("Invalid integer")
+
+    def delta():
+        value = unsigned()
+        return (value >> 1) ^ -(value & 1)
+
+    anchor = 0
+    entries = []
+    while stream.tell() < len(data) - 64:
+        tag = unsigned()
+        anchor += tag >> 2
+        ids = [anchor] + [anchor + delta() for _ in range(tag & 3)]
+        entries.append((anchor, sorted(ids)))
+    return run, harness, journal, data[32:64], entries
+
+
 def expand_finding(item, previous=None):
     run, anchor, harness, exit_code, parent, tool, records, hashes = item["f1"]
     digests = base64.urlsafe_b64decode(hashes+"="*(-len(hashes)%4))
@@ -559,6 +587,15 @@ class Stdio(unittest.TestCase):
         full = subprocess.check_output([*cli[:-1], "4096"])
         exact = len(full.rstrip(b"\n"))
         self.assertEqual(json.loads(full)["findings"], page["findings"] + tail["findings"])
+        index_cli = [*cli, "--selection", "index", "--total-budget", "1024"]
+        raw_index = subprocess.check_output(index_cli)
+        index = json.loads(raw_index)
+        self.assertEqual(index["spent"], len(raw_index) + sum(len(os.fsencode(x))+1 for x in index_cli))
+        self.assertEqual(index["coverage"], "complete")
+        for code, (item, f) in enumerate(zip(index["findings"], json.loads(full)["findings"], strict=True)):
+            digest = hashlib.sha256(json.dumps(f, separators=(",", ":")).encode()).digest()
+            self.assertEqual(expand_index(item), (f["run"], code, f["journal_sha256"], digest,
+                             [(f["anchor"], [r[0] for r in f["citations"]])]))
         compact_cli = [*cli, "--snapshot", pin, "--compact", "--total-budget", "1024"]
         raw = subprocess.check_output(compact_cli)
         small = json.loads(raw)
@@ -574,6 +611,21 @@ class Stdio(unittest.TestCase):
                 p.schemas = {t["name"]: t["outputSchema"] for t in p.rpc("tools/list")["tools"]}
                 def read(**kw):
                     return p.call("trace_investigate", budget=1024, **kw)["structuredContent"]
+                for selection in ("index", "linked"):
+                    params = dict(name="trace_investigate", arguments=dict(
+                        selection=selection, total_budget=4096, budget=1024))
+                    reply = p.rpc("tools/call", params)
+                    self.assertEqual(reply["content"], [])
+                    chosen = reply["structuredContent"]
+                    if SCHEMA:
+                        Draft202012Validator(p.schemas["trace_investigate"]).validate(chosen)
+                    self.assertIsNone(chosen["next_cursor"])
+                    self.assertEqual(chosen["coverage"], "complete")
+                    if selection == "index":
+                        self.assertEqual(chosen["findings"], index["findings"])
+                    else:
+                        self.assertEqual([expand_finding(x) for x in chosen["findings"]],
+                                         json.loads(full)["findings"])
                 self.assertEqual(read(), page)
                 self.assertEqual(read(snapshot=pin, cursor=cursor), tail)
                 self.assertEqual(read(snapshot="0"*64)["error"], "stale_snapshot")
@@ -603,6 +655,10 @@ class Stdio(unittest.TestCase):
         self.assertEqual(json.loads(failed.stdout)["error"], "invalid_evidence")
         denied = subprocess.run(compact_cli, capture_output=True)
         self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
+        for selection in ("index", "linked"):
+            denied = subprocess.run([*cli, "--selection", selection, "--total-budget", "1024"],
+                                    capture_output=True)
+            self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
 
     def test_investigate_latest_command_and_empty_scope(self):
         db = self.root / "commands.db"
