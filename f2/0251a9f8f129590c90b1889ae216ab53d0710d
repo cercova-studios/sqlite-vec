@@ -1,0 +1,61 @@
+.github/workflows/test.yaml
+  s_b3473f6d0956b6::t_d04ee65325fd6f 51-68,117-123
+ARCHITECTURE.md
+  s_b3473f6d0956b6::t_988a2ea860c9dc 272-279,566-602,711-712
+README.md
+  s_b3473f6d0956b6::t_41f44ddcab7bc0 45-48
+bindings/rust/sqlite-vec.c
+  s_b0db90e5f8b56a::t_15ed41da1a8a87 46-61,4608,6970-6975,7184-7186,7193-7200,8161,13359-13360,13364-13382,13384-13388,14254,14291-14297,14299-14302,14319,14340-14344,14523-14545,14587-14588,14595,14611-14616,14618,14657-14660,15612-15812,15820-15822,15862-15868,15870-15887,15935-15943,15954-15957,15995-15998,16077-16089,16171-16179,16186-16188,17073,17521-17528,17600-17601,17603-17605,17792,18408-18420,20174-20182,20620-20625,20627-20630
+docs/local-bundle.md
+  s_b3473f6d0956b6::t_a4d2f15c871e33 32-39
+examples/search-lab/README.md
+  s_b3473f6d0956b6::t_006fb1e13555fd 83,91-101
+examples/search-lab/src/lib.rs
+  s_b3473f6d0956b6::t_6bc185db853b31 148-149,214-217,235,374-375,416-426,428-433,437,799-800,803-826,831-835,939,954
+examples/search-lab/tests/conformance/adapter.rs
+  s_b3473f6d0956b6::t_5da83c4a0b8ac9 575-625
+scripts/local_bundle.py
+  s_b3473f6d0956b6::t_eb2a7bcbae172f 61-62,76-77,170-171,178-179,197
+sqlite-vec-exact.c
+  s_b3473f6d0956b6::t_dddbb7f9f67f5d 1-178
+sqlite-vec.c
+  s_7fb5eb5777caed::t_952ec7f60a4517 46-61,4178,4562-4567,4776-4778,4785-4792,5753,6306-6307,6311-6335,7201,7238-7244,7246-7249,7266,7287-7291,7470-7492,7534-7535,7542,7558-7563,7565,7604-7607,8559-8573,8581-8583,8623-8629,8631-8648,8696-8704,8715-8718,8756-8759,8838-8850,8932-8940,8947-8949,9128,9576-9583,9655-9656,9658-9660,9847,10463-10475,12229-12237,12675-12680,12682-12685
+tests/bundle.py
+  s_b3473f6d0956b6::t_8cde3831956136 157,169-170,196
+tests/exact_flat.py
+  s_b3473f6d0956b6::t_cdedb129e3552a 1-127
+tests/test-unit.c
+  s_b3473f6d0956b6::t_ae8d85cd028554 3226-3237,3239-3241
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f20251a9f8f129590c90b1889ae216ab53d0710d",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b0db90e5f8b56a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b3473f6d0956b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
