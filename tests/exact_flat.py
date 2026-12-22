@@ -40,6 +40,30 @@ if sys.argv[2] == "off":
 
 db.execute("create table allowed(id)")
 db.executemany("insert into allowed values(?)", [(None,), (10,), (20,), (-4,), (20,)])
+# A lookup join must not refill the missing nearest row or reset the rank.
+db.execute("create table d(id integer primary key, t text)")
+db.executemany("insert into d values(?,?)", [(-4, "second"), (20, "third"), (10, "last")])
+for analyzed in (False, True):
+    if analyzed:
+        db.execute("analyze")
+    for tables in ("v join d", "d join v"):
+        lookup = (f"select d.t, v.exact_rank from {tables} on d.id = v.rowid "
+                  "where v.embedding match ? and v.exact_k = 2")
+        assert db.execute(lookup + order, (q,)).fetchall() == [("second", 2)]
+        assert db.execute(lookup + " and v.rowid in (?)" + order, (q, 10)).fetchall() == [
+            ("last", 1)
+        ]
+        assert db.execute(lookup + " and v.rowid in (10,20)" + order, (q,)).fetchall() == [
+            ("third", 1), ("last", 2)
+        ]
+
+# SQLite turns a one-element IN list into equality before planning.
+for predicate in (" and rowid in (?)", " and rowid = ?"):
+    assert db.execute(sql + predicate, (q, 1, 10)).fetchall() == [(10, 1)]
+    for value in (None, 99):
+        assert db.execute(sql + predicate, (q, 1, value)).fetchall() == []
+    rejects(sql + predicate, (q, 1, 1.5))
+
 for reverse in (0, 1):
     db.execute(f"pragma reverse_unordered_selects={reverse}")
     assert db.execute(sql + eligible + order, (q, 2)).fetchall() == [(-4, 1), (20, 2)]

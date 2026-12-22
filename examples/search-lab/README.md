@@ -93,7 +93,10 @@ For exact cutoff ordering on macOS arm64, use the
 at the top level of the trusted host config. Dense and hybrid searches report
 `dense_strategy: "exact_flat_l2"`. Vector ranks use exact squared L2 then signed
 row ID, even when displayed distances tie. Keyword ranking and RRF stay the
-same. An incompatible extension fails at startup. Reopen after schema changes.
+same. An incompatible extension fails at startup. Reopen the adapter after
+schema changes, `VACUUM`, or the first `ANALYZE` that creates statistics tables.
+These operations can change SQLite's `schema_version`. Until you reopen,
+dense and hybrid searches return a configuration error.
 Remove the setting and reopen to restore scalar ranking.
 
 `complete` describes the declared result domain, and becomes false when `truncated`

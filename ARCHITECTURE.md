@@ -224,8 +224,9 @@ different commits. By default, search ranks eligible flat float/L2 vectors with 
 SQL for deterministic cutoff ties. The optional top-level `exact_flat` setting
 requires the [exact flat path](#adaptive-exact-flat-retrieval) on all configured
 vector tables. The adapter validates the schema in one snapshot and rechecks its
-generation in the query transaction. A schema change requires reopening the
-adapter. Dense and hybrid requests use the native ordinals as vector branch
+generation in the query transaction. Reopen the adapter whenever SQLite changes
+`schema_version`, including after `VACUUM` or the first `ANALYZE` that creates
+statistics tables. Dense and hybrid requests use the native ordinals as vector branch
 ranks. Callers cannot override the strategy. Keyword eligibility uses correlated `EXISTS`
 inside the FTS branch before its candidate limit; vector eligibility retains
 `IN`. The adapter combines branch ranks with RRF and fetches
@@ -521,8 +522,11 @@ Row 20 wins even though both distances round to 1. Bind a finite float32 BLOB
 and an integer `exact_k` from 1 through 4096. Use one native flat L2 float32
 column (1–4096 dimensions), implicit signed rowid and no additional columns.
 Names that collide with `exact_k` or `exact_rank` disable the feature for that
-table. Use `rowid IN (SELECT id FROM eligible)` with integer IDs for filtering
-before cutoff. NULLs contribute no IDs. Other filters, MMR and ordinary `k`
+table. To filter before cutoff, use one integer ID with `rowid = ?` or an
+integer set with `rowid IN (...)` or `rowid IN (SELECT id FROM eligible)`.
+SQLite rewrites a singleton list as equality. NULLs contribute no IDs.
+With an explicit multi-value IN or subquery, SQLite applies a lookup join
+on rowid after cutoff. Other filters, MMR and ordinary `k`
 cannot be combined with this plan. Apply pagination outside a materialized
 result and order by the one-based rank. Distance is for display only. A
 selected distance outside float32 range fails the query.
@@ -644,8 +648,8 @@ The remaining 3 characters of the block are `_` fillers.
 
 `argv[i]` is the optional `rowid in (...)` value, and must be handled with
 [`sqlite3_vtab_in_first()` / `sqlite3_vtab_in_next()`](https://www.sqlite.org/c3ref/vtab_in_first.html).
-
-The remaining 3 characters of the block are `_` fillers.
+The suffix is `___` for a list. In an exact plan, `=__` instead marks a
+scalar rowid argument that bypasses the list iterator.
 
 #### `VEC0_IDXSTR_KIND_KNN_PARTITON_CONSTRAINT` (`']'`)
 

@@ -613,6 +613,13 @@ fn exact_flat_requires_host_opt_in_and_preserves_branch_order() {
     assert_eq!(reply["rows"][0]["vector_rank"], 1);
     let other = mcp.tool(3, search.clone());
     assert_eq!(clean(other["structuredContent"].clone()), clean(reply));
+    // Maintenance can advance schema_version without changing the vector table.
+    for maintenance in ["vacuum", "analyze"] {
+        db.execute_batch(maintenance).unwrap();
+        assert_eq!(cli.call(search.clone())["error"]["code"], "configuration");
+        cli = fixture.cli();
+        assert_eq!(cli.call(search.clone())["rows"][0]["id"], 2);
+    }
     db.execute_batch("create table changed(x)").unwrap();
     assert_eq!(cli.call(search)["error"]["code"], "configuration");
 }

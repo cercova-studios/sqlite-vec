@@ -7180,16 +7180,17 @@ cleanup:
  * array_cleanup() and sqlite3_free(), also on error.
  */
 static int vec0_rowids_in_collect(vec0_vtab *p, sqlite3_value *in, int exact,
-                                  struct Array **out) {
-  sqlite3_value *item;
+                                  int singleton, struct Array **out) {
+  sqlite3_value *item = in;
   struct Array *a = sqlite3_malloc(sizeof(*a));
   *out = a;
   if (!a) return SQLITE_NOMEM;
   memset(a, 0, sizeof(*a));
   int rc = array_init(a, sizeof(i64), 32);
   if (rc != SQLITE_OK) return rc;
-  for (rc = sqlite3_vtab_in_first(in, &item); rc == SQLITE_OK && item;
-       rc = sqlite3_vtab_in_next(in, &item)) {
+  for (rc = singleton ? SQLITE_OK : sqlite3_vtab_in_first(in, &item);
+       rc == SQLITE_OK && item;
+       rc = singleton ? SQLITE_DONE : sqlite3_vtab_in_next(in, &item)) {
     // Exact membership must not coerce NULL or fractional IDs to a rowid.
     if (exact && sqlite3_value_type(item) == SQLITE_NULL)
       continue;
@@ -14508,11 +14509,18 @@ static int vec0_best_index_validate_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
       return SQLITE_ERROR;
     }
     for (int i = 0; i < pIdxInfo->nConstraint; i++) {
-      if (i != t->iMatchTerm && i != t->iKTerm && i != t->iRowidInTerm) {
-        vtab_set_error(pVTab,
-                       "exact_k supports only MATCH and optional rowid IN");
-        return SQLITE_ERROR;
-      }
+      if (!pIdxInfo->aConstraint[i].usable) continue;
+      if (i == t->iMatchTerm || i == t->iKTerm || i == t->iRowidInTerm)
+        continue;
+      // SQLite folds IN (?) into equality. With an explicit IN list,
+      // leave lookup equalities to SQLite after the cutoff.
+      if (i == t->iRowidTerm) continue;
+      if (pIdxInfo->aConstraint[i].iColumn == VEC0_COLUMN_ID &&
+          pIdxInfo->aConstraint[i].op == SQLITE_INDEX_CONSTRAINT_EQ)
+        return SQLITE_CONSTRAINT;
+      vtab_set_error(pVTab,
+                     "exact_k supports only MATCH and one rowid IN or = filter");
+      return SQLITE_ERROR;
     }
     return SQLITE_OK;
   }
@@ -14557,9 +14565,8 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
                                      sqlite3_index_info *pIdxInfo,
                                      const struct Vec0BestIndexTerms *t,
                                      sqlite3_str *idxStr) {
-  if (vec0_best_index_validate_knn(pVTab, p, pIdxInfo, t) != SQLITE_OK) {
-    return SQLITE_ERROR;
-  }
+  int rc = vec0_best_index_validate_knn(pVTab, p, pIdxInfo, t);
+  if (rc != SQLITE_OK) return rc;
 
   sqlite3_str_appendchar(idxStr, 1, VEC0_QUERY_PLAN_KNN);
   int argvIndex = 1;
@@ -14582,12 +14589,14 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
   }
 
 #if COMPILER_SUPPORTS_VTAB_IN
-  if (t->iRowidInTerm >= 0) {
-    sqlite3_vtab_in(pIdxInfo, t->iRowidInTerm, 1);
-    pIdxInfo->aConstraintUsage[t->iRowidInTerm].argvIndex = argvIndex++;
-    pIdxInfo->aConstraintUsage[t->iRowidInTerm].omit = 1;
+  int singleton = t->exact && t->iRowidInTerm < 0 && t->iRowidTerm >= 0;
+  int rowidTerm = singleton ? t->iRowidTerm : t->iRowidInTerm;
+  if (rowidTerm >= 0) {
+    if (!singleton) sqlite3_vtab_in(pIdxInfo, rowidTerm, 1);
+    pIdxInfo->aConstraintUsage[rowidTerm].argvIndex = argvIndex++;
+    pIdxInfo->aConstraintUsage[rowidTerm].omit = 1;
     sqlite3_str_appendchar(idxStr, 1, VEC0_IDXSTR_KIND_KNN_ROWID_IN);
-    sqlite3_str_appendchar(idxStr, 3, '_');
+    sqlite3_str_appendall(idxStr, singleton ? "=__" : "___");
   }
 #endif
 
@@ -17040,7 +17049,7 @@ static int vec0Filter_knn_diskann(
   rc = SQLITE_OK;
 #if COMPILER_SUPPORTS_VTAB_IN
   if (rowid_in_idx >= 0) {
-    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], 0, &rowidsIn);
+    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], 0, 0, &rowidsIn);
   }
 #endif
   // A small rowid filter names its candidates, so each is ranked by its
@@ -17568,7 +17577,7 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
 #if COMPILER_SUPPORTS_VTAB_IN
   if (rowid_in_idx >= 0) {
     rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], vec0_exact_plan(idxStr),
-                                &arrayRowidsIn);
+                                idxStr[2 + rowid_in_idx * 4] == '=', &arrayRowidsIn);
     if (rc != SQLITE_OK) {
       vtab_set_error(&p->base, rc == SQLITE_MISMATCH
                                    ? "exact_k requires integer row IDs"
