@@ -1,0 +1,33 @@
+ARCHITECTURE.md
+  s_7fb5eb5777caed::t_d5af492cce808e 224-228
+docs/trace-store.md
+  s_7fb5eb5777caed::t_d5af492cce808e 486-515,532,912
+examples/traces/citation_wire.py
+  s_7fb5eb5777caed::t_d5af492cce808e 191,195-200,226-227
+  s_7fb5eb5777caed::t_2ffc8c199e81ce 203-225,341-357
+  s_7fb5eb5777caed::t_88166a8c0c6155 201-202
+  s_7fb5eb5777caed::t_73277f536a71df 358
+engine/crates/trace-mcp/src/main.rs
+  s_7fb5eb5777caed::t_345c39ea312a3a 73,96-97,126-127,525
+engine/crates/trace-mcp/src/cite.rs
+  s_7fb5eb5777caed::t_345c39ea312a3a 34,36-54,66-69,71,73,80,89-93,206-207
+  s_7fb5eb5777caed::t_4393ac1dca94f7 210-211
+tests/test-trace-mcp.py
+  s_7fb5eb5777caed::t_c7cdd49d3c84ac 436-492
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b12c076ba7d76a1835e57d5eedc10f78a7b824eb",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
