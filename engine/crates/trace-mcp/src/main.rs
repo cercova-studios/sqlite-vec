@@ -31,6 +31,7 @@ fn tools() -> Vec<Tool> {
             json!({"budget":{"type":"integer","minimum":1024,"maximum":16384},
                 "limit":{"type":"integer","minimum":1,"maximum":32,"default":32},
                 "group_repeats":{"type":"boolean","description":"Requires host-selected journals. Check matching requests and intervening diagnostic reads."},
+                "selection":{"type":"string","enum":["linked","index"],"description":"One page with total_budget, without group_repeats or cursor. linked prioritizes verified links in f1. index returns i1 event IDs for local journal expansion with trace_store::resolve_index. Omit limit for index."},
                 "compact":{"type":"boolean","description":"Each f1 is [run,anchor,harness,exit,parent,tool,records,digests]. Decode in page order. Only the first finding per run per page includes the journal digest. See the trace store guide for codes. With group_repeats, g1 gives counts [sessions,failures,without_verified_repeat,groups]. Each g is [run,harness,journal_sha256,attempts]. Attempts are [request,failure,next,status,target,reads]. Reads are [request,result,comparison,prior,target]. Locations are line or [line,block]."},
                 "total_budget":{"type":"integer","minimum":1024,"maximum":1048576,"description":"Cumulative successful stdio bytes across this cursor chain. Structured output only."},
                 "cursor":{"type":"string","maxLength":114}}),
@@ -420,6 +421,12 @@ impl Server {
         };
         let mut host = trace_store::Investigation {
             journals,
+            selection: match args.remove("selection") {
+                None => trace_store::Selection::default(),
+                Some(Value::String(s)) => trace_store::Selection::parse(Some(&s))
+                    .map_err(|_| invalid("Use selection linked or index"))?,
+                _ => return Err(invalid("Use selection linked or index")),
+            },
             compact: match args.remove("compact") {
                 None => false,
                 Some(Value::Bool(b)) => b,

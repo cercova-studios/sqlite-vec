@@ -51,6 +51,56 @@ parent outcome stays unknown. Recovery always stays unknown.
    classes are exhausted from this position. On `stale_snapshot`, restart
    from page one. Keep results from different snapshots separate.
 
+### Choose evidence for one small exchange
+
+Use `--selection linked` to prioritize failures with a verified call or
+parent link. The server ranks candidates before the row limit, verifies
+each selected chain and returns full `f1` citations. A linked failure can
+take more bytes than a standalone failure. Use chronological paging when
+you need every finding.
+
+If your Rust client already has the exact journal bytes, use
+`--selection index` to locate more failures in one exchange.
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection index --budget 1024 --total-budget 1024
+```
+
+For MCP, call `trace_investigate` with
+`{"selection":"index","budget":1024,"total_budget":1024}`.
+Both selections require a cumulative budget and return one page. Omit the
+cursor and repeat grouping. You can include a snapshot pin. Selection
+determines the output format even when `compact` is set. Rust callers
+constructing `Investigation` explicitly can use
+`selection: Selection::Chronological` to keep the default behavior.
+
+The index accepts no `limit`. It covers at most 128 failures in 32 runs,
+in run and event order. Each entry in `findings` represents one run.
+Check `coverage` even when `next_cursor` is null. Both `budget` and
+`limit` indicate a partial result. Recovery remains unknown.
+
+1. Check the response scope, snapshot and coverage on the trusted connection.
+2. For each item, read `i1` as `[run, harness, encoded]`. Select the local
+   journal prefix for that run. The harness codes are 0 for Codex and
+   1 for Claude Code.
+3. Call `trace_store::resolve_index(&item, &journal_bytes)?` for the named
+   findings. The reader hashes the entire prefix and decodes events through
+   the last referenced record. It rejects changed or appended bytes and
+   mismatched findings. Use only the original prefix for a growing journal.
+
+The exchange budget includes the successful request and response. Local
+journal reads and expanded results stay in the client. Transferring a
+journal or forwarding the expanded answer costs additional bytes.
+
+The unpadded base64url payload starts with the 32-byte journal SHA-256
+and the 32-byte SHA-256 of the concatenated compact named finding objects
+in server field order, without separators. Each subsequent unsigned LEB128
+tag encodes the positive anchor ID delta from the previous anchor (initially
+zero) in the high bits and the number of other events in the low two bits.
+Read that many ZigZag-encoded unsigned LEB128 offsets relative to the
+anchor, in event order. These checks detect mismatches. They do not
+authenticate the server.
+
 ### Fit general findings into a small exchange
 
 Use `investigate --compact --budget 1024 --total-budget 1024` with your

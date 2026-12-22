@@ -250,6 +250,15 @@ investigations, `window/investigate/compact.rs` encodes the same checked
 citations as `f1`, sharing record coordinates and retaining every SHA-256.
 The cursor binds the representation so a continuation cannot switch it.
 
+Two optional single-page selections use the same link and record checks.
+`linked` orders linked failures before standalone commands in SQL before
+applying the row limit. `index` groups checked event IDs by run. Each
+`i1` item commits to the journal prefix and the exact named findings.
+`engine/crates/trace-store/src/failure_index.rs` resolves one item locally
+with the v4 adapter and checks both digests before returning evidence.
+The client must already have the source prefix and trust the server for
+scope, link verification and coverage. Neither selection accepts a cursor.
+
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
 the imported prefixes and projects repeat chains from the diagnostic
