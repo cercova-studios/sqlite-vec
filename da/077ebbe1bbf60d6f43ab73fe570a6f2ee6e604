@@ -1,0 +1,48 @@
+tests/test-zonemap.py
+  s_b3473f6d0956b6::t_ca75c22f54f649 2,4,14-26,28-38,40,43-44,57-61,63-68,70
+  s_b3473f6d0956b6::t_607117881c4d95 74
+  s_b3473f6d0956b6::t_493a962afcc41e 13,27,39,41-42,45-56,62,69,177,180,197
+  s_7fb5eb5777caed::t_d0327ad1eff04b 71-72
+sqlite-vec.c
+  s_b3473f6d0956b6::t_607117881c4d95 4160-4161,5675-5676,5834,5915-5924,5928,5930-5931,5933,5935-5936,5939-5940,5942-5943,6732,8630,8635-8636,10862-10864,11453
+  s_b3473f6d0956b6::t_139b0d63d48feb 5907-5909,5947-5948,5980
+  s_b3473f6d0956b6::t_ca30efc9e01df5 5910-5914,5925-5927,5929,5932,5934,5937-5938,5941,5944-5946
+ARCHITECTURE.md
+  s_b3473f6d0956b6::t_493a962afcc41e 424-436,457-460
+bindings/rust/sqlite-vec.c
+  s_b3473f6d0956b6::t_139b0d63d48feb 12960-12962,13000-13001,13033
+  s_b0db90e5f8b56a::t_77b7aa9983ba66 4590-4591,8083-8084,12887,12968-12977,12981,12983-12984,12986,12988-12989,12992-12993,12995-12996,13785,15683,15688-15689,18621-18623,19212
+  s_b3473f6d0956b6::t_9c2a10ddca2a1d 12963-12967,12978-12980,12982,12985,12987,12990-12991,12994,12997-12999
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "da077ebbe1bbf60d6f43ab73fe570a6f2ee6e604",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b0db90e5f8b56a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_b3473f6d0956b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
