@@ -330,9 +330,14 @@ class TraceStore(unittest.TestCase):
 
         write([call,completion()])
         self.assertEqual(status(), [["unknown",None,None]])
+        self.assertEqual(self.invoke("investigate", "--budget", "1024")["findings"], [])
         rows = [call,completion(),output]
         write(rows)
         self.assertEqual(status(), [["error",2,3]])
+        failure, = self.invoke("investigate", "--budget", "1024")["findings"]
+        self.assertEqual((failure["kind"], failure["anchor"], failure["tool"]), ("mcp_completion", 2, "read"))
+        self.assertEqual([c[0] for c in failure["citations"]], [1, 2, 3])
+        self.assertNotIn("private-arg", json.dumps(failure))
         info = self.invoke("describe")
         self.assertEqual(self.query(info["investigations"]["tool_failures"])["rows"][0][-2:], [1,2])
         self.assertEqual(self.query(info["investigations"]["linked_completions"])["rows"], [[1,1,2,3,"error"]])

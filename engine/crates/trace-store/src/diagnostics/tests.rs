@@ -201,6 +201,72 @@ fn declared_target_matches_relative_reads_only_in_its_directory() {
     assert_eq!(check(&rows), Status::NoVerifiedRead);
 }
 
+fn repeated_shell(cmd: &str) -> Vec<Value> {
+    let mut rows = marked();
+    rows[1]["payload"]["item"]["aggregated_output"] = json!("");
+    for i in 1..4 {
+        shell(&mut rows, i, cmd);
+    }
+    rows
+}
+
+#[test]
+fn remote_selectors_are_not_file_reads() {
+    for (cmd, source) in [
+        (
+            "git ls-remote --symref origin HEAD 'refs/heads/*'",
+            Some(TargetSource::GitRemote),
+        ),
+        (
+            "gh issue list -R a/b --state open --limit 5 --json title,number --jq '.[] | .title'",
+            Some(TargetSource::GithubQuery),
+        ),
+        (
+            "gh issue artifact view 3 4 -R a/b --json name",
+            Some(TargetSource::GithubQuery),
+        ),
+        (
+            "gh api repos/a/b/issues --jq '.[] | .title'",
+            Some(TargetSource::GithubQuery),
+        ),
+        ("git ls-remote --upload-pack=other origin", None),
+        ("git ls-remote $REMOTE", None),
+        ("gh api repos/a/b -X POST", None),
+        ("gh issue list -R a/b --jq '.'; false", None),
+        ("gh issue list -R a/b --jq '.' && true", None),
+        ("gh issue list -R a/b --jq '.\n.'", None),
+    ] {
+        let r = run(Harness::Codex, &repeated_shell(cmd)).unwrap();
+        assert_eq!(r.failures[0].target_source, source, "{cmd}");
+        assert_eq!(r.failures[0].status == Status::QueryOnly, source.is_some());
+        assert!(r.reads.is_empty());
+    }
+}
+
+#[test]
+fn preview_history_preserves_request_and_cutoff() {
+    let mut rows = marked();
+    rows.insert(3, command("d2", 5, "new", false));
+    rows.insert(4, command("d3", 7, "new", false));
+    rows[5] = command("z", 9, "", true);
+    shell(&mut rows, 2, "head -n 5 sample");
+    shell(&mut rows, 3, "head -n 5 sample");
+    shell(&mut rows, 4, "tail -n 5 sample");
+    let partial = run(Harness::Codex, &rows[..5]).unwrap();
+    assert!(partial.failures[0].related_reads.is_empty());
+    let report = run(Harness::Codex, &rows).unwrap();
+    assert_eq!(report.failures[0].related_reads.len(), 3);
+    assert_eq!(report.reads[1].comparison, Comparison::Changed);
+    assert_eq!(report.reads[2].comparison, Comparison::Repeated);
+    shell(&mut rows, 3, "head -n 6 sample");
+    let report = run(Harness::Codex, &rows).unwrap();
+    assert_eq!(report.reads[1].comparison, Comparison::DifferentRequest);
+    shell(&mut rows, 3, "head -n 5 elsewhere");
+    let report = run(Harness::Codex, &rows).unwrap();
+    assert_eq!(report.failures[0].related_reads.len(), 2);
+    assert_eq!(report.reads[2].comparison, Comparison::DifferentRequest);
+}
+
 #[test]
 fn unparsed_single_read_is_distinct_from_shell_activity() {
     let mut rows = marked();
@@ -208,6 +274,10 @@ fn unparsed_single_read_is_distinct_from_shell_activity() {
         "rtk read sample",
         "/bin/cat /private/sample",
         "cat ./sample",
+        "head -n 5 sample",
+        "tail -n 2 sample",
+        "rtk read sample --head-lines 12",
+        "rtk read sample --tail-lines 1",
     ] {
         shell(&mut rows, 2, command);
         let report = run(Harness::Codex, &rows).unwrap();
@@ -215,6 +285,9 @@ fn unparsed_single_read_is_distinct_from_shell_activity() {
     }
     for command in [
         "rtk read sample extra",
+        "rtk read sample --head-lines -1",
+        "head -n 1 sample other",
+        "tail -f sample",
         "cat sample | head",
         "cat $x",
         "cat sample\ntrue",
@@ -262,6 +335,40 @@ fn script_operands_are_targets_but_never_read_witnesses() {
     );
     assert_eq!(report.failures[0].status, Status::NoVerifiedRead);
     assert!(report.reads.is_empty());
+}
+
+#[test]
+fn python_entry_points_require_separate_read_evidence() {
+    for (command, expected) in [
+        (
+            "env MODE=1 /bin/python -B test.py other.py",
+            Some(TargetSource::ScriptOperand),
+        ),
+        (
+            "python3 -B -m pytest -q test.py",
+            Some(TargetSource::PytestSelector),
+        ),
+        ("env -C elsewhere python test.py", None),
+        ("env =bad python test.py", None),
+        ("env X=$HOME python test.py", None),
+        ("python -m pytest test.py other.py", None),
+        ("python -m pytest test.py::case", None),
+        ("python -m pytest -q ../test.py", None),
+        ("python -c run test.py", None),
+        ("python test.py && false", None),
+    ] {
+        let mut rows = repeated_shell(command);
+        let report = run(Harness::Codex, &rows).unwrap();
+        assert_eq!(report.failures[0].target_source, expected, "{command}");
+        assert!(report.reads.is_empty());
+        shell(&mut rows, 2, "cat test.py");
+        let report = run(Harness::Codex, &rows).unwrap();
+        assert_eq!(
+            report.failures[0].status == Status::EvidenceObserved,
+            expected.is_some(),
+            "{command}"
+        );
+    }
 }
 
 #[test]

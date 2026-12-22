@@ -25,6 +25,9 @@ pub enum TargetSource {
     ParsedPath,
     LiteralRead,
     ScriptOperand,
+    PytestSelector,
+    GitRemote,
+    GithubQuery,
     ClaudeFile,
 }
 
@@ -86,8 +89,20 @@ pub enum Status {
     AmbiguousRepeat,
     ConflictingTarget,
     MissingTarget,
+    QueryOnly,
     NoVerifiedRead,
     EvidenceObserved,
+}
+
+impl Failure {
+    fn evidence_status(&self) -> Status {
+        match self.target_source {
+            None => Status::MissingTarget,
+            Some(TargetSource::GitRemote | TargetSource::GithubQuery) => Status::QueryOnly,
+            Some(_) if self.related_reads.is_empty() => Status::NoVerifiedRead,
+            Some(_) => Status::EvidenceObserved,
+        }
+    }
 }
 
 struct Call {
@@ -191,13 +206,7 @@ impl Journal {
                 }
             }
         }
-        finding.status = if f.target.is_none() {
-            Status::MissingTarget
-        } else if finding.related_reads.is_empty() {
-            Status::NoVerifiedRead
-        } else {
-            Status::EvidenceObserved
-        };
+        finding.status = finding.evidence_status();
         finding
     }
 

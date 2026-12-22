@@ -201,6 +201,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "evidence-ledger"
+version = "0.1.0"
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1202,6 +1206,8 @@ dependencies = [
 name = "trace-store"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "evidence-ledger",
  "rusqlite",
  "serde",
  "serde_json",

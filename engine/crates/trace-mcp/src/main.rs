@@ -8,6 +8,7 @@ mod cite;
 
 struct Server {
     db: PathBuf,
+    journals: Option<PathBuf>,
     scope: String,
     slot: Arc<Semaphore>,
     windows: Arc<std::sync::Mutex<trace_store::WindowReader>>,
@@ -25,9 +26,24 @@ fn tools() -> Vec<Tool> {
             json!({"tables":{"type":"object"},"events":{"type":"integer"},"runs":{"type":"integer"}}),
         ),
         (
+            "trace_investigate",
+            "Discover cited v4 command failures and linked tool errors. With group_repeats, compare matching requests and diagnostic reads in configured journals. Repetition does not prove recovery. Budget covers one JSON result. Continue with snapshot, cursor and unchanged total_budget. Stop on null next_cursor, even for partial coverage.",
+            json!({"budget":{"type":"integer","minimum":1024,"maximum":16384},
+                "limit":{"type":"integer","minimum":1,"maximum":32,"default":32},
+                "group_repeats":{"type":"boolean","description":"Requires host-selected journals. Check matching requests and intervening diagnostic reads."},
+                "compact":{"type":"boolean","description":"Each f1 is [run,anchor,harness,exit,parent,tool,records,digests]. Decode in page order. Only the first finding per run per page includes the journal digest. See the trace store guide for codes. With group_repeats, g1 gives counts [sessions,failures,without_verified_repeat,groups]. Each g is [run,harness,journal_sha256,attempts]. Attempts are [request,failure,next,status,target,reads]. Reads are [request,result,comparison,prior,target]. Locations are line or [line,block]."},
+                "total_budget":{"type":"integer","minimum":1024,"maximum":1048576,"description":"Cumulative successful stdio bytes across this cursor chain. Structured output only."},
+                "cursor":{"type":"string","maxLength":114}}),
+            vec!["budget"],
+            json!({"findings":{"type":"array","maxItems":32,"items":{"type":"object"}},
+                "coverage":{"enum":["complete","budget","limit"]},"recovery":{"const":"unknown"},
+                "next_cursor":{"type":["string","null"]}}),
+        ),
+        (
             "trace_query",
             "Run one read-only SELECT. Use a unique ORDER BY and repeat SQL and bindings with next_cursor for another page. Set html to export one page including SQL and bindings.",
             json!({"sql":{"type":"string","minLength":1,"maxLength":8192},
+                "compact":{"type":"boolean","default":false,"description":"Return successful pages in structuredContent only. The client must count transfer bytes."},
                 "html":{"type":"boolean","default":false},
                 "params":{"oneOf":[{"type":"array","items":scalar,"maxItems":64},{"type":"object","additionalProperties":scalar,"maxProperties":64}]},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
@@ -95,6 +111,12 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     }
     let required: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
     let mut success = json!({"required":required});
+    if name == "trace_investigate" {
+        fields["spent"] = json!({"type":"integer","minimum":0});
+        fields["selection_sha256"] = json!({"type":"string"});
+        fields["observed"] = json!({"type":"object"});
+        fields["g1"] = json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0}});
+    }
     if name == "trace_cite" {
         fields["v2"] = json!({"type":"string"});
         success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]}]});
@@ -228,8 +250,7 @@ impl ServerHandler for Server {
             }
             _ => trace_store::read,
         };
-        let req = serde_json::from_value(json!({"name":name,"args":args}))
-            .map_err(|_| invalid("Unknown tool or invalid arguments. Check tools/list"))?;
+        let (req, output) = self.parse_request(name, args, output, &ctx)?;
         validate(&req)?;
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| {
             ErrorData::internal_error("Trace reader busy. Retry after the current read", None)
@@ -267,6 +288,7 @@ impl ServerHandler for Server {
 }
 
 enum Output {
+    StructuredOnly,
     Named,
     Compact(usize),
     Citations(cite::Request),
@@ -280,6 +302,7 @@ impl Output {
         cap: usize,
     ) -> Result<CallToolResponse, ErrorData> {
         match (result, self) {
+            (Ok(value), Output::StructuredOnly) => Ok(structured(value).into()),
             (Ok(value), Output::Citations(request)) => {
                 let modern = ctx
                     .protocol_version()
@@ -308,6 +331,16 @@ fn tool_args<'a>(
         .ok_or_else(|| invalid("Unknown tool. Check tools/list"))?;
     let output = match (name, args.get_mut("compact")) {
         ("cite", _) => return Ok(("window", Output::Citations(cite::unpack(args, scope)?))),
+        ("query", Some(Value::Bool(flag))) => {
+            let compact = *flag;
+            args.remove("compact");
+            if compact {
+                Output::StructuredOnly
+            } else {
+                Output::Named
+            }
+        }
+        ("query", Some(_)) => return Err(invalid("Use a boolean compact flag")),
         ("window", Some(Value::Bool(false))) => Output::Named,
         ("window", Some(value)) => {
             let size = value
@@ -321,6 +354,99 @@ fn tool_args<'a>(
     Ok((name, output))
 }
 
+fn structured(value: Value) -> CallToolResult {
+    let mut result = CallToolResult::success(vec![]);
+    result.structured_content = Some(value);
+    result.is_error = None;
+    result
+}
+
+impl Server {
+    fn parse_request(
+        &self,
+        name: &str,
+        mut args: JsonObject,
+        output: Output,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(Request, Output), ErrorData> {
+        let host = if name == "investigate" {
+            Some(self.delivery(&mut args, ctx)?)
+        } else {
+            None
+        };
+        let request = serde_json::from_value(json!({"name":name,"args":args}))
+            .map_err(|_| invalid("Unknown tool or invalid arguments. Check tools/list"))?;
+        match (request, host) {
+            (
+                Request::Investigate {
+                    budget,
+                    limit,
+                    cursor,
+                },
+                Some(host),
+            ) => {
+                let format = if host.total_budget.is_some() {
+                    Output::StructuredOnly
+                } else {
+                    output
+                };
+                Ok((
+                    Request::Delivery {
+                        host,
+                        budget,
+                        limit,
+                        cursor,
+                    },
+                    format,
+                ))
+            }
+            (req, _) => Ok((req, output)),
+        }
+    }
+
+    fn delivery(
+        &self,
+        args: &mut JsonObject,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<trace_store::Investigation, ErrorData> {
+        let journals = match args.remove("group_repeats") {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => Some(
+                self.journals
+                    .clone()
+                    .ok_or_else(|| invalid("Start trace-mcp with --journals"))?,
+            ),
+            _ => return Err(invalid("Use a boolean group_repeats")),
+        };
+        let mut host = trace_store::Investigation {
+            journals,
+            compact: match args.remove("compact") {
+                None => false,
+                Some(Value::Bool(b)) => b,
+                _ => return Err(invalid("Use a boolean compact flag")),
+            },
+            ..Default::default()
+        };
+        if let Some(cap) = args.remove("total_budget") {
+            let size = |v: Value| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| invalid("Use an integer total budget"))
+            };
+            host.total_budget = Some(size(cap)?);
+            let bytes = size(
+                args.remove("_frame")
+                    .ok_or_else(|| invalid("Missing frame length"))?,
+            )?;
+            let modern = ctx
+                .protocol_version()
+                .is_none_or(|v| v >= ProtocolVersion::V_2026_07_28);
+            host.overhead = bytes + frame_size(ctx.id.clone(), &structured(json!({})), modern) - 2;
+        }
+        Ok(host)
+    }
+}
+
 fn compact_response(
     id: RequestId,
     value: Value,
@@ -328,9 +454,16 @@ fn compact_response(
     cap: usize,
     modern: bool,
 ) -> Result<CallToolResponse, ErrorData> {
-    let mut result = CallToolResult::success(vec![]);
-    result.structured_content = Some(value);
-    result.is_error = None;
+    let result = structured(value);
+    if bytes + frame_size(id, &result, modern) > cap {
+        return Err(invalid(
+            "Transfer budget exceeded. Increase budget or shorten the request",
+        ));
+    }
+    Ok(result.into())
+}
+
+fn frame_size(id: RequestId, result: &CallToolResult, modern: bool) -> usize {
     // Model the larger modern stdio envelope. The older protocol omits
     // resultType. The raw stdio regression checks the exact final byte.
     let mut frame = json!({"jsonrpc":"2.0","id":id,"result":result});
@@ -339,12 +472,7 @@ fn compact_response(
     } else if let Some(result) = frame["result"].as_object_mut() {
         result.remove("resultType");
     }
-    if bytes + frame.to_string().len() + 1 > cap {
-        return Err(invalid(
-            "Transfer budget exceeded. Increase budget or shorten the request",
-        ));
-    }
-    Ok(result.into())
+    frame.to_string().len() + 1
 }
 
 // rmcp decodes arguments into a map, losing duplicate keys. Check the
@@ -367,6 +495,14 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
     if !valid || (params["name"] == "trace_window" && !compact.is_null() && !compact.is_boolean()) {
         params["name"] = json!("");
         params["arguments"] = json!({});
+    } else if params["name"] == "trace_investigate"
+        && params["arguments"].get("total_budget").is_some()
+    {
+        if params["arguments"].get("_frame").is_some() {
+            params["name"] = json!("");
+        } else {
+            params["arguments"]["_frame"] = json!(frame.len());
+        }
     } else if params["name"] == "trace_cite" {
         if let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) {
             // Never trust a caller-supplied frame length.
@@ -414,14 +550,21 @@ async fn forward_frames(mut output: tokio::io::DuplexStream) -> std::io::Result<
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [db, scope] = args.as_slice() else {
-        eprintln!("Usage: trace-mcp DATABASE SCOPE\nRead-only stdio. Start with trace_describe.");
-        if !args.is_empty() && args != ["--help"] {
-            std::process::exit(2)
+    let (db, scope, journals) = match args.as_slice() {
+        [db, scope] => (db, scope, None),
+        [db, scope, flag, file] if flag == "--journals" => (db, scope, Some(PathBuf::from(file))),
+        _ => {
+            eprintln!(
+                "Usage: trace-mcp DATABASE SCOPE [--journals MANIFEST]\nRead-only stdio. Start with trace_describe."
+            );
+            if !args.is_empty() && args != ["--help"] {
+                std::process::exit(2)
+            }
+            return Ok(());
         }
-        return Ok(());
     };
     let server = Server {
+        journals,
         db: PathBuf::from(db).canonicalize()?,
         scope: scope.clone(),
         slot: Arc::new(Semaphore::new(1)),

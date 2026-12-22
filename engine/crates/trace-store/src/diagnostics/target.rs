@@ -79,8 +79,7 @@ pub(super) fn marker_key(path: &str) -> Option<String> {
     path_key("/", path)
 }
 
-// Deliberately no shell interpreter. Accept only single literal operands.
-fn literal_words(args: &[Value]) -> Option<Vec<&str>> {
+fn shell_line(args: &[Value]) -> Option<&str> {
     match args {
         [shell, flags, script]
             if matches!(
@@ -88,35 +87,176 @@ fn literal_words(args: &[Value]) -> Option<Vec<&str>> {
                 "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh"
             ) && matches!(flags.as_str()?, "-lc" | "-c") =>
         {
-            let line = script.as_str()?;
-            if !line
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" /._-".contains(&b))
-            {
+            script.as_str()
+        }
+        _ => None,
+    }
+}
+
+// Deliberately no shell interpreter. Accept only single literal operands.
+fn literal_words(args: &[Value]) -> Option<Vec<&str>> {
+    match shell_line(args) {
+        Some(line) => {
+            if !line.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || b" /._-".contains(&b)
+                    || (b == b'=' && line.starts_with("env "))
+            }) {
                 return None;
             }
             Some(line.split_ascii_whitespace().collect())
         }
-        _ => args.iter().map(Value::as_str).collect(),
+        None => args.iter().map(Value::as_str).collect(),
     }
 }
-fn operand(args: &[Value]) -> Option<(&str, TargetSource)> {
-    let words = literal_words(args)?;
-    let (&file, command) = words.split_last()?;
-    if file.starts_with('-') || file.is_empty() {
+// Only plain assignments may precede the interpreter. In particular,
+// env -C would invalidate resolution against the recorded directory.
+fn interpreter_args<'a, 'b>(mut words: &'a [&'b str]) -> Option<&'a [&'b str]> {
+    if let Some(rest) = words.strip_prefix(&["env"]) {
+        words = rest;
+        while let Some((name, _)) = words.first()?.split_once('=') {
+            if name.is_empty()
+                || name.starts_with(|c: char| c.is_ascii_digit())
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return None;
+            }
+            words = &words[1..];
+        }
+    }
+    let (exe, args) = words.split_first()?;
+    if !matches!(exe.rsplit('/').next()?, "python" | "python3") || exe.starts_with('-') {
         return None;
     }
-    let source = match command {
-        ["cat" | "/bin/cat" | "/usr/bin/cat"] | ["rtk", "read"] => TargetSource::LiteralRead,
-        ["node"] if file.ends_with(".js") || file.ends_with(".mjs") => TargetSource::ScriptOperand,
-        [exe] | [exe, "-B"]
-            if file.ends_with(".py") && matches!(exe.rsplit('/').next()?, "python" | "python3") =>
+    Some(args.strip_prefix(&["-B"]).unwrap_or(args))
+}
+
+fn python_target<'a>(words: &[&'a str]) -> Option<(&'a str, TargetSource)> {
+    match interpreter_args(words)? {
+        ["-m", "pytest", "-q", path] | ["-m", "pytest", path]
+            if !path.starts_with('-') && !path.contains(':') && !path.contains('=') =>
         {
-            TargetSource::ScriptOperand
+            Some((path, TargetSource::PytestSelector))
+        }
+        [script, ..] if !script.starts_with('-') && script.ends_with(".py") => {
+            Some((script, TargetSource::ScriptOperand))
+        }
+        _ => None,
+    }
+}
+
+fn operand(args: &[Value]) -> Option<(&str, TargetSource)> {
+    let words = literal_words(args)?;
+    if let Some(target) = python_target(&words) {
+        return Some(target);
+    }
+    let positive = |n: &str| n.parse::<u32>().is_ok_and(|v| v > 0);
+    let (file, source) = match words.as_slice() {
+        [
+            "rtk",
+            "read",
+            file,
+            "--head-lines" | "--tail-lines" | "--max-lines",
+            n,
+        ] if positive(n) => (*file, TargetSource::LiteralRead),
+        ["head" | "tail", "-n", n, file] if positive(n) => (*file, TargetSource::LiteralRead),
+        ["head" | "tail" | "cat" | "/bin/cat" | "/usr/bin/cat", file] | ["rtk", "read", file] => {
+            (*file, TargetSource::LiteralRead)
+        }
+        ["node", file] if file.ends_with(".js") || file.ends_with(".mjs") => {
+            (*file, TargetSource::ScriptOperand)
         }
         _ => return None,
     };
+    if file.starts_with('-') || file.is_empty() {
+        return None;
+    }
     Some((file, source))
+}
+
+// Recognize a recorded query, never a resolved remote or a filesystem path.
+// Only a final single-quoted jq filter may contain shell punctuation.
+fn query_words(args: &[Value]) -> Option<Vec<&str>> {
+    let Some(line) = shell_line(args) else {
+        return args.iter().map(Value::as_str).collect();
+    };
+    if line.contains(['\r', '\n']) {
+        return None;
+    }
+    let prefix = match line.split_once(" --jq '") {
+        Some((prefix, filter)) if prefix.starts_with("gh ") => {
+            if filter.strip_suffix('\'')?.contains('\'') {
+                return None;
+            }
+            prefix
+        }
+        _ => line,
+    };
+    prefix
+        .split_ascii_whitespace()
+        .map(|word| {
+            let quoted = word.strip_prefix('\'').and_then(|s| s.strip_suffix('\''));
+            let value = quoted.unwrap_or(word);
+            value
+                .bytes()
+                .all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || b"/._-,:@".contains(&b)
+                        || (quoted.is_some() && b == b'*')
+                })
+                .then_some(value)
+        })
+        .collect()
+}
+
+fn repo_name(name: &str) -> bool {
+    name.split_once('/').is_some_and(|(owner, repo)| {
+        !owner.is_empty() && !repo.is_empty() && !name.starts_with('-') && !repo.contains('/')
+    })
+}
+
+fn github_query(words: &[&str]) -> bool {
+    let options = match words {
+        ["api", endpoint] => return !endpoint.starts_with('-') && !endpoint.is_empty(),
+        ["issue", "list", options @ ..] => options,
+        ["issue", "artifact", "view", issue, id, options @ ..]
+            if issue.parse::<u64>().is_ok() && id.parse::<u64>().is_ok() =>
+        {
+            options
+        }
+        _ => return false,
+    };
+    let mut repo = false;
+    for pair in options.chunks(2) {
+        match pair {
+            ["-R" | "--repo", name] if !repo && repo_name(name) => repo = true,
+            ["--state" | "--limit" | "--json" | "--jq", value] if !value.starts_with('-') => (),
+            _ => return false,
+        }
+    }
+    repo
+}
+
+pub(super) fn query_target(item: &Value, args: &[Value]) -> Option<TargetSource> {
+    let parsed = item["parsed_cmd"].as_array()?;
+    if !parsed.is_empty()
+        && !(parsed.len() == 1 && parsed[0]["type"] == "unknown" && !parsed[0]["path"].is_string())
+    {
+        return None;
+    }
+    let words = query_words(args)?;
+    let source = match words.as_slice() {
+        ["git", "ls-remote", rest @ ..] => {
+            let rest = rest.strip_prefix(&["--symref"]).unwrap_or(rest);
+            if rest.is_empty() || rest.iter().any(|w| w.is_empty() || w.starts_with('-')) {
+                return None;
+            }
+            TargetSource::GitRemote
+        }
+        ["gh", rest @ ..] if github_query(rest) => TargetSource::GithubQuery,
+        _ => return None,
+    };
+    Some(source)
 }
 
 /// The flag is true for a normalized absolute path, false for the symbolic

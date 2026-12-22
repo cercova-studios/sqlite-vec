@@ -17,6 +17,154 @@ export PATH="$PWD/engine/target/release:$PATH"
 
 ## Investigate failures across sessions
 
+For an imported `agent-traces/v4` store, start without SQL or event IDs.
+
+```sh
+trace-store investigate --db agents.db --scope project --budget 4096
+```
+
+Use `trace_investigate` with `{"budget":4096}` over MCP. In Rust, pass
+`Request::Investigate { budget: 4096, limit: None, cursor: None }` to
+`trace_store::read`. The first call can select the current snapshot.
+Use `--snapshot` to require a specific one.
+
+The reader selects the latest completion for each Codex command ID if it
+failed, plus failed Claude Code tool spans and linked Codex MCP failures.
+It orders findings by run and event ID. A nonzero shell receipt alone,
+an unlinked MCP completion or a missing result cannot establish tool
+failure. Use the SQL queries below for other event classes.
+
+Each finding includes the run, anchor event ID, harness, event kind,
+source journal digest, available tool or exit code, and citations in
+`[event_id, kind, line, offset, size, sha256]` order. Offsets and sizes
+are bytes. An unlinked command cites only its completion. A verified
+nested command includes its parent call, result and receipt, but the
+parent outcome stays unknown. Recovery always stays unknown.
+
+1. Set `--limit` to stop after 1–32 findings per page (default 32).
+   The budget of 1,024–16,384 bytes covers one compact JSON result.
+   Requests, newlines, MCP framing, text copies and later pages cost extra.
+2. If `next_cursor` is present and non-null, pass `source_sha256` as
+   `--snapshot` and `next_cursor` as `--cursor`. MCP uses `snapshot` and
+   `cursor`. Increase the budget if one complete finding cannot fit.
+3. Stop when `next_cursor` is null. `complete` means the selected failure
+   classes are exhausted from this position. On `stale_snapshot`, restart
+   from page one. Keep results from different snapshots separate.
+
+### Fit general findings into a small exchange
+
+Use `investigate --compact --budget 1024 --total-budget 1024` with your
+usual database and scope. On MCP, pass `{"compact":true,"budget":1024,
+"total_budget":1024}` to `trace_investigate`. Keep the same representation
+when continuing. The cumulative cap covers successful exchanges, including
+the request. A long request or large finding can still leave an empty page.
+Check `coverage` before interpreting an empty result.
+
+Without a journal manifest or `group_repeats`, each compact finding has
+one `f1` array in this order.
+
+1. Run and anchor event ID.
+2. Harness code (0 Codex, 1 Claude Code), exit code or null, parent status
+   (0 unknown, 1 ok, 2 error) and tool name or null.
+3. An ordered array of records. Each record starts with line, byte offset
+   and byte size, followed by one or more event ID and kind code pairs.
+   Kind codes 0–4 mean call, result, command, command completion and MCP
+   completion. The pair matching the anchor gives the finding kind.
+4. One unpadded base64url string. For the first finding of each run on
+   each page, read the first 32 bytes as the journal SHA-256. Later findings
+   in that run reuse it. Read exactly one 32-byte SHA-256 per record in
+   order from the remaining bytes. All events in a record share its
+   coordinates and digest. Reset the journal digest at every page boundary.
+
+The default named form and the compact form include the same evidence.
+Both leave recovery unknown. The compact repeat-group format below is
+separate.
+
+### Group repeated requests and compare diagnostic reads
+
+The store omits raw commands and read output. To compare them locally,
+give the host a private JSON file containing pairs of imported run numbers
+and absolute journal paths. For example, save this as `journals.json`.
+
+```json
+[[1,"/data/codex.jsonl"],[2,"/data/claude.jsonl"]]
+```
+
+Use the run numbers returned by ingestion. Protect the manifest against
+untrusted changes. Each page reads the selected prefixes again and checks
+their hashes against the store. Appended bytes are outside the snapshot.
+Select 1–256 distinct runs, up to 64 MiB combined and 4,096 calls per
+journal. The manifest itself can contain up to 64 KiB.
+
+```sh
+trace-store investigate --db agents.db --scope project --journals journals.json \
+  --budget 4096 --total-budget 16384
+```
+
+For MCP, start `trace-mcp agents.db project --journals journals.json`.
+Call `trace_investigate` with
+`{"group_repeats":true,"budget":4096,"total_budget":16384}`.
+Omit grouping for ordinary indexed failure discovery.
+
+Groups contain failed requests followed by matching requests in the
+same session. Codex matches the recorded working directory, source and
+command arguments in time order. Claude Code matches the tool and input
+on one ancestry chain. A later request can succeed or have no known result.
+Only failures count toward group size. Groups with more failures come first.
+The `observed` counts cover the selected journals, including failures
+without a verified repeat. This mode covers Codex commands and Claude Code
+tool calls. Use ordinary discovery for linked Codex MCP failures.
+
+Each attempt cites its request, failed result and next matching request,
+if observed. Locations are `[one_based_line, zero_based_content_block]`
+within the identified journal prefix. Codex uses a null block.
+Each related read cites the observation and any prior result used for
+comparison. `first_observed` means no earlier verified read of that target
+was visible. `repeated` means the output matched earlier evidence.
+`changed` requires a matching request with different output.
+`different_request` leaves the cause of the difference open. Missing
+targets and incomplete observation cannot establish novelty or recovery.
+
+### Fit repeat evidence into a small response
+
+Use `--compact` with `--journals`, or call `trace_investigate` with
+`{"group_repeats":true,"compact":true,"budget":1024,"total_budget":1024}`.
+Keep the same format when continuing. The default uses named fields.
+Compact results retain the snapshot, selection and journal digests.
+
+| Field | Tuple in order |
+|---|---|
+| `g1` replaces `observed` | `[sessions, failures, without_verified_repeat, groups]` |
+| Each finding's `g` | `[run, harness, journal_sha256, attempts]` |
+| Attempt | `[request, failure, next, status, target, reads]` |
+| Read | `[request, result, comparison, prior, target]` |
+
+Count attempts to obtain the group's failure count. An integer location
+means `[line, null]`. A pair retains the line and block. Missing references
+remain null. A long request or a large group can leave no room for a
+finding. Check coverage before interpreting an empty result.
+
+### Limit cumulative exchange bytes
+
+Add `--total-budget` or MCP `total_budget` (1,024–1,048,576 bytes) to
+either mode. Keep it unchanged across pages. `spent` counts successful
+exchanges through this page. CLI counts arguments with NUL terminators
+and stdout including LF. MCP counts both stdio frames including LF and
+returns structured data without the text copy. Rust callers use
+`Request::Delivery` with `Investigation` and supply the exchange overhead
+outside the compact JSON result.
+
+Use each cursor once, in sequence. A null cursor with `coverage: "budget"`
+means stop with partial evidence. The reader keeps groups whole and stops
+offering continuation when fewer than 1,024 bytes remain. If even the
+receipt cannot fit, the invocation fails. A new investigation starts a new
+allowance. The cursor detects accidental mismatches, but cannot prevent
+replay or forgery. A host enforcing an overall traffic quota must also
+charge setup, errors, retries, parallel branches and separate final delivery.
+The byte budget does not cap source reads or CPU work.
+
+### Explore other events with SQL
+
 This example uses two synthetic journals. It needs `jq` to select a query
 from discovery. Run it from the repository root after building the CLI.
 
@@ -266,6 +414,11 @@ the configured path. Keep the original database available for rollback.
 
 Use `query --html` for a standalone document, `query --html-json` for a JSON
 envelope, or `trace_query` with `html: true` for the same envelope over MCP.
+
+If your MCP client reads `structuredContent`, set `compact: true` on
+`trace_query` to omit the duplicate text on success. The page, snapshot
+checks and cursor stay the same. Count the request and response frames
+along with the plan and final answer. This flag alone sets no byte limit.
 The envelope replaces `columns` and `rows` with `html` and keeps page metadata.
 The export includes **SQL, bindings, scope and selected values**. Review it
 before sharing. The server never writes the file.
@@ -366,15 +519,23 @@ on the failure and the read to see how the reader identified the file.
 |---|---|
 | `declared` | The caller supplied a target bound to the Codex child ID. |
 | `parsed_read`, `parsed_path` | Codex supplied one parsed path. Only a read can supply diagnostic output. |
-| `literal_read` | The unparsed command is a single literal `cat FILE` or `rtk read FILE`. |
-| `script_operand` | A simple Python or Node invocation names a script. This identifies the entry point only. |
+| `literal_read` | A single literal file operand of `cat`, `head`, `tail` or `rtk read`. The reader also accepts `head` and `tail` with `-n N` before the file, or `rtk read FILE` followed by `--head-lines N`, `--tail-lines N` or `--max-lines N`. Counts must be positive. |
+| `git_remote` | The failed `git ls-remote` command names a remote selector. The journal cannot establish its resolved address. |
+| `github_query` | The failed command selects an API endpoint, a repository issue list or an issue artifact. The command alone cannot verify remote state. |
+| `script_operand` | A Python or Node invocation names an entry point. Python may have trailing arguments and a literal `env NAME=value` prefix. |
+| `pytest_selector` | `python [-B] -m pytest [-q] PATH` names one test selector. It may refer to a directory. It does not establish which file failed. |
 | `claude_file` | The Claude Code input supplies a file path. |
 
 The fallback accepts a narrow set of literal operands. It never executes
-shell text. Compound commands, shell expansion and multiple operands
-require other evidence. A null source means the target is unknown.
+shell text. Compound commands, shell expansion and multiple test selectors
+require other evidence. Neither a script nor a selector establishes a read.
+A null source means the target is unknown. For repeated remote queries,
+`query_only` means the cited command identifies a selector. It supplies
+no file identity or read evidence. Inspect the citation in the pinned
+journal to see the selector. The report omits raw arguments.
 An observed output change can reflect formatting or truncation. It
-does not prove the underlying file changed.
+does not prove the underlying file changed. A preview covers only the
+returned portion of a file.
 
 `EvidenceObserved` means a qualifying read occurred. Inspect its comparison
 before drawing conclusions. `FirstObserved` applies only to visible reads.
@@ -553,6 +714,7 @@ count, byte position and SHA-256 of the entire file, including skipped scopes.
 
 | Tool | Example arguments | Result |
 | --- | --- | --- |
+| `trace_investigate` | `{"budget":4096,"limit":5}` | Up to five cited failures from a v4 agent store |
 | `trace_describe` | `{}` | Scope, snapshot, counts, schema, functions and budgets |
 | `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
 | `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
@@ -717,19 +879,45 @@ let id = Checkpoint::id(&input);
    `job.progress()?`. While `ready` is false, call
    `job.advance(progress.completed)?` and use the returned progress.
    A stale position fails. Reload progress after another worker wins.
-   Other errors, such as a busy or changed source, leave the position
-   unchanged. Retry after the cause clears.
+   A busy or changed source leaves the position unchanged. Retry after the
+   cause clears. If a checkpoint write reports an I/O error, follow the
+   recovery procedure below.
 3. If ready and unacknowledged, call `job.pending()?`. The library reruns
    committed reads to check their results against the pinned source. Use
    deterministic queries with a stable order. On a changed snapshot or
    evidence mismatch, inspect the source and start a separate investigation.
-4. Deduplicate by job ID at the destination. After durable acceptance call
-   `job.acknowledge(&body)?`. A crash between receipt and acknowledgement
+4. At the destination, commit the job ID, answer and its effect in one
+   transaction. On a duplicate ID, compare the answer bytes. If they differ,
+   stop without acknowledging. If they match, skip the effect. After durable
+   acceptance call `job.acknowledge(&body)?`. A crash before acknowledgement
    can deliver the same bytes again. Keep the file and ID through recovery.
 
+Both creation and resume set `synchronous=EXTRA` on the checkpoint connection.
+In the default DELETE journal mode, SQLite requests a directory sync after
+removing the rollback journal. This can add commit latency. Power-loss
+durability depends on the filesystem and device honoring those requests.
+
+A directory sync can fail after SQLite has removed the journal. The write
+may already be visible. If initialization, saving or committing fails after
+file creation, the operation returns `checkpoint_reopen_required`. Every
+subsequent operation on that handle returns the same code.
+
+1. Resolve the storage problem. Call `Checkpoint::resume` with the original
+   file, source, scope and saved ID. Resume checks committed progress before
+   returning a usable handle. If it fails, preserve the file and destination
+   record for diagnosis.
+2. Read `job.progress()?`. Stop if acknowledged. If ready, retrieve the
+   pending bytes and follow the destination deduplication rule above.
+3. Otherwise advance from the recovered `completed` position. The failed
+   operation may have committed, so discard the previous position.
+
 Plans accept 1–32 steps, a 1–128 byte nonce and a 1,024–16,384 byte budget.
-Use first-page `query`, named `window` or `fetch` requests. The budget covers
-the exact plan bytes and one JSON answer. Progress and resume are local
+Use first-page `investigate` or `query`, named `window` or `fetch` requests.
+A checkpoint rechecks its committed investigation page before delivery.
+The budget covers the exact plan bytes and one JSON answer. The host rebuilds
+the ledger from committed results on restart. A crash before a step commits
+can repeat its local read. A committed step keeps its position and byte cost.
+Progress and resume are local
 calls. Account separately for any network traffic, retries or duplicate
 delivery. The results array follows execution order and shares the envelope's
 scope, version and source hash.

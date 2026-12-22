@@ -117,6 +117,8 @@ impl Decoder {
                 claude_read: false,
                 target_source: if declared.is_some() {
                     Some(TargetSource::Declared)
+                } else if source.is_none() && a["status"] == "failed" {
+                    target::query_target(a, args)
                 } else {
                     source
                 },

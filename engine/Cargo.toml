@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/evidence-ledger",
     "crates/trace-mcp",
     "crates/trace-store",
     "crates/vecsearch-dsl",

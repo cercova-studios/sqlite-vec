@@ -15,6 +15,11 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
   watch SOURCE    Follow one --format codex|claude-code journal. Emit JSONL on changes.
                   [--interval-ms 100..60000 (default 1000)] [--polls N (default continuous)]
   describe        Show scope, counts, tables, snapshot and limits.
+  investigate     Discover cited failures. --budget 1024..16384 [--limit 1..32]
+                  [--journals MANIFEST] Group repeats from pinned sources.
+                  [--compact] Use f1 findings or g1 repeat groups.
+                  [--total-budget 1024..1048576] Count successful CLI exchanges.
+                  Continue with --snapshot SHA256 --cursor TOKEN.
   query           Run one read-only SELECT with --sql SQL or stdin.
                   [--params JSON] [--limit 1..200 (default 50)] [--cursor TOKEN]
                   --input-json reads {sql, params?, snapshot?, limit?, cursor?} from stdin.
@@ -36,6 +41,17 @@ fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
         "ingest" => &["db", "scope", "format"],
         "watch" => &["db", "scope", "format", "interval-ms", "polls"],
         "describe" => &["db", "scope", "snapshot"],
+        "investigate" => &[
+            "db",
+            "scope",
+            "snapshot",
+            "budget",
+            "limit",
+            "cursor",
+            "journals",
+            "compact",
+            "total-budget",
+        ],
         "query" => &[
             "db",
             "scope",
@@ -334,6 +350,27 @@ fn execute(action: &str, args: &Args) -> Result<Value> {
             };
         }
         "describe" => Request::Describe {},
+        "investigate" => Request::Delivery {
+            host: trace_store::Investigation {
+                journals: args.get("journals").map(Into::into),
+                compact: args.contains_key("compact"),
+                total_budget: args
+                    .get("total-budget")
+                    .map(|s| s.parse())
+                    .transpose()
+                    .map_err(|_| Error::invalid("Use an integer total budget"))?,
+                overhead: env::args_os().map(|s| s.len() + 1).sum::<usize>() + 1,
+            },
+            budget: args["budget"]
+                .parse()
+                .map_err(|_| Error::invalid("Use an integer byte budget"))?,
+            limit: args
+                .get("limit")
+                .map(|s| s.parse())
+                .transpose()
+                .map_err(|_| Error::invalid("Use an integer limit"))?,
+            cursor: args.get("cursor").cloned(),
+        },
         "window" => Request::Window {
             compact: args.contains_key("compact"),
             run: number("run")?,

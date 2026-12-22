@@ -212,6 +212,8 @@ to the engine executing them.
 and retry reports. Its Codex and Claude Code adapters retain source offsets
 and digests. Only the writer imports new records. The CLI and
 `engine/crates/trace-mcp` share the same read operations.
+For `trace_query`, `compact: true` omits the duplicate text on success.
+The client still accounts for the full exchange.
 
 `WindowReader` checks the requested snapshot and linked records before
 returning an evidence window or direct citations. Event IDs are local to
@@ -231,21 +233,55 @@ line declares a Codex target. The reader separates declarations from
 observed evidence and returns citations without raw payloads.
 `diagnostics/target.rs` resolves relative paths against recorded absolute
 POSIX directories or local file URIs. It labels literal command fallbacks
-separately from harness-parsed reads. A script
-operand identifies an entry point and cannot serve as a read. This path
+separately from harness-parsed reads. Script operands and single pytest
+selectors identify command targets. Neither can serve as a read.
+Literal Git and GitHub query selectors describe the failed command only.
+They never supply a file identity or diagnostic output. This path
 does not persist diagnostic content or change the agent store schema.
+
+`trace_store::Request::Investigate` discovers failures across imported v4
+sessions. The CLI and MCP call the same read path in
+`engine/crates/trace-store/src/window/investigate.rs`. One read transaction
+selects failed command completions and failed tool spans, checks applicable
+links and projects only the cited observations. An unlinked command supplies
+evidence about itself alone. Pages advance by run and event ID within one
+snapshot. Each page cap covers one serialized result. For general
+investigations, `window/investigate/compact.rs` encodes the same checked
+citations as `f1`, sharing record coordinates and retaining every SHA-256.
+The cursor binds the representation so a continuation cannot switch it.
+
+For `Request::Delivery`, the trusted host can supply a journal manifest
+and a cumulative exchange budget. `window/investigate/groups.rs` verifies
+the imported prefixes and projects repeat chains from the diagnostic
+reader. The MCP host chooses the manifest at launch. No tool argument
+selects a path. `window/investigate/page.rs` binds the run selection and
+cumulative debit to the continuation. For a cumulative budget, the shared
+Rust `evidence-ledger` checks prior spend, framing and the serialized page
+before delivery. Compact grouped delivery binds the
+tuple format to the cursor and preserves whole groups, source pins and
+diagnostic comparisons. The host must serialize calls and
+prevent cursor replay. This read-only path stores no spending ledger.
 
 ## Local trace checkpoints
 
 `engine/crates/trace-store/src/checkpoint.rs` persists a bounded read plan
 and its ordered results in a separate, trusted SQLite file. The Rust host
 supplies the scope and retains the SHA-256 ID of the original plan bytes.
+Creation and resume set `synchronous=EXTRA` on the checkpoint connection.
+In DELETE mode SQLite requests a directory sync after deleting the rollback
+journal. Durability depends on the filesystem and device honoring sync requests.
 Each advance takes an immediate transaction on that file, checks the
 committed position and uses the existing pinned read path. The stored
-prefix determines progress and byte consumption. Answer delivery rechecks
+prefix reconstructs `evidence-ledger` under the plan ID. Each slot represents
+one requested read. A repeated event can occur in several reads. Slots never
+identify events across runs or plans. The ledger charges the original plan
+and one serialized answer. Answer delivery rechecks
 the source and preserves incomplete coverage. A step error that the pinned
-source reproduces ends the job with a recorded `failed` step; other errors
-roll back and can be retried. A separate acknowledgement
+source reproduces ends the job with a recorded `failed` step. If checkpoint
+initialization, persistence or commit fails after file creation, the host
+receives `checkpoint_reopen_required`. The failed handle drops its connection.
+Resume verifies the original job, source and committed progress before
+returning a usable handle. A separate acknowledgement
 allows at-least-once delivery across process exits. See the
 [restart contract](docs/trace-store.md#resume-a-rust-investigation-after-a-crash).
 

@@ -155,6 +155,9 @@ pub fn describe(db: &Connection, events: u64, version: &str) -> Result<Value> {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         if version == crate::agent::VERSION {
+            info["next"] = json!(
+                "Use investigate (MCP trace_investigate) with budget 4096 to discover failures. Pin source_sha256 for follow-up reads. Use investigations for SQL."
+            );
             info["cite"] = json!(
                 "Use trace-store cite with snapshot, scope, run, anchor, ordered linked ids and budget on stdin. Returns complete citations only."
             );
