@@ -1,0 +1,25 @@
+.agents/skills/repo-hygiene/SKILL.md
+  s_15e94750cdfdd0::t_6a73a1b2e72b54 3,57-73
+.agents/skills/sqlite-vec-workflow/SKILL.md
+  s_15e94750cdfdd0::t_565d9098bd8cd3 25-53,57-59
+.github/ISSUE_TEMPLATE/roadmap-slice.yml
+  s_15e94750cdfdd0::t_daa5db3fe36a90 10,23-24
+AGENTS.md
+  s_15e94750cdfdd0::t_97e88d3d39289f 25-50,67-69
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5c904786094ef103b9af121838913426cb58ad14",
+  "prompts": {},
+  "sessions": {
+    "s_15e94750cdfdd0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29145-6441-70b3-b5f3-3d1c06ff4ca4",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
