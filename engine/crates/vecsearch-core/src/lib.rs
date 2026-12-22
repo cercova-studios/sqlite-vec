@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod fuzzy;
+pub mod graph;
 #[cfg(feature = "grpc")]
 pub mod grpc;
 pub mod models;

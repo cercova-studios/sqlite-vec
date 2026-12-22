@@ -15,6 +15,43 @@ struct McpServer {
     tools: Vec<Tool>,
 }
 
+fn graph_schema(op: &str) -> Value {
+    let ids = json!({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":64,"uniqueItems":true});
+    let depth = json!({"type":"integer","minimum":0,"maximum":8});
+    let limit = json!({"type":"integer","minimum":1,"maximum":100});
+    let mut props = json!({
+        "work":{"type":"integer","minimum":1,"maximum":1000000000},
+        "bytes":{"type":"integer","minimum":128,"maximum":67108864}
+    });
+    let required = if op == "traverse" {
+        props["ids"] = ids;
+        props["depth"] = depth;
+        props["limit"] = limit;
+        vec!["ids"]
+    } else {
+        props["direction"] = json!({"const":"out"});
+        props["node_type"] = json!({"type":"string"});
+        props["edge_type"] = json!({"type":"string"});
+        let mut keys = vec!["version", "node_type", "edge_type", "direction"];
+        if op == "reach" {
+            props["version"] = json!({"const":"g1/1"});
+            props["anchors"] = ids;
+            props["max_depth"] = depth;
+            props["limit"] = limit;
+            keys.extend(["anchors", "max_depth", "limit"]);
+        } else {
+            props["version"] = json!({"const":"g2/1"});
+            props["source"] = json!({"type":"integer"});
+            props["target"] = json!({"type":"integer"});
+            keys.extend(["source", "target", "work", "bytes"]);
+        }
+        keys
+    };
+    json!({"type":"object","properties":{"index":{"type":"string"},
+        "query":{"type":"object","properties":props,"required":required,"additionalProperties":false}},
+        "required":["index","query"],"additionalProperties":false})
+}
+
 fn build_tools(allow_writes: bool) -> Vec<Tool> {
     let defs = [
         (
@@ -70,6 +107,24 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
                 "required":["index","id"],
                 "additionalProperties":false
             }),
+            true,
+        ),
+        (
+            "traverse",
+            "Return [node, minimum depth] rows from a scoped graph. Check complete and missing_ids.",
+            graph_schema("traverse"),
+            true,
+        ),
+        (
+            "reach",
+            "Find typed outgoing reachability ordered by distance then ID.",
+            graph_schema("reach"),
+            true,
+        ),
+        (
+            "witness",
+            "Find one shortest path as [node, incoming edge ID] pairs. The first edge is null.",
+            graph_schema("witness"),
             true,
         ),
         (
@@ -142,14 +197,45 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
 }
 
 impl McpServer {
-    fn require_enabled(&self, name: &str) -> Result<(), ErrorData> {
-        if self.tools.iter().any(|tool| tool.name == name) {
-            return Ok(());
+    fn validate(&self, name: &str, args: &Value) -> Result<(), ErrorData> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "Tool unavailable. Call tools/list for enabled tools.",
+                    None,
+                )
+            })?;
+        let props = &tool.input_schema["properties"];
+        for (key, value) in args.as_object().unwrap() {
+            let valid = match props[key]["type"].as_str() {
+                Some("string") => value.is_string(),
+                Some("boolean") => value.is_boolean(),
+                Some("array") => value.is_array(),
+                Some("object") => value.is_object(),
+                Some("integer") => value.is_i64(),
+                _ => false,
+            };
+            if !valid {
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid argument {key}"),
+                    None,
+                ));
+            }
         }
-        Err(ErrorData::invalid_params(
-            "Tool unavailable. Call tools/list for enabled tools.",
-            None,
-        ))
+        if let Some(required) = tool.input_schema.get("required").and_then(Value::as_array) {
+            for key in required {
+                if args.get(key.as_str().unwrap()).is_none() {
+                    return Err(ErrorData::invalid_params(
+                        format!("Missing argument {key}"),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -176,120 +262,138 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         // Enforce the same host-selected catalog for direct and discovered calls.
-        self.require_enabled(&request.name)?;
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
+        self.validate(&name, &args)?;
+        let control = Arc::new(vecsearch_core::graph::Control::default());
+        let worker = control.clone();
         let engine = self.engine.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancelled.clone();
 
-        let mut handle = tokio::task::spawn_blocking(move || -> Result<(String, Value), DslError> {
-            match name.as_str() {
-                "indices" => {
-                    let list = engine.list_indices()?;
-                    let toon = render_indices(&list, OutputFormat::Toon);
-                    Ok((toon, json!({"indices": list})))
+        let mut handle =
+            tokio::task::spawn_blocking(move || -> Result<(String, Value), DslError> {
+                match name.as_str() {
+                    "indices" => {
+                        let list = engine.list_indices()?;
+                        let toon = render_indices(&list, OutputFormat::Toon);
+                        Ok((toon, json!({"indices": list})))
+                    }
+                    "search" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let full = args["full"].as_bool().unwrap_or(false);
+                        let raw = serde_json::to_string(&args["query"]).expect("serialize query");
+                        let req = SearchRequest::parse_json(&raw)?;
+                        let resp = engine.search(index, &req, Some(cancel_worker))?;
+                        crate::evidence::search(
+                            &resp,
+                            &req,
+                            &RenderOptions {
+                                format: OutputFormat::Toon,
+                                full,
+                                index_hint: Some(index.to_string()),
+                                ..Default::default()
+                            },
+                        )
+                    }
+                    "identifier" => {
+                        let request = serde_json::from_value(args).map_err(|_| {
+                            DslError::invalid("invalid identifier request", "pass index and name")
+                        })?;
+                        let data =
+                            crate::identifier::search(&engine, request, Some(cancel_worker))?;
+                        Ok((data.to_string(), data))
+                    }
+                    "fetch" => {
+                        let request = serde_json::from_value(args).map_err(|_| {
+                            DslError::invalid(
+                                "invalid fetch request",
+                                "pass index and citations from search or identifier",
+                            )
+                        })?;
+                        let data = crate::evidence::fetch(&engine, request, Some(cancel_worker))?;
+                        Ok((data.to_string(), data))
+                    }
+                    "get" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let id = args["id"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'id'", "pass document _id string")
+                        })?;
+                        let doc = engine.get_doc(index, id)?;
+                        Ok((serde_json::to_string_pretty(&doc).expect("pretty"), doc))
+                    }
+                    "traverse" | "reach" | "witness" => {
+                        let result = vecsearch_core::graph::graph_query(
+                            &engine,
+                            args["index"].as_str().unwrap(),
+                            &name,
+                            args["query"].clone(),
+                            &worker,
+                        )?;
+                        Ok((result.to_string(), result))
+                    }
+                    "create_index" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let raw = serde_json::to_string(&args["body"]).expect("serialize body");
+                        let req = CreateIndexRequest::parse_json(&raw)?;
+                        let info = engine.create_index(index, &req)?;
+                        let toon = render_indices(std::slice::from_ref(&info), OutputFormat::Toon);
+                        Ok((toon, serde_json::to_value(&info).expect("to_value")))
+                    }
+                    "bulk" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let ndjson = args["ndjson"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'ndjson'", "pass NDJSON bulk payload")
+                        })?;
+                        let req_id = args["request_id"].as_str();
+                        let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+                        let ops = parse_bulk_ndjson(ndjson, Some(index))?;
+                        let resp = engine.bulk(index, &ops, req_id, dry_run)?;
+                        let toon = render_bulk(&resp, OutputFormat::Toon);
+                        Ok((toon, serde_json::to_value(&resp).expect("to_value")))
+                    }
+                    "undo" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let req_id = args["request_id"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'request_id'", "pass request_id to undo")
+                        })?;
+                        let execute = args["execute"].as_bool().unwrap_or(false);
+                        let res = engine.undo(index, req_id, !execute)?;
+                        let txt = serde_json::to_string_pretty(&res).expect("pretty");
+                        Ok((txt, serde_json::to_value(&res).expect("to_value")))
+                    }
+                    "optimize" => {
+                        let index = args["index"].as_str().ok_or_else(|| {
+                            DslError::invalid("missing 'index'", "pass index name string")
+                        })?;
+                        let execute = args["execute"].as_bool().unwrap_or(false);
+                        let res = engine.optimize(index, !execute)?;
+                        let txt = serde_json::to_string_pretty(&res).expect("pretty");
+                        Ok((txt, serde_json::to_value(&res).expect("to_value")))
+                    }
+                    other => Err(DslError::unsupported(
+                        other,
+                        "unknown MCP tool",
+                        "call tools/list to inspect supported tools",
+                    )),
                 }
-                "search" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let full = args["full"].as_bool().unwrap_or(false);
-                    let raw = serde_json::to_string(&args["query"]).expect("serialize query");
-                    let req = SearchRequest::parse_json(&raw)?;
-                    let resp = engine.search(index, &req, Some(cancel_worker))?;
-                    crate::evidence::search(
-                        &resp,
-                        &req,
-                        &RenderOptions {
-                            format: OutputFormat::Toon,
-                            full,
-                            index_hint: Some(index.to_string()),
-                            ..Default::default()
-                        },
-                    )
-                }
-                "identifier" => {
-                    let request = serde_json::from_value(args).map_err(|_| {
-                        DslError::invalid("invalid identifier request", "pass index and name")
-                    })?;
-                    let data = crate::identifier::search(&engine, request, Some(cancel_worker))?;
-                    Ok((data.to_string(), data))
-                }
-                "fetch" => {
-                    let request = serde_json::from_value(args).map_err(|_| {
-                        DslError::invalid("invalid fetch request", "pass index and citations from search or identifier")
-                    })?;
-                    let data = crate::evidence::fetch(&engine, request, Some(cancel_worker))?;
-                    Ok((data.to_string(), data))
-                }
-                "get" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let id = args["id"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'id'", "pass document _id string")
-                    })?;
-                    let doc = engine.get_doc(index, id)?;
-                    Ok((serde_json::to_string_pretty(&doc).expect("pretty"), doc))
-                }
-                "create_index" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let raw = serde_json::to_string(&args["body"]).expect("serialize body");
-                    let req = CreateIndexRequest::parse_json(&raw)?;
-                    let info = engine.create_index(index, &req)?;
-                    let toon = render_indices(std::slice::from_ref(&info), OutputFormat::Toon);
-                    Ok((toon, serde_json::to_value(&info).expect("to_value")))
-                }
-                "bulk" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let ndjson = args["ndjson"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'ndjson'", "pass NDJSON bulk payload")
-                    })?;
-                    let req_id = args["request_id"].as_str();
-                    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-                    let ops = parse_bulk_ndjson(ndjson, Some(index))?;
-                    let resp = engine.bulk(index, &ops, req_id, dry_run)?;
-                    let toon = render_bulk(&resp, OutputFormat::Toon);
-                    Ok((toon, serde_json::to_value(&resp).expect("to_value")))
-                }
-                "undo" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let req_id = args["request_id"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'request_id'", "pass request_id to undo")
-                    })?;
-                    let execute = args["execute"].as_bool().unwrap_or(false);
-                    let res = engine.undo(index, req_id, !execute)?;
-                    let txt = serde_json::to_string_pretty(&res).expect("pretty");
-                    Ok((txt, serde_json::to_value(&res).expect("to_value")))
-                }
-                "optimize" => {
-                    let index = args["index"].as_str().ok_or_else(|| {
-                        DslError::invalid("missing 'index'", "pass index name string")
-                    })?;
-                    let execute = args["execute"].as_bool().unwrap_or(false);
-                    let res = engine.optimize(index, !execute)?;
-                    let txt = serde_json::to_string_pretty(&res).expect("pretty");
-                    Ok((txt, serde_json::to_value(&res).expect("to_value")))
-                }
-                other => Err(DslError::unsupported(
-                    other,
-                    "unknown MCP tool",
-                    "call tools/list to inspect supported tools",
-                )),
-            }
-        });
+            });
 
         let outcome = tokio::select! {
             res = &mut handle => res.map_err(|e| ErrorData::internal_error(e.to_string(), None))?,
             _ = context.ct.cancelled() => {
                 cancelled.store(true, Ordering::SeqCst);
+                control.cancel();
                 handle.await.map_err(|e| ErrorData::internal_error(e.to_string(), None))?
             }
         };
@@ -318,10 +422,14 @@ pub async fn serve_mcp(engine: Arc<Engine>, allow_writes: bool) -> Result<(), St
         engine,
         tools: build_tools(allow_writes),
     };
-    let service = server
-        .serve(rmcp::transport::stdio())
-        .await
-        .map_err(|e| e.to_string())?;
+    let (transport, forward) = crate::frames::stdio();
+    let service = server.serve(transport).await.map_err(|e| e.to_string())?;
     service.waiting().await.map_err(|e| e.to_string())?;
+    if forward.is_finished() {
+        forward
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }

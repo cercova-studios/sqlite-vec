@@ -81,7 +81,19 @@ fn default_denies_direct_writes_and_lists_only_reads() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["indices", "search", "identifier", "fetch", "get"]);
+        assert_eq!(
+            names,
+            [
+                "indices",
+                "search",
+                "identifier",
+                "fetch",
+                "get",
+                "traverse",
+                "reach",
+                "witness"
+            ]
+        );
         let result = rpc("tools/call", json!({"name":"indices","arguments":{}}));
         assert_eq!(result["result"]["structuredContent"]["indices"], json!([]));
     });
@@ -283,5 +295,168 @@ fn python_call_pages_match_cli_with_scope_inside_the_budget() {
             args["cursor"] = page["coverage"]["next_cursor"].clone();
         }
         assert_eq!(total, 3000);
+    });
+}
+
+fn graph_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mapping = vecsearch_dsl::CreateIndexRequest::parse_json(
+        r#"{"mappings":{"properties":{"node_type":{"type":"keyword"}}}}"#,
+    )
+    .unwrap();
+    engine.create_index("demo", &mapping).unwrap();
+    let graph = json!({"node_type":"Function","edge_type":"CALLS",
+        "nodes":[1,2,3,4,5,i64::MIN,i64::MAX],
+        "edges":[[10,1,3],[11,1,2],[12,1,2],[13,2,4],[14,3,4],[15,4,1],[16,2,2],[17,i64::MIN,i64::MAX]]});
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    dir
+}
+
+fn witness() -> Value {
+    json!({"version":"g2/1","node_type":"Function","edge_type":"CALLS","direction":"out",
+        "source":1,"target":4,"work":1000000,"bytes":65536})
+}
+
+#[test]
+fn graph_cli_mcp_scope_and_distances() {
+    let dir = graph_fixture();
+    let reach = json!({"version":"g1/1","node_type":"Function","edge_type":"CALLS",
+        "direction":"out","anchors":[1,3,5,9],"max_depth":2,"limit":4});
+    let out = common::run(dir.path(), &["reach", "demo", &reach.to_string()]);
+    assert_eq!(out["rows"], json!([[1, 0], [3, 0], [5, 0], [2, 1]]));
+    assert_eq!(out["missing_ids"], json!([9]));
+    assert_eq!(out["total"], 5);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["complete"], false);
+    assert_eq!(out["_version"], 1);
+    let t = common::run(
+        dir.path(),
+        &["traverse", "demo", &json!({"ids":[i64::MIN]}).to_string()],
+    );
+    assert_eq!(t["rows"], json!([[i64::MIN, 0], [i64::MAX, 1]]));
+    with_data(&dir.path().join("data"), &[], |rpc| {
+        let mut call = |name: &str, query: Value| {
+            let r = rpc(
+                "tools/call",
+                json!({"name":name,"arguments":{"index":"demo","query":query}}),
+            );
+            r["result"]["structuredContent"].clone()
+        };
+        assert_eq!(call("reach", reach), out);
+        assert_eq!(
+            call("traverse", json!({"ids":[1],"depth":8}))["rows"],
+            json!([[1, 0], [2, 1], [3, 1], [4, 2]])
+        );
+        let path = call("witness", witness())["path"].clone();
+        assert!(
+            [
+                json!([[1, null], [2, 11], [4, 13]]),
+                json!([[1, null], [2, 12], [4, 13]]),
+                json!([[1, null], [3, 10], [4, 14]])
+            ]
+            .contains(&path),
+            "{path}"
+        );
+        for (key, val, code) in [
+            ("work", 1, "work_limit"),
+            ("work", 16, "work_limit"),
+            ("bytes", 128, "memory_limit"),
+        ] {
+            let mut w = witness();
+            w[key] = json!(val);
+            let r = call("witness", w);
+            assert_eq!(r["error"]["type"], code, "{r}");
+            assert!(r.get("path").is_none());
+        }
+        let mut w = witness();
+        w["target"] = json!(5);
+        assert_eq!(call("witness", w.clone())["path"], json!([]));
+        w["source"] = json!(5);
+        assert_eq!(call("witness", w.clone())["path"], json!([[5, null]]));
+        w["source"] = json!(9);
+        w["target"] = json!(9);
+        let missing = call("witness", w);
+        assert_eq!(missing["path"], json!([]));
+        assert_eq!(missing["missing_ids"], json!([9]));
+    });
+}
+
+#[test]
+fn graph_validation_precedes_even_zero_hop_answers() {
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let check =
+        |op, query| vecsearch_core::graph::graph_query(&engine, "demo", op, query, &Default::default());
+    for q in [
+        json!({"ids":[1,1]}),
+        json!({"ids":[1],"extra":0}),
+        json!({"ids":[1.0]}),
+        json!({"ids":[1],"depth":9}),
+        json!({"ids":[1],"limit":0}),
+        json!({"ids":[1],"work":0}),
+        json!({"ids":[1],"bytes":null}),
+        json!([[1], 1, 1, 100, 65536]),
+    ] {
+        assert!(check("traverse", q).is_err());
+    }
+    for key in ["node_type", "edge_type", "direction", "version", "unknown"] {
+        let mut w = witness();
+        w[key] = json!("other");
+        assert!(check("witness", w).is_err());
+    }
+    let cancelled = vecsearch_core::graph::Control::default();
+    cancelled.cancel();
+    assert!(matches!(
+        vecsearch_core::graph::graph_query(&engine, "demo", "witness", witness(), &cancelled),
+        Err(vecsearch_dsl::DslError::Cancelled)
+    ));
+    for edges in [
+        json!([[1, 1, 9]]),
+        json!([[1, 1, 1], [1, 1, 1]]),
+        json!([[1, null, 1]]),
+    ] {
+        let doc = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1],"edges":edges});
+        engine.put_doc("demo", "graph", doc, None, false).unwrap();
+        assert!(check("traverse", json!({"ids":[1],"depth":0})).is_err());
+        let mut w = witness();
+        w["target"] = json!(1);
+        assert!(check("witness", w).is_err());
+    }
+}
+
+#[test]
+fn strict_requests_reject_duplicate_keys_before_dispatch() {
+    let dir = graph_fixture();
+    for (op, q) in [
+        ("traverse", r#"{"ids":[1],"\u0069ds":[2]}"#),
+        (
+            "search",
+            r#"{"query":{"term":{"node_type":"bad","node_type":"Function"}}}"#,
+        ),
+    ] {
+        let out = common::cli(dir.path(), &[op, "demo", q]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("duplicate"),
+            "{out:?}"
+        );
+    }
+    for raw in [
+        "{\"index\":{\"_id\":\"a\",\"_id\":\"b\"}}\n{}\n",
+        "{\"index\":{\"_id\":\"a\"}}\n{\"x\":1,\"x\":2}\n",
+    ] {
+        assert!(vecsearch_dsl::parse_bulk_ndjson(raw, Some("demo")).is_err());
+    }
+    session(&[], |rpc| {
+        for args in [
+            json!({"index":"demo","query":{},"full":"false"}),
+            json!({"index":"demo","query":{},"foo":0}),
+        ] {
+            assert_eq!(
+                rpc("tools/call", json!({"name":"search","arguments":args}))["error"]["code"],
+                -32602
+            );
+        }
     });
 }

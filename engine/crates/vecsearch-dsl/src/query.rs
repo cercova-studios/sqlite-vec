@@ -541,7 +541,7 @@ impl Default for SearchRequest {
 
 impl SearchRequest {
     pub fn parse_json(raw: &str) -> Result<Self, DslError> {
-        let req: Self = serde_json::from_str(raw).map_err(|e| {
+        let req: Self = crate::request_json::strict_json(raw).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("unknown field") || msg.contains("unknown variant") {
                 DslError::unsupported(

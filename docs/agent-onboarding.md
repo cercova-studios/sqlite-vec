@@ -122,7 +122,7 @@ For Python regressions, install `uv` and follow `tests/pyproject.toml` (Python
 3.12+). Run `just test-loadable` to build `dist/vec0` and run the suite. Some tests
 require experimental or hybrid builds. Record skips and run the relevant profile.
 
-For adapter work, follow the [fixture and checks](../examples/search-lab/README.md).
+For engine retrieval, see [code search](code-search.md) and [graph queries](graph.md).
 For Lance, follow the [build and transaction guide](../lance/README.md).
 The hybrid target also requires Rust and protoc. Run `just test-packaging` when
 changing native packaging, or `just test-python-packaging` to verify the Python
@@ -174,8 +174,8 @@ python3 /tmp/my-project/.sqlite-vec/tools/local_bundle.py verify /tmp/my-project
 
 Keep application databases outside the bundle. Use the bundled SQLite CLI for
 writes or integrate the native library/C inputs using the guide. The included
-search CLI/MCP adapter remains read-only. Its [configuration and fixture](../examples/search-lab/README.md)
-define the supported corpus contract; it is not an arbitrary SQL tool. Verify a
+vecsearch CLI can import data. MCP defaults to read tools. Follow the
+[local bundle guide](local-bundle.md) for setup. Verify a
 new, disposable application database before opening important data. Bundle
 manifests identify inputs and artifacts; hashes do not authenticate untrusted code.
 
@@ -206,7 +206,7 @@ host APIs while preserving its transaction and single-writer model.
 | Area | Current boundary and evidence |
 | --- | --- |
 | Native core | SQLite-only C; exact vector scans and optional native indexes. [Architecture](../ARCHITECTURE.md#builds) records storage and rollback behavior. |
-| Agent retrieval | Separate Rust CLI/MCP adapter; host-selected corpus and read-only access. [Contract](../examples/search-lab/README.md) describes bounds, exact flat/L2 search and graph operations. |
+| Agent retrieval | The bundle ships vecsearch with [code citations](code-search.md) and [scoped graph queries](graph.md). MCP defaults to read tools. |
 | Optional Lance | Separate hybrid build/storage provider. Read the [identity/conversion receipt (Issue #21)](https://github.com/cercova-studios/sqlite-vec/issues/21) before changing it. |
 | Versioned writes | [Fresh-fixture prototype](../examples/write-prototype/README.md), separate connection and lockfile; public write tools are not enabled. |
 | Research | [Reproducing experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments) and [GitHub Issues (`label:experiment`)](https://github.com/cercova-studios/sqlite-vec/issues?q=label%3Aexperiment) hold experiment protocols, results, and `gh issue artifact` attachments. |

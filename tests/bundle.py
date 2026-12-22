@@ -141,61 +141,60 @@ INSERT INTO lexical VALUES('kept');
             self.c_consumer(local, manifest)
 
     def adapter_journey(self, local, manifest):
-        sqlite = local / 'bin/sqlite3'
-        self.run_command([sqlite, self.project / 'search.db'], '''.bail on
-CREATE TABLE documents(id INTEGER PRIMARY KEY,document_id TEXT,tenant TEXT,valid_from,valid_to,
- invalidated_at,source_id TEXT,body TEXT,start_ms,end_ms);
-INSERT INTO documents VALUES(1,'doc:1','ours',0,NULL,NULL,'source:1','local evidence',0,100);
-CREATE VIRTUAL TABLE vectors USING vec0(embedding float[2]); INSERT INTO vectors VALUES(1,'[1,0]');
-CREATE VIRTUAL TABLE lexical USING fts5(body); INSERT INTO lexical(rowid,body) VALUES(1,'local evidence');
-CREATE TABLE edges(src INTEGER,dst INTEGER);
+        binary = local / 'bin/vecsearch'
+        self.assertIn('bin/vecsearch', manifest['artifacts'])
+        self.assertIn('engine/Cargo.lock', manifest['inputs'])
+        self.assertIn('bindings/rust/sqlite-vec.c', manifest['inputs'])
+        cmd = [binary, '--data-dir', self.project / 'search data']
+        cli = cmd + ['--format', 'json']
+        self.run_command(cli + ['create', 'demo', '{"mappings":{"properties":{"node_type":{"type":"keyword"}}}}'])
+        self.run_command(cli + ['bulk', 'demo'], '''{"index":{"_id":"graph"}}
+{"node_type":"Function","edge_type":"CALLS","nodes":[1,2,3],"edges":[[10,1,2],[11,2,3]]}
 ''')
-        extension = next((local / 'lib').glob('vec0.*'))
-        config = dict(database='search.db', extension=str(extension.relative_to(self.project)), corpora=dict(demo=dict(
-            documents='documents', vectors='vectors', fts='lexical', edges='edges', tenant='ours',
-            as_of=100, dimensions=2)))
-        config['exact_flat'] = manifest['features'].get('exact_flat', False)
-        path = self.project / 'config.json'
-        path.write_text(json.dumps(config))
-        binary = local / 'bin/sqlite-vec-search-lab'
-        records = [dict(op='describe',corpus='demo'),
-                   dict(op='search',corpus='demo',args=dict(text='local',vector=[1,0],limit=1)),
-                   dict(op='fetch',corpus='demo',args=dict(ids=[1]))]
-        output = self.run_command([binary, '--config', path, 'cli'],
-                                  '\n'.join(json.dumps(r) for r in records)+'\n')
-        results = [json.loads(line) for line in output.splitlines()]
-        self.assertTrue(all(r['ok'] for r in results), results)
-        self.assertIn(manifest['adapter_sqlite']['version'], json.dumps(results[0]))
-        expected = 'exact_flat_l2' if config['exact_flat'] else 'exhaustive_scalar_l2'
-        self.assertEqual(results[1]['dense_strategy'], expected)
-        self.assertIn('source:1', json.dumps(results[2]))
-        rejected = json.loads(self.run_command([binary,'--config',path,'cli'],
-            json.dumps(dict(op='write',corpus='demo',args={}))+'\n', expected=1))
-        self.assertFalse(rejected['ok'])
-        # MCP discovery exercises the actual installed stdio binary without a Python SDK.
-        messages = [dict(jsonrpc='2.0',id=1,method='initialize',params=dict(
-            protocolVersion='2025-03-26',capabilities={},clientInfo=dict(name='bundle-test',version='1'))),
-            dict(jsonrpc='2.0',method='notifications/initialized'),
-            dict(jsonrpc='2.0',id=2,method='tools/list')]
-        with subprocess.Popen([str(binary),'--config',str(path),'mcp'], cwd=self.project,
-                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as proc:
-            proc.stdin.write(json.dumps(messages[0])+'\n');proc.stdin.flush()
-            ready = select.select([proc.stdout],[],[],10)[0]
-            if not ready:
-                proc.kill()
-            self.assertTrue(ready, 'MCP initialize timed out')
-            initialized = json.loads(proc.stdout.readline())
-            self.assertEqual(initialized['id'],1,initialized)
-            proc.stdin.write('\n'.join(json.dumps(m) for m in messages[1:])+'\n');proc.stdin.flush()
-            ready = select.select([proc.stdout],[],[],10)[0]
-            if not ready:
-                proc.kill()
-            self.assertTrue(ready, 'MCP tools/list timed out')
-            tools = json.loads(proc.stdout.readline())
-            self.assertEqual({t['name'] for t in tools['result']['tools']},
-                             {'describe','search','fetch','traverse','reach','witness','query'})
-            proc.stdin.close()
-            self.assertEqual(proc.wait(timeout=10),0,proc.stderr.read())
+        hit = json.loads(self.run_command(cli + ['search', 'demo', '{"query":{"term":{"node_type":"Function"}}}']))
+        self.assertEqual(hit['hits']['hits'][0]['_id'], 'graph')
+        doc = json.loads(self.run_command(cli + ['get', 'demo', 'graph']))
+        self.assertEqual(doc['_source']['nodes'], [1, 2, 3])
+        query = dict(version='g2/1', node_type='Function', edge_type='CALLS', direction='out',
+                     source=1, target=3, work=1000000, bytes=65536)
+        witness = json.loads(self.run_command(cli + ['witness', 'demo', json.dumps(query)]))
+        self.assertEqual(witness['path'], [[1, None], [2, 10], [3, 11]])
+        with subprocess.Popen(cmd + ['mcp'], cwd=self.project, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            def send(message):
+                proc.stdin.write(message + '\n')
+                proc.stdin.flush()
+
+            def receive(request_id):
+                if not select.select([proc.stdout], [], [], 10)[0]:
+                    proc.kill()
+                    self.fail(f'MCP request {request_id} timed out')
+                response = json.loads(proc.stdout.readline())
+                self.assertEqual(response['id'], request_id, response)
+                return response
+
+            def rpc(request_id, method, **params):
+                send(json.dumps(dict(jsonrpc='2.0', id=request_id, method=method, params=params)))
+                return receive(request_id)
+
+            try:
+                init = rpc(1, 'initialize', protocolVersion='2025-11-25', capabilities={},
+                           clientInfo=dict(name='bundle-test', version='1'))
+                self.assertEqual(init['result']['serverInfo']['name'], 'vecsearch')
+                send(json.dumps(dict(jsonrpc='2.0', method='notifications/initialized')))
+                tools = rpc(2, 'tools/list')['result']['tools']
+                self.assertEqual({t['name'] for t in tools},
+                                 {'indices', 'search', 'identifier', 'get', 'fetch', 'traverse', 'reach', 'witness'})
+                denied = rpc(3, 'tools/call', name='bulk', arguments=dict(index='demo', ndjson=''))
+                self.assertEqual(denied['error']['code'], -32602)
+                send(r'{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"traverse",'
+                     r'"arguments":{"index":"demo","query":{"ids":[1],"\u0069ds":[2]}}}}')
+                self.assertEqual(receive(4)['error']['code'], -32600)
+                result = rpc(5, 'tools/call', name='witness', arguments=dict(index='demo', query=query))
+                self.assertEqual(result['result']['structuredContent'], witness)
+            finally:
+                proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=10), 0, proc.stderr.read())
 
     def c_consumer(self, local, manifest):
         source = self.project / 'consumer.c'

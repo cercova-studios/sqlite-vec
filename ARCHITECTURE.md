@@ -185,7 +185,8 @@ page. Active experiments keep their scratch inputs outside tracked source direct
 
 ## Engine MCP tools
 
-`vecsearch mcp` exposes only `indices`, `search`, `identifier`, `fetch` and `get`. For a trusted client,
+`vecsearch mcp` exposes `indices`, `search`, `identifier`, `fetch`, `get`,
+`traverse`, `reach` and `witness` by default. For a trusted client,
 start `vecsearch mcp --allow-writes` to also enable `create_index`, `bulk`,
 `undo` and `optimize`. The flag applies to the whole server process.
 `engine/crates/vecsearch-server/src/mcp.rs` checks each call against the same
@@ -195,6 +196,22 @@ JSON-RPC error `-32602`.
 This controls tool access. The engine still opens its storage normally and
 can create its data directory. CLI data commands and HTTP routes retain their
 own behavior.
+
+The [local bundle](docs/local-bundle.md) ships the engine as `bin/vecsearch`.
+The DSL checks decoded JSON keys before building request maps. The stdio
+transport checks raw MCP frames before SDK dispatch. Duplicate keys fail
+even when the second spelling uses a Unicode escape.
+
+### Scoped graph queries
+
+The CLI and MCP use `vecsearch-core/src/graph.rs` for
+[graph queries](docs/graph.md). The host imports one eligible node catalog
+and edge relation as document `graph` per index. A single document read pins
+both lists and their version. The engine validates all endpoints, charges
+admission work and registers the static extension on a private in-memory
+connection per call. Traversal merges minimum depths from native `graph_bfs`.
+Witness passes remaining work and scratch bytes to `graph_witness`.
+Cancellation interrupts only that call. No application database is attached.
 
 ### Indexed code citations
 

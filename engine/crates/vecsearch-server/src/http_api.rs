@@ -130,7 +130,7 @@ pub async fn dispatch(
                 Ok((200, serde_json::to_string(&res).expect("serialize")))
             }
             (Method::PUT, [index, "_doc", id]) => {
-                let doc: Value = serde_json::from_str(&body_str).map_err(|e| DslError::Parse {
+                let doc: Value = vecsearch_dsl::strict_json(&body_str).map_err(|e| DslError::Parse {
                     reason: e.to_string(),
                     hint: "provide a valid JSON document object".into(),
                 })?;

@@ -4,6 +4,7 @@ mod evidence;
 mod identifier;
 mod ingest;
 mod http_api;
+mod frames;
 mod mcp;
 mod python_sites;
 
@@ -27,6 +28,9 @@ commands:
   create <index> [mapping-json|-]      Create typed index
   delete <index> [--execute]           Preview or delete index (dry-run by default)
   bulk <index> [--request-id ID] [--dry-run]   Ingest NDJSON from stdin
+  traverse <index> <json|->           Find nodes by minimum distance
+  reach <index> <json|->              Traverse typed outgoing edges (g1/1)
+  witness <index> <json|->            Return a shortest path with edge IDs (g2/1)
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
@@ -580,6 +584,30 @@ fn cmd_export_snapshot(
     Ok(0)
 }
 
+fn cmd_graph(engine: &Engine, op: &str, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
+    let usage = || DslError::invalid("invalid graph arguments", "pass INDEX JSON or INDEX -");
+    let index = args.next().ok_or_else(usage)?;
+    let raw = match args.next() {
+        Some(s) if s != "-" => s,
+        _ => {
+            let mut input = String::new();
+            std::io::stdin().take(vecsearch_core::graph::REQUEST_BYTES as u64 + 1)
+                .read_to_string(&mut input).map_err(|_| usage())?;
+            input
+        }
+    };
+    if raw.len() > vecsearch_core::graph::REQUEST_BYTES {
+        return Err(DslError::GraphLimit("request_limit"));
+    }
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let query = vecsearch_dsl::strict_json(&raw)
+        .map_err(|e| DslError::invalid(e.to_string(), "pass one graph query object"))?;
+    println!("{}", vecsearch_core::graph::graph_query(engine, &index, op, query, &Default::default())?);
+    Ok(0)
+}
+
 fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
     let usage = || DslError::invalid("invalid fetch arguments", "use fetch INDEX CITATIONS_JSON or pipe a citation array");
     let index = args.next().ok_or_else(usage)?;
@@ -587,7 +615,7 @@ fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<
     if args.next().is_some() {
         return Err(usage());
     }
-    let citations = serde_json::from_str(&read_arg_or_stdin(raw)?).map_err(|_| usage())?;
+    let citations = vecsearch_dsl::strict_json(&read_arg_or_stdin(raw)?).map_err(|_| usage())?;
     println!("{}", evidence::fetch(engine, evidence::Fetch { index, citations }, None)?);
     Ok(0)
 }
@@ -665,6 +693,7 @@ async fn run() -> Result<i32, DslError> {
             println!("{}", identifier::search(&engine, request, None)?);
             Ok(0)
         }
+        op @ ("traverse" | "reach" | "witness") => cmd_graph(&engine, op, args),
         "fetch" => cmd_fetch(&engine, args),
         "search" => cmd_search(&engine, &ambient, args, format),
         "undo" => cmd_undo(&engine, args, format),

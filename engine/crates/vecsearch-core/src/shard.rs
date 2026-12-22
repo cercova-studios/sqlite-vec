@@ -190,7 +190,7 @@ pub struct LocalShard {
     lexicon: Mutex<FuzzyLexicon>,
 }
 
-fn register_sqlite_vec(conn: &Connection) -> Result<(), DslError> {
+pub(crate) fn register_sqlite_vec(conn: &Connection) -> Result<(), DslError> {
     let rc = unsafe {
         sqlite_vec::sqlite3_vec_init(conn.handle().cast(), std::ptr::null_mut(), std::ptr::null())
     };
