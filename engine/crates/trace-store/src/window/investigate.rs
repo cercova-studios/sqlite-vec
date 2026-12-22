@@ -101,10 +101,13 @@ fn finding(
 
 mod compact;
 mod groups;
+mod packet;
 mod page;
+pub use packet::{PacketRequest, decode_packet};
 use page::Page;
 pub use page::{Investigation, Selection};
 
+#[derive(Default)]
 struct Projection {
     index: Option<compact::Index>,
     compact: bool,
@@ -112,6 +115,19 @@ struct Projection {
 }
 
 impl Investigation {
+    fn check_packet(&self, budget: usize, cursor: Option<&str>) -> Result<()> {
+        if self.journals.is_some()
+            || cursor.is_some()
+            || self.compact
+            || self.total_budget.is_some_and(|cap| cap != budget)
+        {
+            return Err(Error::invalid(
+                "Use packet with a single budget and no cursor, journals or compact flag",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn page(
         self,
         db: &Connection,
@@ -133,6 +149,10 @@ impl Investigation {
         }
         if agent::session_pin(db, agent::VERSION)? != out["source_sha256"] {
             return Err(invalid());
+        }
+        if self.selection == Selection::Packet {
+            self.check_packet(budget, cursor.as_deref())?;
+            return packet::collect(db, &out, pin, budget, limit, self.overhead);
         }
         if self.selection != Selection::Chronological
             && (self.journals.is_some() || cursor.is_some() || self.total_budget.is_none())
@@ -167,12 +187,7 @@ impl Investigation {
         limit: usize,
     ) -> Result<Value> {
         // A marker affects ranking only. Every selected chain must still pass evidence().
-        let order = if self.selection == Selection::Linked {
-            "(f.call_id IS NOT NULL OR EXISTS(SELECT 1 FROM nested_calls n WHERE n.run=f.run AND n.child_id=f.id)) DESC, "
-        } else {
-            ""
-        };
-        let mut stmt = db.prepare(&format!("{FAILURES}{order}f.run,f.id LIMIT ?3"))?;
+        let mut stmt = failures(db, self.selection == Selection::Linked)?;
         let indexed = self.selection == Selection::Index;
         let count = if indexed {
             crate::failure_index::MAX_ANCHORS
@@ -204,4 +219,13 @@ impl Investigation {
         }
         page.finish()
     }
+}
+
+fn failures(db: &Connection, linked: bool) -> Result<rusqlite::Statement<'_>> {
+    let order = if linked {
+        "(f.call_id IS NOT NULL OR EXISTS(SELECT 1 FROM nested_calls n WHERE n.run=f.run AND n.child_id=f.id)) DESC, "
+    } else {
+        ""
+    };
+    Ok(db.prepare(&format!("{FAILURES}{order}f.run,f.id LIMIT ?3"))?)
 }

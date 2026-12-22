@@ -18,7 +18,7 @@ mod citations;
 pub mod diagnostics;
 mod failure_index;
 pub use failure_index::resolve_index;
-pub use window::investigate::{Investigation, Selection};
+pub use window::investigate::{Investigation, PacketRequest, Selection, decode_packet};
 mod record_index;
 mod report;
 mod store;
