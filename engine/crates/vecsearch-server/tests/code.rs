@@ -173,6 +173,15 @@ fn fts_page_at_candidate_limit_reports_more_rows() {
     assert_eq!(end["coverage"]["truncated"], false);
     let bounded = run(dir, &["identifier", "code", "needle", "--limit", "256"]);
     assert_eq!(bounded["files"].as_array().unwrap().len(), 64);
+    let bytes = run(
+        dir,
+        &["identifier", "code", "needle", "--max-bytes", "65536"],
+    );
+    assert_eq!(
+        bytes["verification"],
+        json!({"verified_files":102,"verified_lines":102})
+    );
+    assert_eq!(bytes["coverage"]["complete"], true);
     assert_eq!(bounded["coverage"]["has_more"], true);
     let all = run(
         dir,
@@ -415,6 +424,9 @@ fn byte_budget_and_line_limits_never_silently_drop_matches() {
         ],
     );
     let page = run(d, &["identifier", "code", "word", "--limit", "256"]);
+    let oversized = cli(d, &["identifier", "code", "word", "--max-bytes", "65536"]);
+    assert!(!oversized.status.success() && oversized.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("no complete matching line"));
     assert_eq!(
         page["verification"],
         json!({"verified_files":1,"verified_lines":1})
@@ -480,5 +492,74 @@ fn byte_budget_and_line_limits_never_silently_drop_matches() {
                 .status
                 .success()
         );
+    }
+}
+
+#[test]
+fn byte_pages_fit_the_wire_and_resume_without_gaps() {
+    let root = fixture();
+    let d = root.path();
+    let text = "word word \"é\"\t\\\n";
+    std::fs::write(d.join("src/a.rs"), text.repeat(600)).unwrap();
+    git(d, &["commit", "-qam", "dense"]);
+    run(
+        d,
+        &[
+            "ingest-code",
+            "code",
+            d.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    let request = |budget: usize, cursor: &str| {
+        let budget = budget.to_string();
+        let mut args = vec!["identifier", "code", "word", "--max-bytes", &budget];
+        if !cursor.is_empty() {
+            args.extend(["--cursor", cursor]);
+        }
+        let out = cli(d, &args);
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.len() <= budget.parse().unwrap());
+        (
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            out.stdout.len(),
+        )
+    };
+    let (full, size) = request(65536, "");
+    assert_eq!(full["verification"]["verified_lines"], 600);
+    assert_eq!(full["occurrences"], 1200);
+    assert_eq!(full["coverage"]["complete"], true);
+    assert_eq!(request(size, "").0, full);
+    assert_eq!(request(size - 1, "").0["coverage"]["has_more"], true);
+    let mut cursor = String::new();
+    let mut count = 0;
+    loop {
+        let (page, _) = request(2048, &cursor);
+        let rows = page["files"][0]["lines"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            count += 1;
+            assert_eq!(*row, json!([count, text.trim_end_matches('\n')]));
+        }
+        assert_eq!(page["verification"]["verified_lines"], rows.len());
+        if page["coverage"]["has_more"] == false {
+            break;
+        }
+        cursor = page["coverage"]["next_cursor"].as_str().unwrap().into();
+    }
+    assert_eq!(count, 600);
+    for flags in [
+        vec!["--max-bytes", "0"],
+        vec!["--max-bytes", "65537"],
+        vec!["--max-bytes", "1024", "--limit", "1"],
+    ] {
+        let mut args = vec!["identifier", "code", "word"];
+        args.extend(flags);
+        let out = cli(d, &args);
+        assert!(!out.status.success() && out.stdout.is_empty());
     }
 }

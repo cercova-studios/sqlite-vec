@@ -123,25 +123,57 @@ pub struct Request {
     index: String,
     name: String,
     limit: Option<usize>,
+    max_bytes: Option<usize>,
     cursor: Option<String>,
 }
 
 impl Request {
+    fn validate(&self) -> Result<(), DslError> {
+        if self
+            .max_bytes
+            .is_some_and(|n| self.limit.is_some() || !(1024..=MAX_BYTES).contains(&n))
+        {
+            return Err(DslError::invalid(
+                "invalid byte budget",
+                "use 1024 to 65536 bytes without a line limit",
+            ));
+        }
+        if self.limit.is_some_and(|n| !(1..=MAX_LINES).contains(&n)) {
+            return Err(DslError::invalid(
+                "invalid page limit",
+                "use 1 to 256 lines",
+            ));
+        }
+        let mut chars = self.name.chars();
+        if !chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) || !chars.all(is_xid_continue)
+        {
+            return Err(DslError::invalid(
+                "expected one identifier",
+                "use a case-sensitive name such as parse_args",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, DslError> {
         let usage = || {
             DslError::invalid(
                 "invalid identifier arguments",
-                "use identifier INDEX NAME [--limit 1..256] [--cursor TOKEN]",
+                "use identifier INDEX NAME [--limit 1..256 | --max-bytes 1024..65536] [--cursor TOKEN]",
             )
         };
         let index = args.next().ok_or_else(usage)?;
         let name = args.next().ok_or_else(usage)?;
         let mut limit = None;
+        let mut max_bytes = None;
         let mut cursor = None;
         while let Some(flag) = args.next() {
             let value = args.next().ok_or_else(usage)?;
             match flag.as_str() {
                 "--limit" if limit.is_none() => limit = Some(value.parse().map_err(|_| usage())?),
+                "--max-bytes" if max_bytes.is_none() => {
+                    max_bytes = Some(value.parse().map_err(|_| usage())?)
+                }
                 "--cursor" if cursor.is_none() => cursor = Some(value),
                 _ => return Err(usage()),
             }
@@ -150,6 +182,7 @@ impl Request {
             index,
             name,
             limit,
+            max_bytes,
             cursor,
         })
     }
@@ -187,6 +220,36 @@ struct Page {
 }
 
 impl Page {
+    fn envelope(&self, identity: &str, offset: usize, more: bool) -> Value {
+        let next = more.then(|| page_cursor(identity, offset + self.returned));
+        json!({"occurrences":self.occurrences,"coverage":{"complete":offset==0 && !more,
+            "truncated":more,"has_more":more,"next_cursor":next}})
+    }
+
+    // Count the exact bytes added inside the files array, including separators.
+    fn last_size(&self) -> usize {
+        let file = self.files.last().unwrap();
+        if file.lines.len() == 1 {
+            serde_json::to_vec(file).unwrap().len() + usize::from(self.files.len() > 1)
+        } else {
+            serde_json::to_vec(file.lines.last().unwrap())
+                .unwrap()
+                .len()
+                + 1
+        }
+    }
+
+    fn pop(&mut self, count: usize) {
+        let file = self.files.last_mut().unwrap();
+        let (_, text) = file.lines.pop().unwrap();
+        self.bytes -= text.len();
+        self.returned -= 1;
+        self.occurrences -= count;
+        if file.lines.is_empty() {
+            self.files.pop();
+        }
+    }
+
     fn push(
         &mut self,
         limit: Option<usize>,
@@ -231,26 +294,62 @@ impl Page {
     }
 }
 
+// First try the whole result without a cursor. If the envelope overflows,
+// remove only trailing lines until the continuation and receipt fit too.
+fn byte_page<'a>(
+    matches: impl Iterator<Item = (&'a String, &'a String, usize, &'a str, usize)>,
+    budget: usize,
+    identity: &str,
+    offset: usize,
+) -> Result<(Page, bool), DslError> {
+    let mut page = Page::default();
+    let mut sizes = Vec::new();
+    let mut used = 0;
+    let mut more = false;
+    for (path, check, number, line, count) in matches {
+        if line.len() > budget - used {
+            more = true;
+            break;
+        }
+        page.push(None, path, check, number, line, count)?;
+        let size = page.last_size();
+        if size > budget - used {
+            page.pop(count);
+            more = true;
+            break;
+        }
+        used += size;
+        sizes.push((size, count));
+    }
+    loop {
+        if more && page.returned == 0 {
+            return Err(DslError::invalid(
+                "no complete matching line fits the byte budget",
+                "increase --max-bytes or use unpaged search",
+            ));
+        }
+        let mut header = page.envelope(identity, offset, more);
+        header["verification"] = receipt(page.files.len(), page.returned);
+        header["files"] = json!([]);
+        if used + header.to_string().len() + 1 <= budget {
+            return Ok((page, more));
+        }
+        let (size, count) = sizes.pop().ok_or_else(stale)?;
+        used -= size;
+        page.pop(count);
+        more = true;
+    }
+}
+
 pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value, DslError> {
+    request.validate()?;
     let Request {
         index,
         name,
         limit,
+        max_bytes,
         cursor,
     } = request;
-    if limit.is_some_and(|n| !(1..=MAX_LINES).contains(&n)) {
-        return Err(DslError::invalid(
-            "invalid page limit",
-            "use 1 to 256 lines",
-        ));
-    }
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(|c| c == '_' || is_xid_start(c)) || !chars.all(is_xid_continue) {
-        return Err(DslError::invalid(
-            "expected one identifier",
-            "use a case-sensitive name such as parse_args",
-        ));
-    }
     let source = snapshot(engine, &index, &cancel)?;
     let limit = limit.or_else(|| cursor.as_ref().map(|_| MAX_LINES));
     let checks: Vec<_> = source
@@ -272,37 +371,40 @@ pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value
                 (count > 0).then_some((path, check, i + 1, line, count))
             })
         });
-    let mut page = Page::default();
-    let mut more = false;
-    for (path, check, number, line, count) in matches.skip(offset) {
-        if !page.push(limit, path, check, number, line, count)? {
-            more = true;
-            break;
+    let matches = matches.skip(offset);
+    let (page, more) = if let Some(budget) = max_bytes {
+        byte_page(matches, budget, &identity, offset)?
+    } else {
+        let mut page = Page::default();
+        let mut more = false;
+        for (path, check, number, line, count) in matches {
+            if !page.push(limit, path, check, number, line, count)? {
+                more = true;
+                break;
+            }
         }
-    }
-    let Page {
-        files,
-        occurrences,
-        returned,
-        ..
-    } = page;
-    if returned == 0 && more {
+        (page, more)
+    };
+    if page.returned == 0 && more {
         return Err(DslError::invalid(
             "matching line exceeds 65536 bytes",
             "use unpaged identifier search",
         ));
     }
-    if offset > 0 && returned == 0 {
+    if offset > 0 && page.returned == 0 {
         return Err(stale());
     }
-    let next = more.then(|| page_cursor(&identity, offset + returned));
-    let mut response = json!({"occurrences":occurrences,"coverage":{"complete":offset==0 && !more,
-        "truncated":more,"has_more":more,"next_cursor":next}});
-    if limit.is_some() {
+    let mut response = page.envelope(&identity, offset, more);
+    if limit.is_some() || max_bytes.is_some() {
         // Verify the actual page against the same snapshot, before delivery.
-        response["verification"] = check_lines(&index, source, &files)?;
+        response["verification"] = check_lines(&index, source, &page.files)?;
     }
-    response["files"] = json!(files);
+    response["files"] = json!(page.files);
+    if max_bytes.is_some_and(|budget| response.to_string().len() + 1 > budget) {
+        return Err(DslError::Storage {
+            reason: "identifier response exceeded byte budget".into(),
+        });
+    }
     Ok(response)
 }
 
@@ -351,7 +453,11 @@ fn check_lines(
             lines += 1;
         }
     }
-    Ok(json!({"verified_files":excerpts.len(),"verified_lines":lines}))
+    Ok(receipt(excerpts.len(), lines))
+}
+
+fn receipt(files: usize, lines: usize) -> Value {
+    json!({"verified_files":files,"verified_lines":lines})
 }
 
 pub fn fetch(

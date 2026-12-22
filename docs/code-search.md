@@ -60,7 +60,26 @@ comments and strings. Each line appears once even if it contains several
 occurrences. The count includes every occurrence. Files sort by path and
 lines by number. An absent name returns an empty `files` array.
 
-### Retrieve and verify a page in one request
+### Retrieve frequent identifiers with a byte budget
+
+```sh
+"$vec" --data-dir "$data" identifier code index --max-bytes 65536 > "$data/page.json"
+jq '.verification, .coverage, .occurrences' "$data/page.json"
+```
+
+Use `--max-bytes` (MCP `max_bytes`) to fit as many complete matching lines
+as possible in one verified response. Choose 1,024 to 65,536 bytes. The
+budget covers compact UTF-8 JSON, escaping, citations, the verification
+receipt, any cursor and one byte for the CLI newline. MCP transport framing
+and the extra text copy are outside this payload limit.
+
+Byte pages can exceed 256 lines or 64 files. If more lines remain, repeat
+the same request with `--cursor` and the returned `coverage.next_cursor`.
+If no complete matching line fits, the request fails without a partial page.
+Increase the budget or use unpaged search. Choose either a byte budget or
+a line limit. Both modes verify each page before delivery.
+
+### Retrieve and verify a line-limited page
 
 ```sh
 "$vec" --data-dir "$data" identifier code build_tools --limit 256 > "$data/page.json"
@@ -83,9 +102,11 @@ verification receipt. Bounded search rechecks the file citations, ordered
 line numbers and text against the same indexed snapshot before returning
 any results. A mismatch rejects the whole page.
 
-To check freshness later, pass a nonempty page's entire `files` array as
+To check freshness later, pass a nonempty line-limited page's `files` array as
 `citations` to `fetch`. This separate request checks the current index.
-It cannot establish whether the caller supplied every matching line.
+For larger byte pages, split rechecks into batches of at most 64 files,
+256 lines and 65,536 text bytes. A recheck cannot establish whether the
+caller supplied every matching line.
 
 Both operations scan and verify the whole indexed snapshot in memory.
 Use a dedicated code index. Search rejects more than 65,536 matching

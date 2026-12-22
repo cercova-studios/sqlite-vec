@@ -239,8 +239,11 @@ Each request still scans the bounded index. Before returning a bounded page,
 `identifier` checks each file citation and numbered line against the same
 assembled snapshot and reports verified counts. Passing the files and lines
 to `fetch` runs the same check against a new snapshot.
-The limits apply to cited text, line count and file count. They do not
-cap the encoded JSON size or the cost of scanning the index.
+Line pages limit cited text, line count and file count. Byte pages instead
+count serialized rows and file citations, then trim trailing rows until
+the full compact JSON response plus a newline fits. The server checks
+the final encoded size before delivery. The byte budget excludes MCP
+framing and its duplicate text representation. Neither mode bounds scan work.
 
 `vecsearch-server/src/evidence.rs` reports ranked pagination separately
 from answer completeness. Known remaining hits set `has_more` to true.
