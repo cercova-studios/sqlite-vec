@@ -7,6 +7,7 @@ pub enum Selection {
     #[default]
     Chronological,
     Linked,
+    Packet,
     Index,
 }
 
@@ -15,8 +16,9 @@ impl Selection {
         match name {
             None => Ok(Self::Chronological),
             Some("linked") => Ok(Self::Linked),
+            Some("packet") => Ok(Self::Packet),
             Some("index") => Ok(Self::Index),
-            _ => Err(Error::invalid("Use selection linked or index")),
+            _ => Err(Error::invalid("Use selection linked, index or packet")),
         }
     }
 }

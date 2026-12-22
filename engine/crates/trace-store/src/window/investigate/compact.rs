@@ -16,7 +16,7 @@ pub(super) struct Index {
     bytes: Vec<u8>,
 }
 
-fn unsigned(out: &mut Vec<u8>, mut n: i64) {
+pub(super) fn unsigned(out: &mut Vec<u8>, mut n: u64) {
     while n >= 128 {
         out.push(n as u8 | 128);
         n >>= 7;
@@ -25,7 +25,7 @@ fn unsigned(out: &mut Vec<u8>, mut n: i64) {
 }
 
 fn relative(out: &mut Vec<u8>, delta: i64) {
-    unsigned(out, (delta << 1) ^ (delta >> 63));
+    unsigned(out, ((delta << 1) ^ (delta >> 63)) as u64);
 }
 
 impl Index {
@@ -54,7 +54,7 @@ impl Index {
             return Err(invalid());
         }
         let tag = ((id - self.anchor) << 2) | (ids.len() - 1) as i64;
-        unsigned(&mut self.bytes, tag);
+        unsigned(&mut self.bytes, tag as u64);
         for event in ids {
             if *event != id {
                 relative(&mut self.bytes, event - id);
@@ -68,7 +68,7 @@ impl Index {
     }
 }
 
-fn append_digest(bytes: &mut Vec<u8>, digest: &str) -> Result<()> {
+pub(super) fn append_digest(bytes: &mut Vec<u8>, digest: &str) -> Result<()> {
     if digest.len() != 64
         || !digest
             .bytes()

@@ -53,6 +53,55 @@ parent outcome stays unknown. Recovery always stays unknown.
 
 ### Choose evidence for one small exchange
 
+Use `--selection packet` when the recipient needs citations without
+access to the journal. For example, run
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection packet --budget 1024
+```
+
+For MCP, call `trace_investigate` with
+`{"selection":"packet","budget":1024}`. Add `snapshot` to require a
+specific store revision. Omit the cursor, compact flag and repeat grouping.
+The finding limit defaults to 32. The budget is 1,024–16,384 bytes.
+If you also supply `total_budget`, use the same value.
+
+The result is `{"p1":"…"}` in CLI JSON or MCP `structuredContent`.
+The string encodes the binary delivery as unpadded base64url.
+`trace_store::decode_packet` takes those decoded bytes. It returns the
+named findings, source and journal pins, full citations, coverage,
+unknown recovery and total bytes spent. It needs neither a database nor
+a journal. Trust the server for the source checks. The packet contains
+record hashes and locations, so checking the original text still requires
+the source.
+
+For a bounded exchange, use the Rust client as follows.
+
+1. Serialize the request. Count CLI arguments including the executable and
+   each terminating NUL, or count the MCP request including its line ending.
+   Call `PacketRequest::admit(scope, pin, limit, budget, request_bytes, error_bound)`
+   before sending. Supply a trusted upper bound for the entire error reply
+   and any error delivery. Stop on refusal. The server cannot recover
+   bytes already sent by a caller that skips this check.
+2. Charge `plan()` once. Its bytes are ASCII `p1`, the unsigned LEB128
+   length of the UTF-8 scope, the scope, a one-byte limit, a big-endian
+   two-byte budget and the optional 32-byte snapshot digest.
+3. Check the response envelope and request ID. Count the full response
+   including its line ending. On success, call
+   `finish(&result, response_bytes)` with the CLI object or MCP structured
+   result. Forward the returned bytes once. On failure, count the actual
+   error and stop. Never reset the budget for a retry.
+
+The cap includes that plan, one exchange and one binary delivery.
+Setup and discovery are separate. Expanding to named JSON is local.
+Sending expanded JSON or a second copy costs extra. Longer arguments,
+MCP metadata, whitespace and request IDs reduce space for evidence.
+The server takes whole findings in linked-first order. Check `coverage`
+for `complete`, `limit` or `budget`. A partial page can be empty and
+cannot establish absence. A larger investigation needs its own budget.
+
+### Choose linked citations or a local journal index
+
 Use `--selection linked` to prioritize failures with a verified call or
 parent link. The server ranks candidates before the row limit, verifies
 each selected chain and returns full `f1` citations. A linked failure can
@@ -68,7 +117,7 @@ trace-store investigate --db demo.db --scope demo --selection index --budget 102
 
 For MCP, call `trace_investigate` with
 `{"selection":"index","budget":1024,"total_budget":1024}`.
-Both selections require a cumulative budget and return one page. Omit the
+The linked and index selections require a cumulative budget and return one page. Omit the
 cursor and repeat grouping. You can include a snapshot pin. Selection
 determines the output format even when `compact` is set. Rust callers
 constructing `Investigation` explicitly can use

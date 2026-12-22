@@ -1,6 +1,84 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::fs;
 use trace_store::{Harness, Investigation, Request, Selection, ingest_agent, read, resolve_index};
+
+#[test]
+fn packet_charges_both_copies_and_never_splits_a_chain() {
+    use trace_store::{PacketRequest, decode_packet};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let path = dir.path().join("journal");
+    fs::write(
+        &path,
+        include_bytes!("../../../../examples/traces/child.ndjson"),
+    )
+    .unwrap();
+    ingest_agent(&db, &path, "test", Harness::Codex).unwrap();
+    let named = read(
+        &db,
+        "test",
+        None,
+        Request::Investigate {
+            budget: 4096,
+            limit: None,
+            cursor: None,
+        },
+        || false,
+    )
+    .unwrap();
+    let pin = named["source_sha256"].as_str().unwrap();
+    let admit = |tx| PacketRequest::admit("test", Some(pin), 32, 1024, tx, 384);
+    assert!(admit(598).is_ok());
+    assert!(admit(599).is_err());
+    assert!(admit(usize::MAX).is_err());
+    let client = admit(100).unwrap();
+    let plan = client.plan();
+    assert_eq!(&plan[..10], b"p1\x04test\x20\x04\x00");
+    assert_eq!(plan.len(), 42);
+    let fetch = |overhead| {
+        read(
+            &db,
+            "test",
+            Some(pin),
+            Request::Delivery {
+                host: Investigation {
+                    selection: Selection::Packet,
+                    overhead,
+                    ..Default::default()
+                },
+                budget: 1024,
+                limit: None,
+                cursor: None,
+            },
+            || false,
+        )
+    };
+    let raw = |v: &Value| URL_SAFE_NO_PAD.decode(v["p1"].as_str().unwrap()).unwrap();
+    let first = fetch(0).unwrap();
+    let overhead = 1024 - first.to_string().len() - raw(&first).len() - plan.len();
+    let bytes = raw(&fetch(overhead).unwrap());
+    let response = fetch(overhead).unwrap();
+    let rx = overhead - 100 + response.to_string().len();
+    assert_eq!(client.finish(&response, rx).unwrap(), bytes);
+    assert!(admit(100).unwrap().finish(&response, rx - 1).is_err());
+    assert!(admit(100).unwrap().finish(&response, rx + 1).is_err());
+    let page = decode_packet(&bytes).unwrap();
+    assert_eq!(page["spent"], 1024);
+    assert_eq!(page["source_sha256"], pin);
+    assert_eq!(page["findings"], named["findings"]);
+    assert_eq!(page["coverage"], "complete");
+    for end in 0..bytes.len() {
+        assert!(decode_packet(&bytes[..end]).is_err());
+    }
+    let mut invalid = bytes.clone();
+    invalid[4] = 0;
+    assert!(decode_packet(&invalid).is_err());
+    let partial = decode_packet(&raw(&fetch(overhead + 1).unwrap())).unwrap();
+    assert_eq!(partial["coverage"], "budget");
+    assert_eq!(partial["findings"], json!([]));
+    assert!(fetch(1024).is_err());
+}
 
 fn select(db: &std::path::Path, selection: Selection, overhead: usize) -> Value {
     let request = Request::Delivery {
