@@ -48,6 +48,24 @@ jobs:
       - if: matrix.name == 'linux-x86_64'
         run: uv run --no-project --python 3.12 --with 'setuptools>=77' just test-python-packaging
       - run: just test-loadable
+      - name: Verify exact flat opt-in and portable arithmetic
+        shell: bash
+        run: |
+          suffix=so
+          if [[ "$RUNNER_OS" == macOS ]]; then suffix=dylib; fi
+          check() {
+            uv run --managed-python --project tests python tests/exact_flat.py "$1/vec0.$suffix" "$2"
+          }
+          check dist off
+          CFLAGS=-DSQLITE_VEC_TEST_EXACT_PORTABLE=1 just prefix=portable loadable
+          check portable on
+          CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just prefix=exact loadable
+          expected=off
+          if [[ "${{ matrix.name }}" == macos-aarch64 ]]; then expected=on; fi
+          check exact "$expected"
+          if [[ "$expected" == on ]]; then
+            CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just test-unit
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: sqlite-vec-${{ matrix.name }}-extension
@@ -95,6 +113,13 @@ jobs:
       - run: ./scripts/vendor.sh
       - run: just loadable
       - run: cargo test --release --locked --features minilm --manifest-path examples/search-lab/Cargo.toml
+
+      - if: runner.os == 'macOS'
+        name: Verify exact flat CLI and MCP on the opt-in build
+        run: |
+          CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just prefix=exact loadable
+          cp exact/vec0.dylib dist/
+          cargo test --release --locked --features minilm --manifest-path examples/search-lab/Cargo.toml exact_flat_requires_host_opt_in
 
   # The hybrid extension (C core + lance0). Separate job so the C-only jobs
   # stay free of Rust and protoc.

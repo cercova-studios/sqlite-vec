@@ -43,6 +43,22 @@ typedef size_t usize;
 #define COMPILER_SUPPORTS_VTAB_IN 1
 #endif
 
+// Production opt-in is limited to the qualified target. CI can exercise the
+// integer implementation independently on other native builders.
+#if SQLITE_VEC_ENABLE_EXACT_FLAT && defined(__APPLE__) && defined(__aarch64__)
+#include <TargetConditionals.h>
+#if TARGET_OS_OSX && !TARGET_OS_MACCATALYST && !TARGET_OS_SIMULATOR
+#define VEC_EXACT_ADAPTIVE 1
+#endif
+#endif
+#if COMPILER_SUPPORTS_VTAB_IN &&                                               \
+    (VEC_EXACT_ADAPTIVE || SQLITE_VEC_TEST_EXACT_PORTABLE)
+#define VEC_EXACT_FLAT 1
+#if defined(__FAST_MATH__)
+#error "Exact flat retrieval requires standard floating-point semantics"
+#endif
+#endif
+
 #ifndef SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE
 #define SQLITE_VEC_EXPERIMENTAL_IVF_ENABLE 0
 #endif
@@ -4157,6 +4173,7 @@ struct vec0_vtab {
   // True if the hidden command column (named after the table) exists.
   // Tables created before v0.1.10 or without _info table don't have it.
   int hasCommandColumn;
+  int exact_columns;
 
   // number of defined vector columns.
   int numVectorColumns;
@@ -4540,6 +4557,12 @@ int vec0_column_mmr_lambda_idx(vec0_vtab *p) {
   return base + (p->hasCommandColumn ? 3 : 2);
 }
 
+static int vec0_exact_rank_idx(vec0_vtab *p) {
+  return vec0_column_mmr_lambda_idx(p) + 1;
+}
+
+static int vec0_exact_k_idx(vec0_vtab *p) { return vec0_exact_rank_idx(p) + 1; }
+
 /**
  * Returns 1 if the given column-based index is a valid vector column,
  * 0 otherwise.
@@ -4748,17 +4771,23 @@ cleanup:
  * the table does not have is skipped. The caller frees *out with
  * array_cleanup() and sqlite3_free(), also on error.
  */
-static int vec0_rowids_in_collect(vec0_vtab *p, sqlite3_value *in,
-                                  struct Array **out) {
-  sqlite3_value *item;
+static int vec0_rowids_in_collect(vec0_vtab *p, sqlite3_value *in, int exact,
+                                  int singleton, struct Array **out) {
+  sqlite3_value *item = in;
   struct Array *a = sqlite3_malloc(sizeof(*a));
   *out = a;
   if (!a) return SQLITE_NOMEM;
   memset(a, 0, sizeof(*a));
   int rc = array_init(a, sizeof(i64), 32);
   if (rc != SQLITE_OK) return rc;
-  for (rc = sqlite3_vtab_in_first(in, &item); rc == SQLITE_OK && item;
-       rc = sqlite3_vtab_in_next(in, &item)) {
+  for (rc = singleton ? SQLITE_OK : sqlite3_vtab_in_first(in, &item);
+       rc == SQLITE_OK && item;
+       rc = singleton ? SQLITE_DONE : sqlite3_vtab_in_next(in, &item)) {
+    // Exact membership must not coerce NULL or fractional IDs to a rowid.
+    if (exact && sqlite3_value_type(item) == SQLITE_NULL)
+      continue;
+    if (exact && sqlite3_value_type(item) != SQLITE_INTEGER)
+      return SQLITE_MISMATCH;
     i64 rowid;
     if (p->pkIsText) {
       rc = vec0_rowid_from_id(p, item, &rowid);
@@ -5720,6 +5749,7 @@ struct vec0_query_knn_data {
   i64 *rowids;
   // Array of distances of size k. Must be freed with sqlite3_free().
   f32 *distances;
+  int exact_order;
   i64 current_idx;
   int prefetched;
 };
@@ -6255,12 +6285,36 @@ static int vec0_init_declare_vtab(sqlite3 *db, vec0_vtab *pNew,
   }
   if (pNew->hasCommandColumn) {
     sqlite3_str_appendf(
-        createStr, " \"%w\" hidden, distance hidden, k hidden, mmr_lambda hidden) ",
+        createStr,
+        " \"%w\" hidden, distance hidden, k hidden, mmr_lambda hidden",
         tableName);
   } else {
     sqlite3_str_appendall(createStr,
-                          " distance hidden, k hidden, mmr_lambda hidden) ");
+                          " distance hidden, k hidden, mmr_lambda hidden");
   }
+  // Storage providers are opened after declaration. Check the parsed option
+  // here so an external store cannot accidentally advertise the native scan.
+  pNew->exact_columns = 0;
+#if VEC_EXACT_FLAT
+  if (sqlite3_libversion_number() >= 3038000 && totalCols == 1 &&
+      pNew->numVectorColumns == 1 && !opt->pkColumnName && !opt->storageName &&
+      vec0_column_in_chunks(pNew, 0) &&
+      pNew->vector_columns[0].element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
+      pNew->vector_columns[0].distance_metric == VEC0_DISTANCE_METRIC_L2 &&
+      pNew->vector_columns[0].dimensions <= 4096) {
+    const struct VectorColumnDefinition *v = &pNew->vector_columns[0];
+    pNew->exact_columns =
+        sqlite3_stricmp(tableName, "exact_rank") &&
+        sqlite3_stricmp(tableName, "exact_k") &&
+        !(v->name_length == 10 &&
+          !sqlite3_strnicmp(v->name, "exact_rank", 10)) &&
+        !(v->name_length == 7 && !sqlite3_strnicmp(v->name, "exact_k", 7));
+  }
+#endif
+  sqlite3_str_appendall(createStr,
+                        pNew->exact_columns
+                            ? ", exact_rank integer hidden, exact_k hidden) "
+                            : ") ");
   if (opt->pkColumnName) {
     sqlite3_str_appendall(createStr, "without rowid ");
   }
@@ -7125,6 +7179,7 @@ struct Vec0BestIndexTerms {
   int iOffsetTerm;
   int iRowidTerm;
   int iKTerm;
+  int exact;
   int iMmrLambdaTerm;
   int iRowidInTerm;
   int hasAuxConstraint;
@@ -7161,7 +7216,18 @@ static int vec0_best_index_classify_eq(sqlite3_vtab *pVTab, vec0_vtab *p,
     } else {
       t->iRowidTerm = i;
     }
+  } else if (p->exact_columns && iColumn == vec0_exact_k_idx(p)) {
+    if (t->iKTerm >= 0 || vtabIn) {
+      vtab_set_error(pVTab, "Provide only one exact_k value and omit k");
+      return SQLITE_ERROR;
+    }
+    t->iKTerm = i;
+    t->exact = 1;
   } else if (iColumn == vec0_column_k_idx(p)) {
+    if (t->exact) {
+      vtab_set_error(pVTab, "Cannot combine k and exact_k");
+      return SQLITE_ERROR;
+    }
     t->iKTerm = i;
   } else if (iColumn == vec0_column_mmr_lambda_idx(p)) {
     t->iMmrLambdaTerm = i;
@@ -7178,6 +7244,7 @@ static int vec0_best_index_scan_constraints(sqlite3_vtab *pVTab, vec0_vtab *p,
   t->iOffsetTerm = -1;
   t->iRowidTerm = -1;
   t->iKTerm = -1;
+  t->exact = 0;
   t->iMmrLambdaTerm = -1;
   t->iRowidInTerm = -1;
   t->hasAuxConstraint = 0;
@@ -7198,6 +7265,11 @@ static int vec0_best_index_scan_constraints(sqlite3_vtab *pVTab, vec0_vtab *p,
     int iColumn = pIdxInfo->aConstraint[i].iColumn;
     int op = pIdxInfo->aConstraint[i].op;
 
+    if (p->exact_columns && iColumn == vec0_exact_k_idx(p) &&
+        op != SQLITE_INDEX_CONSTRAINT_EQ) {
+      vtab_set_error(pVTab, "Use exact_k = ? with MATCH");
+      return SQLITE_ERROR;
+    }
     if (op == SQLITE_INDEX_CONSTRAINT_LIMIT) {
       t->iLimitTerm = i;
     } else if (op == SQLITE_INDEX_CONSTRAINT_OFFSET) {
@@ -7376,6 +7448,29 @@ static int vec0_best_index_append_distance_constraints(
 static int vec0_best_index_validate_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
                                         sqlite3_index_info *pIdxInfo,
                                         const struct Vec0BestIndexTerms *t) {
+  if (t->exact) {
+    if (pIdxInfo->nOrderBy &&
+        (pIdxInfo->nOrderBy != 1 || pIdxInfo->aOrderBy[0].desc ||
+         pIdxInfo->aOrderBy[0].iColumn != vec0_exact_rank_idx(p))) {
+      vtab_set_error(pVTab, "Use ORDER BY exact_rank ASC with exact_k");
+      return SQLITE_ERROR;
+    }
+    for (int i = 0; i < pIdxInfo->nConstraint; i++) {
+      if (!pIdxInfo->aConstraint[i].usable) continue;
+      if (i == t->iMatchTerm || i == t->iKTerm || i == t->iRowidInTerm)
+        continue;
+      // SQLite folds IN (?) into equality. With an explicit IN list,
+      // leave lookup equalities to SQLite after the cutoff.
+      if (i == t->iRowidTerm) continue;
+      if (pIdxInfo->aConstraint[i].iColumn == VEC0_COLUMN_ID &&
+          pIdxInfo->aConstraint[i].op == SQLITE_INDEX_CONSTRAINT_EQ)
+        return SQLITE_CONSTRAINT;
+      vtab_set_error(pVTab,
+                     "exact_k supports only MATCH and one rowid IN or = filter");
+      return SQLITE_ERROR;
+    }
+    return SQLITE_OK;
+  }
   if (t->iLimitTerm < 0 && t->iKTerm < 0) {
     vtab_set_error(
         pVTab,
@@ -7417,16 +7512,15 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
                                      sqlite3_index_info *pIdxInfo,
                                      const struct Vec0BestIndexTerms *t,
                                      sqlite3_str *idxStr) {
-  if (vec0_best_index_validate_knn(pVTab, p, pIdxInfo, t) != SQLITE_OK) {
-    return SQLITE_ERROR;
-  }
+  int rc = vec0_best_index_validate_knn(pVTab, p, pIdxInfo, t);
+  if (rc != SQLITE_OK) return rc;
 
   sqlite3_str_appendchar(idxStr, 1, VEC0_QUERY_PLAN_KNN);
   int argvIndex = 1;
   pIdxInfo->aConstraintUsage[t->iMatchTerm].argvIndex = argvIndex++;
   pIdxInfo->aConstraintUsage[t->iMatchTerm].omit = 1;
   sqlite3_str_appendchar(idxStr, 1, VEC0_IDXSTR_KIND_KNN_MATCH);
-  sqlite3_str_appendchar(idxStr, 3, '_');
+  sqlite3_str_appendall(idxStr, t->exact ? "R__" : "___");
 
   int kConstraint = (t->iLimitTerm >= 0) ? t->iLimitTerm : t->iKTerm;
   pIdxInfo->aConstraintUsage[kConstraint].argvIndex = argvIndex++;
@@ -7442,12 +7536,14 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
   }
 
 #if COMPILER_SUPPORTS_VTAB_IN
-  if (t->iRowidInTerm >= 0) {
-    sqlite3_vtab_in(pIdxInfo, t->iRowidInTerm, 1);
-    pIdxInfo->aConstraintUsage[t->iRowidInTerm].argvIndex = argvIndex++;
-    pIdxInfo->aConstraintUsage[t->iRowidInTerm].omit = 1;
+  int singleton = t->exact && t->iRowidInTerm < 0 && t->iRowidTerm >= 0;
+  int rowidTerm = singleton ? t->iRowidTerm : t->iRowidInTerm;
+  if (rowidTerm >= 0) {
+    if (!singleton) sqlite3_vtab_in(pIdxInfo, rowidTerm, 1);
+    pIdxInfo->aConstraintUsage[rowidTerm].argvIndex = argvIndex++;
+    pIdxInfo->aConstraintUsage[rowidTerm].omit = 1;
     sqlite3_str_appendchar(idxStr, 1, VEC0_IDXSTR_KIND_KNN_ROWID_IN);
-    sqlite3_str_appendchar(idxStr, 3, '_');
+    sqlite3_str_appendall(idxStr, singleton ? "=__" : "___");
   }
 #endif
 
@@ -7486,6 +7582,10 @@ static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
     return rc;
   }
 
+  if (t.exact && t.iMatchTerm < 0) {
+    vtab_set_error(pVTab, "exact_k requires MATCH");
+    return SQLITE_ERROR;
+  }
   sqlite3_str *idxStr = sqlite3_str_new(NULL);
   if (t.iMatchTerm >= 0) {
     rc = vec0_best_index_build_knn(pVTab, p, pIdxInfo, &t, idxStr);
@@ -8437,6 +8537,21 @@ static int vec0_read_vector_chunk(sqlite3_blob *blob, u8 *data, u8 *selected,
   return SQLITE_OK;
 }
 
+// The MATCH argument is always first. Its first payload byte selects
+// exact ranking independently of result projection and ORDER BY.
+static int vec0_exact_plan(const char *idxStr) {
+#if VEC_EXACT_FLAT
+  return idxStr[2] == 'R';
+#else
+  (void)idxStr;
+  return 0;
+#endif
+}
+
+#if VEC_EXACT_FLAT
+#include "sqlite-vec-exact.c"
+#endif
+
 int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
                                struct VectorColumnDefinition *vector_column,
                                int vectorColumnIdx, struct Array *arrayRowidsIn,
@@ -8444,6 +8559,9 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
                                const char * idxStr, int argc, sqlite3_value ** argv,
                                void *queryVector, i64 k, i64 **out_topk_rowids,
                                f32 **out_topk_distances, i64 *out_used) {
+#if VEC_EXACT_FLAT
+  ExactHit *strict_heap = NULL;
+#endif
   // for each chunk, get top min(k, chunk_size) rowid + distances to query vec.
   // then reconcile all topk_chunks for a true top k.
   // output only rowids + distances for now
@@ -8483,19 +8601,33 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
   }
   memset(topk_distances, 0, k * sizeof(f32));
 
-  tmp_topk_rowids = sqlite3_malloc(k * sizeof(i64));
-  if (!tmp_topk_rowids) {
-    rc = SQLITE_NOMEM;
-    goto cleanup;
-  }
-  memset(tmp_topk_rowids, 0, k * sizeof(i64));
+  if (!vec0_exact_plan(idxStr)) {
+    tmp_topk_rowids = sqlite3_malloc(k * sizeof(i64));
+    if (!tmp_topk_rowids) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
+    memset(tmp_topk_rowids, 0, k * sizeof(i64));
 
-  tmp_topk_distances = sqlite3_malloc(k * sizeof(f32));
-  if (!tmp_topk_distances) {
-    rc = SQLITE_NOMEM;
-    goto cleanup;
+    tmp_topk_distances = sqlite3_malloc(k * sizeof(f32));
+    if (!tmp_topk_distances) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
+    memset(tmp_topk_distances, 0, k * sizeof(f32));
+
+    chunk_distances = sqlite3_malloc(p->chunk_size * sizeof(f32));
+    if (!chunk_distances) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
+
+    chunk_topk_idxs = sqlite3_malloc(k * sizeof(i32));
+    if (!chunk_topk_idxs) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
   }
-  memset(tmp_topk_distances, 0, k * sizeof(f32));
 
   i64 k_used = 0;
   i64 baseVectorsSize = p->chunk_size * vector_column_byte_size(*vector_column);
@@ -8505,20 +8637,8 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     goto cleanup;
   }
 
-  chunk_distances = sqlite3_malloc(p->chunk_size * sizeof(f32));
-  if (!chunk_distances) {
-    rc = SQLITE_NOMEM;
-    goto cleanup;
-  }
-
   b = bitmap_new(p->chunk_size);
   if (!b) {
-    rc = SQLITE_NOMEM;
-    goto cleanup;
-  }
-
-  chunk_topk_idxs = sqlite3_malloc(k * sizeof(i32));
-  if (!chunk_topk_idxs) {
     rc = SQLITE_NOMEM;
     goto cleanup;
   }
@@ -8554,6 +8674,15 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     }
   }
 
+#if VEC_EXACT_FLAT
+  if (vec0_exact_plan(idxStr)) {
+    strict_heap = sqlite3_malloc64(k * sizeof(*strict_heap));
+    if (!strict_heap) {
+      rc = SQLITE_NOMEM;
+      goto cleanup;
+    }
+  }
+#endif
   while (true) {
     rc = sqlite3_step(stmtChunks);
     if (rc == SQLITE_DONE) {
@@ -8564,8 +8693,10 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       rc = SQLITE_ERROR;
       goto cleanup;
     }
-    memset(chunk_distances, 0, p->chunk_size * sizeof(f32));
-    memset(chunk_topk_idxs, 0, k * sizeof(i32));
+    if (chunk_distances) {
+      memset(chunk_distances, 0, p->chunk_size * sizeof(f32));
+      memset(chunk_topk_idxs, 0, k * sizeof(i32));
+    }
     bitmap_clear(b, p->chunk_size);
 
     i64 chunk_id = sqlite3_column_int64(stmtChunks, 0);
@@ -8603,7 +8734,10 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
         if (!bitmap_get(chunkValidity, i)) {
           continue;
         }
-        bitmap_set(bmRowids, i, vec0_rowids_contains(arrayRowidsIn, chunkRowids[i]));
+        // SQLite column BLOBs need not be aligned for int64_t loads.
+        i64 id;
+        memcpy(&id, (const u8 *)chunkRowids + i * sizeof(id), sizeof(id));
+        bitmap_set(bmRowids, i, vec0_rowids_contains(arrayRowidsIn, id));
       }
       bitmap_and_inplace(b, bmRowids, p->chunk_size);
     }
@@ -8680,6 +8814,19 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       goto cleanup;
     }
 
+#if VEC_EXACT_FLAT
+    if (strict_heap) {
+      rc = exact_scan(strict_heap, &k_used, k, p->chunk_size, b, chunkRowids,
+                      baseVectors, queryVector, vector_column->dimensions);
+      if (rc != SQLITE_OK) {
+        vtab_set_error(&p->base, "Invalid stored vector for exact L2");
+        goto cleanup;
+      }
+      sqlite3_blob_close(blobVectors);
+      blobVectors = NULL;
+      continue;
+    }
+#endif
     int use_l2_cutoff =
         (vector_column->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
          vector_column->distance_metric == VEC0_DISTANCE_METRIC_L2 &&
@@ -8761,12 +8908,24 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     blobVectors = NULL;
   }
 
+#if VEC_EXACT_FLAT
+  if (strict_heap) {
+    rc = exact_finish(strict_heap, k_used, topk_rowids, topk_distances);
+    if (rc != SQLITE_OK) {
+      vtab_set_error(&p->base, "Exact L2 distance exceeds the float32 range");
+      goto cleanup;
+    }
+  }
+#endif
   *out_topk_rowids = topk_rowids;
   *out_topk_distances = topk_distances;
   *out_used = k_used;
   rc = SQLITE_OK;
 
 cleanup:
+#if VEC_EXACT_FLAT
+  sqlite3_free(strict_heap);
+#endif
   if (rc != SQLITE_OK) {
     sqlite3_free(topk_rowids);
     sqlite3_free(topk_distances);
@@ -8945,7 +9104,7 @@ static int vec0Filter_knn_diskann(
   rc = SQLITE_OK;
 #if COMPILER_SUPPORTS_VTAB_IN
   if (rowid_in_idx >= 0) {
-    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], &rowidsIn);
+    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], 0, 0, &rowidsIn);
   }
 #endif
   // A small rowid filter names its candidates, so each is ranked by its
@@ -9393,6 +9552,14 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
   }
 
   i64 k = sqlite3_value_int64(argv[k_idx]);
+  if (vec0_exact_plan(idxStr) &&
+      (sqlite3_value_type(argv[k_idx]) != SQLITE_INTEGER || k < 1 ||
+       sqlite3_value_type(argv[query_idx]) != SQLITE_BLOB)) {
+    vtab_set_error(&p->base,
+                   "Expected a float32 BLOB and a positive integer exact_k");
+    rc = SQLITE_ERROR;
+    goto cleanup;
+  }
   if (k < 0) {
     vtab_set_error(
         &p->base, "k value in knn queries must be greater than or equal to 0.");
@@ -9464,9 +9631,12 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
 // NULL if none were provided, which means a "full" scan.
 #if COMPILER_SUPPORTS_VTAB_IN
   if (rowid_in_idx >= 0) {
-    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], &arrayRowidsIn);
+    rc = vec0_rowids_in_collect(p, argv[rowid_in_idx], vec0_exact_plan(idxStr),
+                                idxStr[2 + rowid_in_idx * 4] == '=', &arrayRowidsIn);
     if (rc != SQLITE_OK) {
-      vtab_set_error(&p->base, "error processing rowid in (...) array");
+      vtab_set_error(&p->base, rc == SQLITE_MISMATCH
+                                   ? "exact_k requires integer row IDs"
+                                   : "error processing rowid in (...) array");
       goto cleanup;
     }
   }
@@ -9653,6 +9823,7 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
   knn_data->k = k;
   knn_data->rowids = topk_rowids;
   knn_data->distances = topk_distances;
+  knn_data->exact_order = vec0_exact_plan(idxStr);
   knn_data->k_used = k_used;
 
   pCur->knn_data = knn_data;
@@ -10268,6 +10439,19 @@ static int vec0Column(sqlite3_vtab_cursor *cur, sqlite3_context *context,
   vec0_vtab *pVtab = (vec0_vtab *)cur->pVtab;
   int rc = vec0_flat_flush(pVtab);
   if (rc != SQLITE_OK) return rc;
+  if (pVtab->exact_columns && i == vec0_exact_k_idx(pVtab)) {
+    sqlite3_result_null(context);
+    return SQLITE_OK;
+  }
+  if (pVtab->exact_columns && i == vec0_exact_rank_idx(pVtab)) {
+    if (pCur->query_plan != VEC0_QUERY_PLAN_KNN || !pCur->knn_data ||
+        !pCur->knn_data->exact_order) {
+      sqlite3_result_null(context);
+      return SQLITE_OK;
+    }
+    sqlite3_result_int64(context, 1 + pCur->knn_data->current_idx);
+    return SQLITE_OK;
+  }
   switch (pCur->query_plan) {
   case VEC0_QUERY_PLAN_FULLSCAN: {
     return vec0Column_fullscan(pVtab, pCur, context, i);
@@ -12019,6 +12203,15 @@ int vec0Update_Update(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv) {
 
 static int vec0Update(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv,
                       sqlite_int64 *pRowid) {
+  vec0_vtab *table = (vec0_vtab *)pVTab;
+  if (argc > 1 && table->exact_columns) {
+    int rank = 2 + vec0_exact_rank_idx(table);
+    if (sqlite3_value_type(argv[rank]) != SQLITE_NULL ||
+        sqlite3_value_type(argv[rank + 1]) != SQLITE_NULL) {
+      vtab_set_error(pVTab, "exact_rank and exact_k are read-only");
+      return SQLITE_ERROR;
+    }
+  }
   // DELETE operation
   if (argc == 1 && sqlite3_value_type(argv[0]) != SQLITE_NULL) {
     return vec0Update_Delete(pVTab, argv[0]);
@@ -12456,10 +12649,17 @@ static sqlite3_module vec0Module = {
 #define SQLITE_VEC_DEBUG_BUILD_DISKANN ""
 #endif
 
+#if VEC_EXACT_FLAT
+#define SQLITE_VEC_DEBUG_EXACT " exact_flat"
+#else
+#define SQLITE_VEC_DEBUG_EXACT ""
+#endif
+
 #define SQLITE_VEC_DEBUG_BUILD                                                 \
-  SQLITE_VEC_DEBUG_BUILD_AVX " " SQLITE_VEC_DEBUG_BUILD_NEON " "              \
-  SQLITE_VEC_DEBUG_BUILD_RESCORE " " SQLITE_VEC_DEBUG_BUILD_IVF " "           \
-  SQLITE_VEC_DEBUG_BUILD_DISKANN
+  SQLITE_VEC_DEBUG_BUILD_AVX                                                   \
+      " " SQLITE_VEC_DEBUG_BUILD_NEON " " SQLITE_VEC_DEBUG_BUILD_RESCORE       \
+      " " SQLITE_VEC_DEBUG_BUILD_IVF                                           \
+      " " SQLITE_VEC_DEBUG_BUILD_DISKANN SQLITE_VEC_DEBUG_EXACT
 
 #define SQLITE_VEC_DEBUG_STRING                                                \
   "Version: " SQLITE_VEC_VERSION "\n"                                          \
