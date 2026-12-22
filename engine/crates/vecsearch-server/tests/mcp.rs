@@ -81,7 +81,7 @@ fn default_denies_direct_writes_and_lists_only_reads() {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["indices", "search", "fetch", "get"]);
+        assert_eq!(names, ["indices", "search", "identifier", "fetch", "get"]);
         let result = rpc("tools/call", json!({"name":"indices","arguments":{}}));
         assert_eq!(result["result"]["structuredContent"]["indices"], json!([]));
     });
@@ -129,6 +129,22 @@ fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
     let dir = fixture.path();
     let cli = common::run(dir, &["search", "code", "{}"]);
     with_data(&dir.join("data"), &[], |rpc| {
+        let exact = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle"}}),
+        );
+        let answer = &exact["result"]["structuredContent"];
+        assert_eq!(*answer, common::run(dir, &["identifier", "code", "needle"]));
+        let files = &answer["files"];
+        let citations = json!([files[1]["citation"], files[0]["citation"]]);
+        let read = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":citations}}),
+        );
+        assert_eq!(
+            read["result"]["structuredContent"]["rows"][0]["body"],
+            "fn needle() {}\n"
+        );
         let found = rpc(
             "tools/call",
             json!({"name":"search","arguments":{"index":"code","query":{}}}),

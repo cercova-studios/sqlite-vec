@@ -15,6 +15,13 @@ struct McpServer {
     tools: Vec<Tool>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentifierRequest {
+    index: String,
+    name: String,
+}
+
 fn build_tools(allow_writes: bool) -> Vec<Tool> {
     let defs = [
         (
@@ -39,8 +46,15 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
             true,
         ),
         (
+            "identifier",
+            "Find a case-sensitive identifier across all indexed code. Each matching file has numbered lines and one citation for fetch.",
+            json!({"type":"object","properties":{"index":{"type":"string"},"name":{"type":"string"}},
+                "required":["index","name"],"additionalProperties":false}),
+            true,
+        ),
+        (
             "fetch",
-            "Verify 1 to 64 distinct code citations from search against the same index and return indexed text in request order.",
+            "Verify 1 to 64 distinct span citations from search or file citations from identifier in request order. Use one kind per batch.",
             json!({
                 "type":"object",
                 "properties":{
@@ -199,9 +213,16 @@ impl ServerHandler for McpServer {
                         },
                     )
                 }
+                "identifier" => {
+                    let IdentifierRequest { index, name } = serde_json::from_value(args).map_err(|_| {
+                        DslError::invalid("invalid identifier request", "pass index and name")
+                    })?;
+                    let data = crate::identifier::search(&engine, &index, &name, Some(cancel_worker))?;
+                    Ok((data.to_string(), data))
+                }
                 "fetch" => {
                     let request = serde_json::from_value(args).map_err(|_| {
-                        DslError::invalid("invalid fetch request", "pass index and citations from search")
+                        DslError::invalid("invalid fetch request", "pass index and citations from search or identifier")
                     })?;
                     let data = crate::evidence::fetch(&engine, request, Some(cancel_worker))?;
                     Ok((data.to_string(), data))

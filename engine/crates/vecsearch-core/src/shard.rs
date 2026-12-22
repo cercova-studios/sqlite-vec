@@ -2672,6 +2672,24 @@ impl ShardTransport for LocalShard {
 }
 
 impl LocalShard {
+    pub(crate) fn visit_sources(
+        &self,
+        mut visitor: impl FnMut(String, String) -> Result<(), DslError>,
+    ) -> Result<(), DslError> {
+        let conn = self.reader.lock().expect("reader lock");
+        let mut stmt = conn
+            .prepare("SELECT doc_id, json(_source) FROM _docs WHERE deleted=0")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            let (id, source) = row.map_err(map_sqlite_err)?;
+            visitor(id, source)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn replace_documents(
         &self,
         expected: &CreateIndexRequest,

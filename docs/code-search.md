@@ -38,6 +38,33 @@ contents. A full citation identifies its index, document, path,
 revision, file and span hashes, zero-based half-open byte range and one-based
 inclusive lines. Long lines can cross spans.
 
+## Find an exact identifier
+
+Use the same data directory to find every matching line in the index.
+
+```sh
+"$vec" --data-dir "$data" identifier code build_tools > "$data/files.json"
+jq '.occurrences, .files' "$data/files.json"
+jq '[.files[].citation]' "$data/files.json" | "$vec" --data-dir "$data" fetch code -
+```
+
+In MCP, pass `index` and `name` to `identifier`. Each file has one
+`citation` with its path and check, shared by all its numbered lines.
+Pass 1 to 64 distinct file citations to `fetch` to read the complete
+indexed files in request order. Keep span citations in separate batches.
+A missing file or a changed revision or digest rejects the entire file batch.
+
+Names start with an underscore or Unicode XID_Start character. The remaining
+characters follow XID_Continue. Matching is case-sensitive and includes
+comments and strings. Each line appears once even if it contains several
+occurrences. The count includes every occurrence. Files sort by path and
+lines by number. An absent name returns an empty `files` array.
+
+Both operations scan and verify the whole indexed snapshot in memory.
+Use a dedicated code index. Search rejects more than 65,536 matching
+lines without returning a partial result. Check the import receipt for
+skipped files before treating the result as exhaustive for the folder.
+
 ## Read results safely
 
 - Check `coverage.complete`. It refers to matching indexed documents. It says
@@ -45,7 +72,7 @@ inclusive lines. Long lines can cross spans.
   `truncated` means the result window omitted known hits. An approximate,
   multi-shard or compound search can have both flags false. A total with
   relation `gte` is a lower bound.
-- Pass 1 to 64 distinct citations from the same index to `fetch`. It returns
+- Pass 1 to 64 distinct span citations from the same index to `fetch`. It returns
   rows in request order and reports absent IDs in `coverage.missing_ids`.
   A stale citation rejects the whole batch. Search again to obtain current
   citations. Use `get` only when an unchecked document lookup is sufficient.

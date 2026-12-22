@@ -1,5 +1,6 @@
 mod config;
 mod evidence;
+mod identifier;
 mod ingest;
 mod http_api;
 mod mcp;
@@ -27,7 +28,8 @@ commands:
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
-  fetch <index> [citations-json|-]      Verify and read 1 to 64 search citations
+  identifier <index> <name>            Find exact code identifiers with file citations
+  fetch <index> [citations-json|-]      Verify and read 1 to 64 span or file citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
   export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
@@ -654,6 +656,12 @@ async fn run() -> Result<i32, DslError> {
         "get" => cmd_get(&engine, args),
         "ingest-code" => {
             println!("{}", ingest::ingest(&engine, &args.collect::<Vec<_>>())?);
+            Ok(0)
+        }
+        "identifier" => {
+            let [index, name]: [String; 2] = args.collect::<Vec<_>>().try_into()
+                .map_err(|_| DslError::invalid("invalid identifier arguments", "use identifier INDEX NAME"))?;
+            println!("{}", identifier::search(&engine, &index, &name, None)?);
             Ok(0)
         }
         "fetch" => cmd_fetch(&engine, args),

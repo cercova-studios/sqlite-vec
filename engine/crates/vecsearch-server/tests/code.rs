@@ -237,3 +237,67 @@ fn compact_lines_exclude_unrelated_text_and_fetch_checked_context() {
     assert!(String::from_utf8_lossy(&failed.stderr).contains("stale"));
     assert!(failed.stdout.is_empty());
 }
+
+#[test]
+fn identifier_checks_whole_files_across_span_boundaries() {
+    let fixture = fixture();
+    let dir = fixture.path();
+    let source = format!(
+        "{}Needle Needle\r\nneedle _Needle Needle_ Needle1 éNeedle Needleλ\n{}",
+        " ".repeat(4094),
+        format!("Needle {}\n", " ".repeat(3700)).repeat(7)
+    );
+    let refresh = || {
+        git(dir, &["commit", "-qam", "refresh"]);
+        run(
+            dir,
+            &[
+                "ingest-code",
+                "code",
+                dir.join("src").to_str().unwrap(),
+                "--replace",
+            ],
+        )
+    };
+    std::fs::write(dir.join("src/a.rs"), &source).unwrap();
+    refresh();
+    let result = run(dir, &["identifier", "code", "Needle"]);
+    assert_eq!(result["coverage"]["complete"], true);
+    assert_eq!(result["occurrences"], 9);
+    assert_eq!(result["files"].as_array().unwrap().len(), 1);
+    let file = &result["files"][0];
+    assert_eq!(file["lines"].as_array().unwrap().len(), 8);
+    assert_eq!(file["lines"][0], json!([1, source.lines().next().unwrap()]));
+    assert_eq!(file["lines"][7][0], 9);
+    let raw = json!([file["citation"]]).to_string();
+    let mut forged = file["citation"].clone();
+    forged["path"] = json!("src/b.rs");
+    for batch in [
+        json!([file["citation"], forged]),
+        json!([file["citation"], file["citation"]]),
+        json!([
+            file["citation"],
+            run(dir, &["search", "code", "{}"])["citations"][0]
+        ]),
+    ] {
+        let bad = cli(dir, &["fetch", "code", &batch.to_string()]);
+        assert!(!bad.status.success() && bad.stdout.is_empty());
+    }
+    let fetch = || cli(dir, &["fetch", "code", &raw]);
+    std::fs::write(dir.join("src/a.rs"), "changed").unwrap();
+    assert_eq!(
+        run(dir, &["fetch", "code", &raw])["rows"][0]["body"],
+        source
+    );
+    refresh();
+    let stale = fetch();
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale"));
+    assert_eq!(
+        run(dir, &["identifier", "code", "Needle"])["files"],
+        json!([])
+    );
+    for name in ["", "1abc", "a.b", "foo bar"] {
+        assert!(!cli(dir, &["identifier", "code", name]).status.success());
+    }
+}

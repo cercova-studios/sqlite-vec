@@ -28,7 +28,7 @@ pub struct Citation {
     pub line_end: usize,
 }
 
-fn stale() -> DslError {
+pub(crate) fn stale() -> DslError {
     DslError::Conflict {
         reason: "stale or invalid code citation".into(),
         hint: "search the current index again".into(),
@@ -68,7 +68,7 @@ impl Locator {
     }
 }
 
-fn checked(hit: &Hit) -> Result<(Citation, &str), DslError> {
+pub(crate) fn checked(hit: &Hit) -> Result<(Citation, &str), DslError> {
     let doc = hit.source.as_ref().ok_or_else(stale)?;
     let span: Citation = serde_json::from_value(doc["code_span"].clone()).map_err(|_| stale())?;
     let body = doc["body"].as_str().ok_or_else(stale)?;
@@ -210,7 +210,14 @@ pub fn search(
 #[serde(deny_unknown_fields)]
 pub struct Fetch {
     pub index: String,
-    pub citations: Vec<Locator>,
+    pub citations: Batch,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum Batch {
+    Spans(Vec<Locator>),
+    Files(Vec<crate::identifier::FileCitation>),
 }
 
 pub fn fetch(
@@ -219,6 +226,10 @@ pub fn fetch(
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Value, DslError> {
     let Fetch { index, citations } = request;
+    let citations = match citations {
+        Batch::Files(files) => return crate::identifier::fetch(engine, &index, files, cancel),
+        Batch::Spans(spans) => spans,
+    };
     let mut ids = HashSet::new();
     if !(1..=64).contains(&citations.len())
         || citations

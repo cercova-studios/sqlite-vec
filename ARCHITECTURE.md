@@ -185,7 +185,7 @@ page. Active experiments keep their scratch inputs outside tracked source direct
 
 ## Engine MCP tools
 
-`vecsearch mcp` exposes only `indices`, `search`, `fetch` and `get`. For a trusted client,
+`vecsearch mcp` exposes only `indices`, `search`, `identifier`, `fetch` and `get`. For a trusted client,
 start `vecsearch mcp --allow-writes` to also enable `create_index`, `bulk`,
 `undo` and `optimize`. The flag applies to the whole server process.
 `engine/crates/vecsearch-server/src/mcp.rs` checks each call against the same
@@ -212,7 +212,7 @@ use the same derived-index maintenance, Session capture and receipt as bulk.
 Index creation is separate. A failed initial load can leave an empty index.
 
 `vecsearch-server/src/evidence.rs` checks each citation against the indexed
-document and recomputes the span digest. One terms query reads the batch in
+document and recomputes the span digest. One terms query reads a span batch in
 one snapshot. A changed citation fails the batch before delivery. Missing
 documents produce incomplete coverage. The host trusts the importer and index
 writers for file identity. Fetch never opens paths supplied by the client.
@@ -223,6 +223,15 @@ citations bind the index and document ID to the SHA-256 digest of the full
 serialized citation. Fetch recomputes the digest from the current span and
 returns the full citation with its bytes. The digest detects changes and
 does not authenticate writers. Detailed searches still return full citations.
+
+`vecsearch-server/src/identifier.rs` uses `Engine::visit_sources` to read
+all live documents in one local SQLite statement. The visitor holds the
+reader lock. It collects the bounded code snapshot, then releases the lock
+before file assembly and matching. The server checks span continuity, a
+common revision and each file digest. Exact identifier search and file
+fetch both use this path. The file check is SHA-256 over the compact JSON
+array of index, path, revision and file SHA-256. Missing or changed files
+reject the entire file batch.
 
 Single-shard top-level lexical queries probe one extra candidate. When it
 exists, `hits.total.relation` is `gte` and the count is a lower bound. The

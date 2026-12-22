@@ -23,6 +23,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10"
 tokio = { workspace = true }
+unicode-ident = "1"
 vecsearch-core = { path = "../vecsearch-core" }
 vecsearch-dsl = { path = "../vecsearch-dsl" }
 
