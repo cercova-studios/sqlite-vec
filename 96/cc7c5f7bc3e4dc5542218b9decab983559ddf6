@@ -1,0 +1,39 @@
+engine/crates/vecsearch-server/src/main.rs
+  s_b3473f6d0956b6::t_ee711290a3d200 8,33
+engine/crates/vecsearch-server/Cargo.toml
+  s_b3473f6d0956b6::t_ee711290a3d200 26-27
+engine/crates/vecsearch-server/src/mcp.rs
+  s_b3473f6d0956b6::t_ee711290a3d200 43,45
+ARCHITECTURE.md
+  s_b3473f6d0956b6::t_bf9d40f417eb02 248-254
+engine/crates/vecsearch-server/src/identifier.rs
+  s_b3473f6d0956b6::t_1147df7cfe8e8c 176-178,230,232,234-236,315-316,347,360-388,390,402,408-416,422,427-428
+  s_b3473f6d0956b6::t_eb63510d82bf66 2,126,164,170,190,233,237,327-330,396,421
+  s_b3473f6d0956b6::t_8c42f82b0eb103 389,391-395,417-420,429-430,432,434,436,447
+docs/code-search.md
+  s_b3473f6d0956b6::t_bf9d40f417eb02 63-86
+engine/Cargo.lock
+  s_b3473f6d0956b6::t_054469f741ecc1 1013-1018,1256-1285,1382-1383
+engine/crates/vecsearch-server/src/python_sites.rs
+  s_b3473f6d0956b6::t_22c433cf39c125 1-88
+engine/crates/vecsearch-server/tests/code.rs
+  s_b3473f6d0956b6::t_744b28b0313c9e 566-653
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_b3473f6d0956b6::t_0293a6c7ee4d38 244-287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "96cc7c5f7bc3e4dc5542218b9decab983559ddf6",
+  "prompts": {},
+  "sessions": {
+    "s_b3473f6d0956b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
