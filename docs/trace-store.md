@@ -413,6 +413,11 @@ bytes. The returned JSON has no newline. This direct path starts at the
 pinned request and ends at the delivered citations. Wrapping an additional
 MCP exchange between those endpoints consumes a separate transfer.
 
+Use `cite --exact-ids` or `WindowReader::cite_exact` to require every
+observation ID in source order, including siblings on the same line.
+This mode checks the window at 16,384 bytes internally. Only the compact
+request, framing and final JSON count against the transfer budget.
+
 ### Deliver checked citations through MCP
 
 Use `trace_cite` on a trusted, dedicated stdio connection when you already
@@ -449,6 +454,34 @@ and the response envelope for the negotiated protocol. Longer request IDs,
 whitespace and per-request metadata can prevent delivery at 1 KiB.
 Increase the budget explicitly when needed. The client must check the
 actual total even when the server accepts a request.
+
+#### Keep the exact JSON with a local store
+
+If the host already has read access to the same pinned database, it can
+choose one route before sending anything. Configure the executable,
+database and scope in trusted host code. Never take them from tool input.
+
+```python
+body, route, spent = client.cite_or_direct(
+    outer_json_bytes, store="./trace-store", db="db", scope="study"
+)
+```
+
+Use a dedicated connection and the same compact request as v1. The
+reference client estimates a conservative maximum using the actual MCP
+request, up to four records and the widest fields for every requested ID.
+It can choose direct delivery even when a smaller actual reply would fit.
+The error allowance assumes a trusted endpoint with errors of at most 512
+bytes. Startup and discovery are separate.
+
+- `mcp` counts the outer request, both framed messages and the final JSON.
+- `direct` sends no MCP message. The native CLI reads the original request
+  at EOF and returns the final JSON. The charge includes argv terminators
+  and the output newline. Keep paths short and count any additional
+  forwarding separately.
+
+Both routes return the same citation fields. An error ends the attempt.
+Use `client.cite` when MCP is mandatory or you need the extra window fields.
 
 #### Packed client frames (v2)
 
