@@ -40,7 +40,7 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
         ),
         (
             "identifier",
-            "Find a case-sensitive identifier. Set limit for bounded pages. Follow coverage.next_cursor until has_more is false. Pass files to fetch to verify lines.",
+            "Find a case-sensitive identifier. Set limit to 256 for a bounded page with verified citations and lines. Follow coverage.next_cursor until has_more is false. Fetch can recheck a page later.",
             json!({"type":"object","properties":{"index":{"type":"string"},"name":{"type":"string"},
                 "limit":{"type":"integer","minimum":1,"maximum":256},"cursor":{"type":"string"}},
                 "required":["index","name"],"additionalProperties":false}),

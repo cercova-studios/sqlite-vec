@@ -415,6 +415,10 @@ fn byte_budget_and_line_limits_never_silently_drop_matches() {
         ],
     );
     let page = run(d, &["identifier", "code", "word", "--limit", "256"]);
+    assert_eq!(
+        page["verification"],
+        json!({"verified_files":1,"verified_lines":1})
+    );
     assert_eq!(page["occurrences"], 1);
     let fetch = |files: &serde_json::Value| cli(d, &["fetch", "code", &files.to_string()]);
     assert!(fetch(&page["files"]).status.success());
@@ -435,6 +439,34 @@ fn byte_budget_and_line_limits_never_silently_drop_matches() {
         ],
     );
     assert_eq!(next["occurrences"], 256);
+    assert_eq!(
+        next["verification"],
+        json!({"verified_files":1,"verified_lines":256})
+    );
+    let end = run(
+        d,
+        &[
+            "identifier",
+            "code",
+            "word",
+            "--limit",
+            "256",
+            "--cursor",
+            next["coverage"]["next_cursor"].as_str().unwrap(),
+        ],
+    );
+    assert_eq!(end["coverage"]["has_more"], false);
+    assert_eq!(
+        end["verification"],
+        json!({"verified_files":1,"verified_lines":1})
+    );
+    assert_eq!(end["files"][0]["lines"], json!([[258, "word"]]));
+    let absent = run(d, &["identifier", "code", "absent", "--limit", "256"]);
+    assert_eq!(
+        absent["verification"],
+        json!({"verified_files":0,"verified_lines":0})
+    );
+    assert_eq!(absent["coverage"]["complete"], true);
     assert_eq!(next["coverage"]["has_more"], true);
     let mut too_many = next["files"].clone();
     too_many[0]["lines"]

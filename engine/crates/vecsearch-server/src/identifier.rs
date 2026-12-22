@@ -296,10 +296,14 @@ pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value
         return Err(stale());
     }
     let next = more.then(|| page_cursor(&identity, offset + returned));
-    Ok(
-        json!({"files":files,"occurrences":occurrences,"coverage":{"complete":offset==0 && !more,
-        "truncated":more,"has_more":more,"next_cursor":next}}),
-    )
+    let mut response = json!({"occurrences":occurrences,"coverage":{"complete":offset==0 && !more,
+        "truncated":more,"has_more":more,"next_cursor":next}});
+    if limit.is_some() {
+        // Verify the actual page against the same snapshot, before delivery.
+        response["verification"] = check_lines(&index, source, &files)?;
+    }
+    response["files"] = json!(files);
+    Ok(response)
 }
 
 pub fn verify(
@@ -324,8 +328,16 @@ pub fn verify(
             "pass one bounded identifier page with at least one line",
         ));
     }
-    let mut files = snapshot(engine, index, &cancel)?;
-    for excerpt in &excerpts {
+    check_lines(index, snapshot(engine, index, &cancel)?, &excerpts)
+}
+
+fn check_lines(
+    index: &str,
+    mut files: BTreeMap<String, File>,
+    excerpts: &[Excerpt],
+) -> Result<Value, DslError> {
+    let mut lines = 0;
+    for excerpt in excerpts {
         let FileCitation { path, check } = &excerpt.citation;
         let file = files.remove(path).ok_or_else(stale)?;
         if file.check(index, path) != *check {
@@ -336,6 +348,7 @@ pub fn verify(
             if actual.find(|(i, _)| i + 1 == *number).map(|(_, s)| s) != Some(text.as_str()) {
                 return Err(stale());
             }
+            lines += 1;
         }
     }
     Ok(json!({"verified_files":excerpts.len(),"verified_lines":lines}))

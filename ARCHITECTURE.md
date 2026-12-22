@@ -235,8 +235,10 @@ reject the entire file batch.
 
 For bounded identifier pages the cursor binds the line offset to the query
 and the ordered file checks. A refreshed snapshot invalidates the cursor.
-Each request still scans the bounded index. Passing the files and lines
-to `fetch` checks the whole batch against one snapshot and returns counts.
+Each request still scans the bounded index. Before returning a bounded page,
+`identifier` checks each file citation and numbered line against the same
+assembled snapshot and reports verified counts. Passing the files and lines
+to `fetch` runs the same check against a new snapshot.
 The limits apply to cited text, line count and file count. They do not
 cap the encoded JSON size or the cost of scanning the index.
 

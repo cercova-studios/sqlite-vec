@@ -29,7 +29,7 @@ commands:
   get <index> <id>                     Fetch full document by _id
   search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
-  identifier <index> <name> [--limit N] [--cursor TOKEN]  Find cited lines
+  identifier <index> <name> [--limit N] [--cursor TOKEN]  Use --limit 256 for verified pages
   fetch <index> [citations-json|-]      Verify and read 1 to 64 span or file citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)

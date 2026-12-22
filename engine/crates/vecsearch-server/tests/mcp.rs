@@ -150,6 +150,10 @@ fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
             json!({"name":"fetch","arguments":{"index":"code","citations":page["files"]}}),
         );
         assert_eq!(
+            page["verification"],
+            verified["result"]["structuredContent"]
+        );
+        assert_eq!(
             verified["result"]["structuredContent"],
             json!({"verified_files":1,"verified_lines":1})
         );

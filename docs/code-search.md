@@ -60,29 +60,32 @@ comments and strings. Each line appears once even if it contains several
 occurrences. The count includes every occurrence. Files sort by path and
 lines by number. An absent name returns an empty `files` array.
 
-### Verify a page without returning file bodies
+### Retrieve and verify a page in one request
 
 ```sh
-"$vec" --data-dir "$data" identifier code build_tools --limit 32 > "$data/page.json"
-jq '.coverage' "$data/page.json"
-if jq -e '.files | length > 0' "$data/page.json" >/dev/null; then
-  jq '.files' "$data/page.json" | "$vec" --data-dir "$data" fetch code -
-fi
+"$vec" --data-dir "$data" identifier code build_tools --limit 256 > "$data/page.json"
+jq '.verification, .coverage, .files' "$data/page.json"
 ```
 
 When `coverage.has_more` is true, repeat the identifier request with
 `--cursor TOKEN` using `coverage.next_cursor`. Keep the name and limit
 unchanged. Stop at false. Restart from the beginning after a stale cursor.
-In MCP, set `limit` and `cursor` on `identifier` and pass the page's entire
-`files` array as `citations` to `fetch`. The occurrence count is per page.
+In MCP, set `limit` on `identifier` and add `cursor` for subsequent pages.
+Each bounded response includes `verification.verified_files` and
+`verification.verified_lines`. Both counts are zero for an empty result.
+The counts and occurrences refer to the current page.
 
 Choose a limit from 1 to 256 lines. Each bounded page contains at most
 64 files and 65,536 UTF-8 bytes of line text. Metadata and JSON escaping add bytes.
 A single oversized matching line causes an error when it reaches the front
-of a page. Use unpaged search for that case. Verification checks the file
-citations and ordered line numbers and text in one snapshot. It returns
-`verified_files` and `verified_lines` or rejects the whole batch. It does
-not prove that the caller supplied every matching line.
+of a page. Use unpaged search for that case. Unpaged responses omit the
+verification receipt. Bounded search rechecks the file citations, ordered
+line numbers and text against the same indexed snapshot before returning
+any results. A mismatch rejects the whole page.
+
+To check freshness later, pass a nonempty page's entire `files` array as
+`citations` to `fetch`. This separate request checks the current index.
+It cannot establish whether the caller supplied every matching line.
 
 Both operations scan and verify the whole indexed snapshot in memory.
 Use a dedicated code index. Search rejects more than 65,536 matching
