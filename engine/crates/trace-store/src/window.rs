@@ -4,6 +4,8 @@ use crate::{Error, Result, agent};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
+pub(crate) mod investigate;
+
 fn invalid() -> Error {
     Error::new(
         "invalid_evidence",

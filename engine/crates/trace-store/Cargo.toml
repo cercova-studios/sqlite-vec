@@ -6,6 +6,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64 = "0.22"
+evidence-ledger = { path = "../evidence-ledger" }
 # Same bundled SQLite as the engine, without its session extension.
 rusqlite = { version = "=0.40.2", features = ["bundled", "hooks", "limits", "fallible_uint"] }
 serde.workspace = true

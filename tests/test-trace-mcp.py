@@ -1,5 +1,6 @@
 """Drive the trace MCP server over stdio. MCP_SCHEMA enables independent JSON Schema validation."""
 
+import base64
 import hashlib
 import html
 from io import BytesIO
@@ -96,6 +97,25 @@ class Peer:
         if SCHEMA and name in self.schemas:
             Draft202012Validator(self.schemas[name]).validate(data)
         return result
+
+
+def expand_finding(item, previous=None):
+    run, anchor, harness, exit_code, parent, tool, records, hashes = item["f1"]
+    digests = base64.urlsafe_b64decode(hashes+"="*(-len(hashes)%4))
+    if previous and previous["run"] == run:
+        digests = bytes.fromhex(previous["journal_sha256"]) + digests
+    if len(digests) != 32 * (len(records)+1):
+        raise ValueError("Wrong digest count")
+    kinds = ["call", "result", "command", "command_completion", "mcp_completion"]
+    citations = []
+    for i, (line, offset, size, *events) in enumerate(records, 1):
+        digest = digests[32*i:32*i+32].hex()
+        for event, kind in zip(events[::2], events[1::2], strict=True):
+            citations.append([event, kinds[kind], line, offset, size, digest])
+    kind, = [row[1] for row in citations if row[0] == anchor]
+    return dict(run=run, anchor=anchor, harness=["codex", "claude-code"][harness],
+                kind=kind, exit_code=exit_code, parent_status=["unknown", "ok", "error"][parent],
+                tool=tool, journal_sha256=digests[:32].hex(), citations=citations)
 
 
 @contextmanager
@@ -517,6 +537,230 @@ class Stdio(unittest.TestCase):
             self.assertEqual(p.call("trace_window", **warm)["structuredContent"]["error"],
                              "stale_snapshot")
 
+    def test_discover_failures(self):
+        db = self.root / "agents.db"
+        args = ["--db", db, "--scope", "demo"]
+        demo = ROOT / "examples/traces"
+        for harness, name in [("codex", "child"), ("claude-code", "claude")]:
+            subprocess.check_output([STORE, "ingest", *args, "--format", harness, demo / (name + ".ndjson")])
+        cli = [STORE, "investigate", *args, "--budget", "1024"]
+        page = json.loads(subprocess.check_output(cli))
+        self.assertLessEqual(len(json.dumps(page, separators=(",", ":")).encode()), 1024)
+        self.assertEqual(page["coverage"], "budget")
+        self.assertEqual(page["findings"][0]["kind"], "command_completion")
+        self.assertEqual(len(page["findings"][0]["citations"]), 4)
+        self.assertEqual(page["findings"][0]["parent_status"], "unknown")
+        pin, cursor = page["source_sha256"], page["next_cursor"]
+        tail = json.loads(subprocess.check_output([*cli, "--snapshot", pin, "--cursor", cursor]))
+        self.assertEqual(tail["coverage"], "complete")
+        self.assertIsNone(tail["next_cursor"])
+        self.assertEqual(tail["findings"][0]["kind"], "result")
+        self.assertNotIn("private-demo", json.dumps(tail))
+        full = subprocess.check_output([*cli[:-1], "4096"])
+        exact = len(full.rstrip(b"\n"))
+        self.assertEqual(json.loads(full)["findings"], page["findings"] + tail["findings"])
+        compact_cli = [*cli, "--snapshot", pin, "--compact", "--total-budget", "1024"]
+        raw = subprocess.check_output(compact_cli)
+        small = json.loads(raw)
+        self.assertEqual(small["spent"], len(raw) + sum(len(os.fsencode(x))+1 for x in compact_cli))
+        self.assertLessEqual(small["spent"], 1024)
+        self.assertEqual(expand_finding(small["findings"][0]), page["findings"][0])
+        packed = json.loads(subprocess.check_output([*cli, "--compact"]))
+        self.assertEqual([expand_finding(f) for f in packed["findings"]], json.loads(full)["findings"])
+        self.assertEqual(subprocess.check_output([*cli[:-1], str(exact)]), full)
+        self.assertEqual(json.loads(subprocess.check_output([*cli[:-1], str(exact-1)])), page)
+        for modern in (True, False):
+            with server([ENGINE / "trace-mcp", db, "demo"], modern) as p:
+                p.schemas = {t["name"]: t["outputSchema"] for t in p.rpc("tools/list")["tools"]}
+                def read(**kw):
+                    return p.call("trace_investigate", budget=1024, **kw)["structuredContent"]
+                self.assertEqual(read(), page)
+                self.assertEqual(read(snapshot=pin, cursor=cursor), tail)
+                self.assertEqual(read(snapshot="0"*64)["error"], "stale_snapshot")
+                self.assertEqual(read(snapshot=pin, cursor=cursor+"0")["error"], "invalid_cursor")
+                self.assertIn("error", read(cursor=cursor))
+                self.assertEqual(read(limit=1)["coverage"], "limit")
+                self.assertEqual(read(snapshot=pin, compact=True, cursor=cursor)["error"], "invalid_cursor")
+                args = dict(snapshot=pin, compact=True, budget=1024, total_budget=1024)
+                params = dict(name="trace_investigate", arguments=args)
+                if modern:
+                    params["_meta"] = META
+                tx = json.dumps(dict(jsonrpc="2.0", id=97, method="tools/call", params=params),
+                                separators=(",", ":"))+"\n"
+                p.proc.stdin.write(tx)
+                p.proc.stdin.flush()
+                rx = p.lines.get(timeout=5)
+                result = json.loads(rx)["result"]["structuredContent"]
+                self.assertEqual(result["spent"], len(tx.encode())+len(rx.encode()))
+                self.assertLessEqual(result["spent"], 1024)
+                self.assertEqual(expand_finding(result["findings"][0]), page["findings"][0])
+                self.assertEqual(result["recovery"], "unknown")
+                self.assertIsNone(result["next_cursor"])
+        with sqlite3.connect(db) as con:
+            con.execute("UPDATE nested_calls SET receipt_id=parent_id")
+        failed = subprocess.run(cli, capture_output=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["error"], "invalid_evidence")
+        denied = subprocess.run(compact_cli, capture_output=True)
+        self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
+
+    def test_investigate_latest_command_and_empty_scope(self):
+        db = self.root / "commands.db"
+        base = ["--db", db, "--scope", "demo"]
+        source = self.root / "commands.ndjson"
+        source.write_bytes((ROOT / "examples/traces/codex.ndjson").read_bytes())
+        def ingest():
+            subprocess.check_output([STORE, "ingest", source, "--format", "codex", *base])
+        def read(*args):
+            return json.loads(subprocess.check_output([STORE, "investigate", "--budget", "4096", *base, *args]))
+        ingest()
+        # A nonzero receipt and a missing result alone establish no failure.
+        first = read()
+        self.assertEqual((first["coverage"], first["findings"]), ("complete", []))
+        def append(status):
+            item = dict(type="CommandExecution", id="x", status=status)
+            with source.open("a") as out:
+                print(json.dumps(dict(type="event_msg", payload=dict(type="item_completed", item=item))), file=out)
+            ingest()
+        append("failed")
+        page = read()
+        finding, = page["findings"]
+        self.assertEqual((finding["parent_status"], len(finding["citations"])), ("unknown", 1))
+        append("completed")
+        self.assertEqual(read()["findings"], [])
+        with server([ENGINE / "trace-mcp", db, "demo"]) as p:
+            def check(**args):
+                return p.call("trace_investigate", **args)["structuredContent"]
+            self.assertEqual(check(budget=1024, snapshot=page["source_sha256"])["error"], "stale_snapshot")
+            for args in (dict(budget=1023), dict(budget=16385), dict(budget=4096, limit=0), dict(budget=4096, limit=33)):
+                self.assertIn("error", check(**args))
+
+    def test_repeat_groups_and_metered_continuation(self):
+        db = self.root / "groups.db"
+        src = self.root / "journal"
+        manifest = self.root / "manifest"
+        manifest.write_text(json.dumps([[1, str(src)]]))
+        rows = [dict(type="session_meta", payload=dict(id="session"))]
+        def add(command, text=None):
+            i = len(rows)
+            item = dict(type="CommandExecution", id=str(i), source="tool", cwd="file:///private",
+                        command=[command, "file"], status="failed" if text is None else "completed",
+                        exit_code=int(text is None), aggregated_output=text or "",
+                        parsed_cmd=[dict(type="read", path="/private/file")])
+            rows.append(dict(type="event_msg", payload=dict(thread_id="session", type="item_completed",
+                        started_at_ms=2*i, completed_at_ms=2*i+1, item=item)))
+        add("check")
+        for text in ["secret-A", "secret-A", "secret-B"]:
+            add("cat", text)
+            add("check")
+        add("second")
+        add("second")
+        src.write_text("".join(json.dumps(row)+"\n" for row in rows))
+        base = ["--db", db, "--scope", "demo"]
+        subprocess.check_output([STORE, "ingest", src, "--format", "codex", *base])
+        plain = [STORE, "investigate", *base, "--budget", "4096"]
+        expected = json.loads(subprocess.check_output(plain))["findings"]
+        grouped_page = json.loads(subprocess.check_output([*plain, "--compact"]))
+        restored = []
+        for item in grouped_page["findings"]:
+            restored.append(expand_finding(item, restored[-1] if restored else None))
+        self.assertGreater(len(restored), 1)
+        self.assertEqual(restored, expected)
+        single = [*plain, "--compact", "--limit", "1"]
+        first = json.loads(subprocess.check_output(single))
+        second = json.loads(subprocess.check_output([
+            *single, "--snapshot", first["source_sha256"], "--cursor", first["next_cursor"]]))
+        self.assertEqual(expand_finding(second["findings"][0]), expected[1])
+        cli = [STORE, "investigate", *base, "--journals", manifest, "--budget", "4096", "--limit", "1"]
+        def run(*args):
+            cmd = [*cli, *args]
+            raw = subprocess.check_output(cmd)
+            return json.loads(raw), len(raw)+sum(len(os.fsencode(a))+1 for a in cmd)
+        page, cost = run("--total-budget", "4096")
+        self.assertEqual(page["spent"], cost)
+        pin, cursor = page["source_sha256"], page["next_cursor"]
+        group, = page["findings"]
+        self.assertEqual(group["failures"], 4)
+        self.assertEqual([r["comparison"] for a in group["attempts"] for r in a["reads"]],
+                         ["first_observed", "repeated", "changed"])
+        self.assertNotIn("secret", json.dumps(page))
+        packed, used = run("--compact", "--total-budget", "4096")
+        self.assertEqual(packed["spent"], used)
+        self.assertEqual(packed["g1"], [page["observed"][k] for k in
+                         ("sessions", "failures", "without_verified_repeat", "groups")])
+        def line(loc):
+            return loc[0] if loc else None
+        attempts = [[line(a["request"]), line(a["failure"]), line(a["next"]),
+                     a["status"], a["target"],
+                     [[line(r["request"]), line(r["result"]), r["comparison"],
+                       line(r["prior"]), r["target"]] for r in a["reads"]]]
+                    for a in group["attempts"]]
+        self.assertEqual(packed["findings"], [dict(g=[group["run"], group["harness"],
+                         group["journal_sha256"], attempts])])
+        self.assertLess(used, cost)
+        cont = ["--snapshot", pin, "--cursor", cursor]
+        last, extra = run("--total-budget", "4096", *cont)
+        self.assertEqual(last["spent"], cost+extra)
+        self.assertEqual(last["findings"][0]["failures"], 2)
+        self.assertEqual(last["coverage"], "complete")
+        self.assertEqual(last["observed"], dict(sessions=1, failures=6, without_verified_repeat=2, groups=2))
+        # Compare a terminal single-page exchange at its exact serialized
+        # cost and one byte below, including the length of the CLI arguments.
+        cli[-1] = "2"
+        full, exact = run("--total-budget", "4096")
+        self.assertEqual(full["coverage"], "complete")
+        self.assertEqual(full["spent"], exact)
+        self.assertEqual(run("--total-budget", str(exact))[0], full)
+        partial, used = run("--total-budget", str(exact-1))
+        self.assertEqual(partial["coverage"], "budget")
+        self.assertEqual(partial["spent"], used)
+        self.assertLess(used, exact)
+        self.assertIsNone(partial["next_cursor"])
+        cli[-1] = "1"
+        for options in [[], ["--total-budget", "8192"], ["--compact", "--total-budget", "4096"]]:
+            self.assertEqual(subprocess.run([*cli, *options, *cont], capture_output=True).returncode, 1)
+        for modern in [True, False]:
+            with server([ENGINE/"trace-mcp", db, "demo", "--journals", manifest], modern) as p:
+                def exchange(i, **args):
+                    params = dict(name="trace_investigate", arguments=dict(
+                        budget=4096, group_repeats=True, limit=1, **args))
+                    if modern:
+                        params["_meta"] = META
+                    frame = json.dumps(dict(jsonrpc="2.0", id=i, method="tools/call", params=params))+"   \n"
+                    p.proc.stdin.write(frame)
+                    p.proc.stdin.flush()
+                    reply = p.lines.get(timeout=5)
+                    return json.loads(reply), len(frame.encode())+len(reply.encode())
+                msg, used = exchange(10, total_budget=4096)
+                item = msg["result"]["structuredContent"]
+                self.assertEqual(item["spent"], used)
+                self.assertEqual(item["findings"], [group])
+                msg, extra = exchange(11, total_budget=4096, snapshot=pin, cursor=item["next_cursor"])
+                self.assertEqual(msg["result"]["structuredContent"]["spent"], used+extra)
+                msg, used = exchange(12, total_budget=1024)
+                short = msg["result"]["structuredContent"]
+                self.assertEqual((short["findings"], short["coverage"], short["spent"]), ([], "budget", used))
+                self.assertLessEqual(used, 1024)
+                self.assertIn("error", exchange(13, total_budget=4096, _frame=0)[0])
+                self.assertIn("error", exchange(14, journals=str(src))[0])
+                msg, used = exchange(15, compact=True, total_budget=4096)
+                result = msg["result"]["structuredContent"]
+                self.assertEqual(result["spent"], used)
+                self.assertEqual(result["findings"], packed["findings"])
+                self.assertIn("error", exchange(16, compact=1)[0])
+                msg, used = exchange(17, compact=True, total_budget=1024)
+                result = msg["result"]["structuredContent"]
+                self.assertEqual(result["spent"], used)
+                self.assertLessEqual(used, 1024)
+                self.assertIsNone(result["next_cursor"])
+                self.assertEqual(result["findings"], packed["findings"][:len(result["findings"])])
+        with src.open("ab") as out:
+            out.write(b"unfinished tail")
+        self.assertEqual(run("--total-budget", "4096")[0], page)
+        src.write_bytes(src.read_bytes().replace(b"secret-A", b"secret-Z"))
+        result = subprocess.run(cli, capture_output=True)
+        self.assertEqual(json.loads(result.stdout)["error"], "stale_snapshot")
+
     def test_trace(self):
         self.check_server(self.trace, "trace_describe", {})
         with server(self.trace) as p:
@@ -526,7 +770,7 @@ class Stdio(unittest.TestCase):
                 p.schemas[tool["name"]] = tool["outputSchema"]
             self.assertEqual(
                 set(p.schemas),
-                {"trace_describe", "trace_query", "trace_fetch", "trace_window", "trace_cite", "trace_report"},
+                {"trace_describe", "trace_query", "trace_fetch", "trace_window", "trace_cite", "trace_report", "trace_investigate"},
             )
             info = p.call("trace_describe")["structuredContent"]
             self.assertEqual((info["runs"], info["events"]), (2, 7))
@@ -539,9 +783,19 @@ class Stdio(unittest.TestCase):
             }
             page = p.call("trace_query", **args)["structuredContent"]
             self.assertEqual(page["rows"], [[10], [11]])
+            compact = p.rpc("tools/call", dict(name="trace_query", arguments=dict(args, compact=True)))
+            self.assertEqual(compact["structuredContent"], page)
+            self.assertEqual(compact["content"], [])
+            self.assertTrue(p.call("trace_query", **args, compact=False)["content"])
+            for invalid in [1, "true", None]:
+                self.assertEqual(p.rpc("tools/call", dict(name="trace_query",
+                    arguments=dict(args, compact=invalid)), fail=True)["code"], -32602)
             cursor = page["next_cursor"]
             export = p.call("trace_query", **args, html=True)["structuredContent"]
             self.assertEqual(export["next_cursor"], cursor)
+            packed = p.rpc("tools/call", dict(name="trace_query", arguments=dict(args, compact=True, html=True)))
+            self.assertEqual(packed["structuredContent"], export)
+            self.assertEqual(packed["content"], [])
             self.assertNotIn("rows", export)
             replay = json.loads(html.unescape(export["html"].split("<pre>")[1].split("</pre>")[0]))
             self.assertEqual(replay, args)

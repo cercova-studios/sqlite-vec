@@ -16,6 +16,7 @@ pub use query_report::query_report;
 pub mod checkpoint;
 mod citations;
 pub mod diagnostics;
+pub use window::investigate::Investigation;
 mod record_index;
 mod report;
 mod store;
@@ -45,6 +46,18 @@ use store::{check_scope, open};
 )]
 pub enum Request {
     Describe {},
+    #[serde(skip)]
+    Delivery {
+        host: Investigation,
+        budget: usize,
+        limit: Option<usize>,
+        cursor: Option<String>,
+    },
+    Investigate {
+        budget: usize,
+        limit: Option<usize>,
+        cursor: Option<String>,
+    },
     Window {
         run: i64,
         id: i64,
@@ -126,6 +139,26 @@ fn execute(
     let context = json!({"version":version,"scope":scope,"source_sha256":hash});
     let reporting = matches!(request, Request::Report { .. });
     let mut result = match request {
+        Request::Investigate {
+            budget,
+            limit,
+            cursor,
+        } => {
+            return Investigation::default().page(
+                db,
+                context,
+                pin,
+                budget,
+                limit.unwrap_or(32),
+                cursor,
+            );
+        }
+        Request::Delivery {
+            host,
+            budget,
+            limit,
+            cursor,
+        } => return host.page(db, context, pin, budget, limit.unwrap_or(32), cursor),
         Request::Window {
             run,
             id,
