@@ -1,0 +1,43 @@
+engine/crates/trace-store/Cargo.toml
+  s_ebe5ef68d37190::t_743279d67923d6 9
+docs/trace-store.md
+  s_ebe5ef68d37190::t_0e6754f02323e0 843-844,856-859,865-870,906-907
+engine/Cargo.toml
+  s_ebe5ef68d37190::t_743279d67923d6 4
+engine/crates/trace-store/src/window/investigate/page.rs
+  s_ebe5ef68d37190::t_62beba48fb28df 2,141-143,145-146
+engine/crates/trace-store/src/checkpoint.rs
+  s_ebe5ef68d37190::t_743279d67923d6 6,147-149,152-165,189-190,204-214,220,222,224,252,265-267,269-272,324-327,385-386,443,471-472,487,496-497
+  s_ebe5ef68d37190::t_e2032d576f1a89 191-192,195-203,215,218-219,221,223,225-235,238-249,273-288,290-307,452-453,460-461
+  s_ebe5ef68d37190::t_9434763dbda1f4 289
+engine/crates/trace-store/src/checkpoint/tests.rs
+  s_ebe5ef68d37190::t_d9fe8a1c28b3ca 217-218,220,257-265,273-313,526-549
+  s_ebe5ef68d37190::t_0e6754f02323e0 167-170,172-186,266-272
+  s_ebe5ef68d37190::t_d228635a0efa3a 171
+ARCHITECTURE.md
+  s_ebe5ef68d37190::t_0e6754f02323e0 253-255,267-273
+engine/Cargo.lock
+  s_ebe5ef68d37190::t_4f85a8cce8f061 203-206,1209
+engine/crates/evidence-ledger/Cargo.toml
+  s_ebe5ef68d37190::t_edde75075d22cc 1-6
+engine/crates/evidence-ledger/src/lib.rs
+  s_ebe5ef68d37190::t_ef39a5643b4a89 1-195
+engine/crates/evidence-ledger/tests/contracts.rs
+  s_ebe5ef68d37190::t_e1251b917865dc 1-101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f6487a18c438ade25d90c4dec3209cfa694b019e",
+  "prompts": {},
+  "sessions": {
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
