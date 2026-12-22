@@ -273,8 +273,9 @@ prevent cursor replay. This read-only path stores no spending ledger.
 
 The Rust client module `trace_store::window_receipt` checks that named MCP
 window responses have matching text and structured content. It reuses the
-serialized packet size for client accounting. Its opt-in encoder serializes
-verified windows in answer order and computes an in-memory receipt.
+serialized packet size for client accounting. The default `encode` function
+serializes verified windows in answer order and computes an in-memory receipt.
+Use `encode_without_receipt` to skip accounting and return the same body.
 The CLI and MCP wire formats stay unchanged.
 
 ## Local trace checkpoints

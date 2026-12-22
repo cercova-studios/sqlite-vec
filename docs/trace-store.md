@@ -457,7 +457,7 @@ duplicate keys in the text and tool errors fail the check. Compact responses
 have no text copy and use the compact decoding procedure above.
 
 After verifying the evidence, pass the exact logical request bytes and
-ordered `Window` projections to `trace_store::window_receipt::encode_with_receipt`.
+ordered `Window` projections to `trace_store::window_receipt::encode`.
 The returned `Answer` contains the projected JSON body and an in-memory
 receipt. Use `encode_without_receipt(&windows)` for the same body without
 hashing or accounting. Both functions expect verified inputs. Neither

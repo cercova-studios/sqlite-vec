@@ -68,7 +68,7 @@ pub struct Answer {
 
 /// Serialize already verified windows with a deterministic, in-memory receipt.
 /// Pass the exact logical request bytes, excluding transport framing.
-pub fn encode_with_receipt(request: &[u8], windows: &[Window<'_>]) -> serde_json::Result<Answer> {
+pub fn encode(request: &[u8], windows: &[Window<'_>]) -> serde_json::Result<Answer> {
     serialize(request, windows, true)
 }
 
@@ -175,8 +175,8 @@ mod tests {
     #[test]
     fn empty_answer_has_a_stable_receipt_and_no_request_content() {
         let plain = encode_without_receipt(&[]).unwrap();
-        let first = encode_with_receipt(b"secret", &[]).unwrap();
-        let second = encode_with_receipt(b"public", &[]).unwrap();
+        let first = encode(b"secret", &[]).unwrap();
+        let second = encode(b"public", &[]).unwrap();
         assert_eq!(plain.body, b"[]");
         assert_eq!(first.body, plain.body);
         assert_eq!(first.receipt, second.receipt);
@@ -216,7 +216,7 @@ mod tests {
             },
             window,
         ];
-        let a = encode_with_receipt("α".as_bytes(), &windows).unwrap();
+        let a = encode("α".as_bytes(), &windows).unwrap();
         let b = encode_without_receipt(&windows).unwrap();
         assert_eq!(a.body, b.body);
         assert!(b.receipt.is_none());
