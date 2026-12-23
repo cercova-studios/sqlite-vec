@@ -1,0 +1,189 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use std::fs;
+use trace_store::{Harness, Investigation, Request, Selection, ingest_agent, read, resolve_index};
+
+#[test]
+fn packet_charges_both_copies_and_never_splits_a_chain() {
+    use trace_store::{PacketRequest, decode_packet};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let path = dir.path().join("journal");
+    fs::write(
+        &path,
+        include_bytes!("../../../../examples/traces/child.ndjson"),
+    )
+    .unwrap();
+    ingest_agent(&db, &path, "test", Harness::Codex).unwrap();
+    let named = read(
+        &db,
+        "test",
+        None,
+        Request::Investigate {
+            budget: 4096,
+            limit: None,
+            cursor: None,
+        },
+        || false,
+    )
+    .unwrap();
+    let pin = named["source_sha256"].as_str().unwrap();
+    let admit = |tx| PacketRequest::admit("test", Some(pin), 32, 1024, tx, 384);
+    assert!(admit(598).is_ok());
+    assert!(admit(599).is_err());
+    assert!(admit(usize::MAX).is_err());
+    let client = admit(100).unwrap();
+    let plan = client.plan();
+    assert_eq!(&plan[..10], b"p1\x04test\x20\x04\x00");
+    assert_eq!(plan.len(), 42);
+    let fetch = |overhead| {
+        read(
+            &db,
+            "test",
+            Some(pin),
+            Request::Delivery {
+                host: Investigation {
+                    selection: Selection::Packet,
+                    overhead,
+                    ..Default::default()
+                },
+                budget: 1024,
+                limit: None,
+                cursor: None,
+            },
+            || false,
+        )
+    };
+    let raw = |v: &Value| URL_SAFE_NO_PAD.decode(v["p1"].as_str().unwrap()).unwrap();
+    let first = fetch(0).unwrap();
+    let overhead = 1024 - first.to_string().len() - raw(&first).len() - plan.len();
+    let bytes = raw(&fetch(overhead).unwrap());
+    let response = fetch(overhead).unwrap();
+    let rx = overhead - 100 + response.to_string().len();
+    assert_eq!(client.finish(&response, rx).unwrap(), bytes);
+    assert!(admit(100).unwrap().finish(&response, rx - 1).is_err());
+    assert!(admit(100).unwrap().finish(&response, rx + 1).is_err());
+    let page = decode_packet(&bytes).unwrap();
+    assert_eq!(page["spent"], 1024);
+    assert_eq!(page["source_sha256"], pin);
+    assert_eq!(page["findings"], named["findings"]);
+    assert_eq!(page["coverage"], "complete");
+    for end in 0..bytes.len() {
+        assert!(decode_packet(&bytes[..end]).is_err());
+    }
+    let mut invalid = bytes.clone();
+    invalid[4] = 0;
+    assert!(decode_packet(&invalid).is_err());
+    let partial = decode_packet(&raw(&fetch(overhead + 1).unwrap())).unwrap();
+    assert_eq!(partial["coverage"], "budget");
+    assert_eq!(partial["findings"], json!([]));
+    assert!(fetch(1024).is_err());
+}
+
+fn select(db: &std::path::Path, selection: Selection, overhead: usize) -> Value {
+    let request = Request::Delivery {
+        host: Investigation {
+            selection,
+            overhead,
+            total_budget: Some(1024),
+            ..Default::default()
+        },
+        budget: 1024,
+        limit: None,
+        cursor: None,
+    };
+    let page = read(db, "test", None, request, || false).unwrap();
+    assert_eq!(page["spent"], overhead + page.to_string().len());
+    assert!(page["spent"].as_u64().unwrap() <= 1024);
+    assert!(page["next_cursor"].is_null());
+    page
+}
+
+#[test]
+fn index_recovers_checked_findings_and_rejects_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let journals = [
+        (
+            Harness::Codex,
+            include_bytes!("../../../../examples/traces/child.ndjson").as_slice(),
+        ),
+        (
+            Harness::ClaudeCode,
+            include_bytes!("../../../../examples/traces/claude.ndjson").as_slice(),
+        ),
+    ];
+    let path = dir.path().join("journal");
+    for (h, bytes) in journals {
+        fs::write(&path, bytes).unwrap();
+        ingest_agent(&db, &path, "test", h).unwrap();
+    }
+    let page = select(&db, Selection::Index, 400);
+    let expected = read(
+        &db,
+        "test",
+        None,
+        Request::Investigate {
+            budget: 4096,
+            limit: None,
+            cursor: None,
+        },
+        || false,
+    )
+    .unwrap();
+    assert_eq!(page["coverage"], "complete");
+    for (i, (_, bytes)) in journals.into_iter().enumerate() {
+        let item = &page["findings"][i];
+        assert_eq!(
+            resolve_index(item, bytes).unwrap(),
+            vec![expected["findings"][i].clone()]
+        );
+        assert!(resolve_index(item, &bytes[1..]).is_err());
+        let mut changed = item.clone();
+        changed["i1"][0] = json!(42);
+        assert!(resolve_index(&changed, bytes).is_err());
+        let mut bad = item["i1"][2].as_str().unwrap().to_owned();
+        bad.pop();
+        changed["i1"][0] = item["i1"][0].clone();
+        changed["i1"][2] = json!(bad);
+        assert!(resolve_index(&changed, bytes).is_err());
+    }
+    let mut exact = page.clone();
+    exact["spent"] = json!(1024);
+    let edge = 1024 - exact.to_string().len();
+    assert_eq!(select(&db, Selection::Index, edge)["spent"], 1024);
+    let short = select(&db, Selection::Index, edge + 1);
+    assert_eq!(short["coverage"], "budget");
+    assert_eq!(short["findings"], json!([page["findings"][0]]));
+}
+
+#[test]
+fn verified_chain_after_standalone_failures_is_ranked_before_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let path = dir.path().join("journal");
+    let (session, child) = include_str!("../../../../examples/traces/child.ndjson")
+        .split_once('\n')
+        .unwrap();
+    let mut source = format!("{session}\n");
+    for id in 1..=129 {
+        let event = json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "id":format!("failure{id}"),"type":"CommandExecution","status":"failed","exit_code":1}}});
+        source.push_str(&format!("{event}\n"));
+    }
+    source.push_str(child);
+    fs::write(&path, &source).unwrap();
+    ingest_agent(&db, &path, "test", Harness::Codex).unwrap();
+    let linked = select(&db, Selection::Linked, 400);
+    assert_eq!(linked["findings"][0]["f1"][1], 131);
+    assert_eq!(linked["coverage"], "budget");
+    let index = select(&db, Selection::Index, 400);
+    assert_eq!(index["coverage"], "limit");
+    let restored = resolve_index(&index["findings"][0], source.as_bytes()).unwrap();
+    assert_eq!(restored.len(), 128);
+    let small = select(&db, Selection::Index, 650);
+    assert_eq!(small["coverage"], "budget");
+    let prefix = resolve_index(&small["findings"][0], source.as_bytes()).unwrap();
+    assert!(!prefix.is_empty() && prefix.len() < 128);
+    assert_eq!(prefix, restored[..prefix.len()]);
+}

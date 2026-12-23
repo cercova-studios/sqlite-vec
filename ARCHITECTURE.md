@@ -317,10 +317,20 @@ a snapshot. Missing evidence leaves recovery unknown. Direct delivery counts
 the request and final citations against one budget. The optional MCP
 `trace_cite` tool projects only complete checked windows. It accounts for
 the request and delivery plus both stdio frames. Client boundaries use
-compact JSON in v1 or length-prefixed binary in v2. Both retain every
-observation. V2 also checks the ordered IDs on the server. The client must
+named JSON in v1, length-prefixed binary in v2 or compact JSON envelopes
+in v3. All retain every observation. V2 and v3 check ordered IDs on the
+server. V3 wraps the same binary bodies in unpadded base64url and charges
+the actual JSON widths at both boundaries. Its standalone client restores
+the named request and citation JSON locally without source access. The client must
 count its actual bytes and verify the ordered IDs before delivery. See the
 [trace store guide](docs/trace-store.md) for scope and byte accounting.
+
+For exact JSON, `WindowReader::cite_exact` verifies all observation IDs
+and keeps the full checked window local. The reference client's opt-in
+`cite_or_direct` chooses a single route before I/O. It uses the host's
+trusted local CLI when it cannot bound the MCP exchange within the cap.
+The canonical request and response then cross the local CLI boundary
+once. The client reports this as direct delivery. A failed call is terminal.
 
 `trace_store::diagnostics::inspect` reads one pinned JSONL prefix directly.
 It checks Codex timing or Claude Code ancestry, matches requests and
@@ -346,6 +356,25 @@ investigations, `window/investigate/compact.rs` encodes the same checked
 citations as `f1`, sharing record coordinates and retaining every SHA-256.
 The cursor binds the representation so a continuation cannot switch it.
 
+Three optional single-page selections use the same link and record checks.
+`linked` orders linked failures before standalone commands in SQL before
+applying the row limit. `index` groups checked event IDs by run. Each
+`i1` item commits to the journal prefix and the exact named findings.
+`engine/crates/trace-store/src/failure_index.rs` resolves one item locally
+with the v4 adapter and checks both digests before returning evidence.
+The client must already have the source prefix and trust the server for
+scope, link verification and coverage. No selection accepts a cursor.
+
+`packet` uses the linked order and returns whole findings in `p1`.
+`window/investigate/packet.rs` checks each encoded finding against the
+named projection. Its binary delivery includes scope, snapshot, coverage,
+outcomes, journal hashes and full citation coordinates and hashes.
+The ledger charges the binary plan, framed exchange and binary delivery.
+The trusted client uses `PacketRequest` to reserve error space before I/O
+and verify the transfer before forwarding bytes. `decode_packet` needs
+no source files. It assumes a trusted producer and cannot authenticate
+the cited records. A budget stop can leave zero findings.
+
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
 the imported prefixes and projects repeat chains from the diagnostic
@@ -357,6 +386,13 @@ before delivery. Compact grouped delivery binds the
 tuple format to the cursor and preserves whole groups, source pins and
 diagnostic comparisons. The host must serialize calls and
 prevent cursor replay. This read-only path stores no spending ledger.
+
+The Rust client module `trace_store::window_receipt` checks that named MCP
+window responses have matching text and structured content. It reuses the
+serialized packet size for client accounting. The default `encode` function
+serializes verified windows in answer order and computes an in-memory receipt.
+Use `encode_without_receipt` to skip accounting and return the same body.
+The CLI and MCP wire formats stay unchanged.
 
 ## Local trace checkpoints
 

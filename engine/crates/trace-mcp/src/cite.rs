@@ -31,9 +31,27 @@ fn number(input: &mut &[u8]) -> Result<u64, ErrorData> {
 
 pub(super) struct Request {
     pub bytes: usize,
-    /// The client's transfer budget. Only the framed exchange spends it.
+    /// Includes both client boundaries and the entire framed exchange.
     pub cap: usize,
-    packed: Option<(usize, Vec<u8>)>,
+    packed: Option<Packed>,
+}
+
+struct Packed {
+    version: &'static str,
+    request_len: usize,
+    ids: Vec<u8>,
+}
+
+impl Packed {
+    fn client_bytes(&self, records: usize) -> usize {
+        // Delivery embeds the two-byte request length, request and records.
+        let delivery = 2 + self.request_len + records;
+        let width = |n: usize| match self.version {
+            "v3" => 9 + (n * 8).div_ceil(6), // {"v3":"<unpadded base64url>"}
+            _ => 2 + n,                      // v2 binary length prefix
+        };
+        width(self.request_len) + width(delivery)
+    }
 }
 
 /// The largest window budget. The checked window stays in this process, so
@@ -45,18 +63,21 @@ pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<Request, Erro
         .get("_frame")
         .and_then(Value::as_u64)
         .ok_or_else(malformed)?;
-    let v2 = args.contains_key("v2");
+    let version = ["v1", "v2", "v3"]
+        .into_iter()
+        .find(|key| args.contains_key(*key))
+        .ok_or_else(malformed)?;
     let text = args
-        .get(if v2 { "v2" } else { "v1" })
+        .get(version)
         .and_then(Value::as_str)
-        .filter(|t| t.len() <= if v2 { 8192 } else { 1024 })
+        .filter(|t| t.len() <= if version == "v1" { 1024 } else { 8192 })
         .ok_or_else(malformed)?;
     let raw = B64.decode(text).map_err(|_| malformed())?;
     let (pin, mut input) = raw.split_at_checked(32).ok_or_else(malformed)?;
     let run = number(&mut input)?;
     let anchor = number(&mut input)?;
     let extra = number(&mut input)?;
-    let packed = if v2 {
+    let packed = if version != "v1" {
         let (length, rest) = input.split_first_chunk::<2>().ok_or_else(malformed)?;
         let (name, ids) = rest
             .split_at_checked(u16::from_be_bytes(*length) as usize)
@@ -65,7 +86,11 @@ pub(super) fn unpack(args: &mut JsonObject, scope: &str) -> Result<Request, Erro
         if ids.is_empty() || ids.len() > 512 * 9 {
             return Err(malformed());
         }
-        Some((raw.len() + 2, ids.to_vec()))
+        Some(Packed {
+            version,
+            request_len: raw.len(),
+            ids: ids.to_vec(),
+        })
     } else {
         None
     };
@@ -178,13 +203,12 @@ pub(super) fn pack(mut p: Value, request: Request) -> Result<(Value, usize), Err
             }
         }
     }
-    if let Some((outer, expected)) = request.packed {
-        if encoded_ids != expected {
+    if let Some(packed) = request.packed {
+        if encoded_ids != packed.ids {
             return Err(malformed());
         }
-        // Delivery repeats the framed investigation followed by the checked records.
-        let client = outer + 2 + outer + out.len();
-        return Ok((json!({"v2":B64.encode(out)}), client));
+        let client = packed.client_bytes(out.len());
+        return Ok((json!({(packed.version):B64.encode(out)}), client));
     }
     let outer = json!({"snapshot":p["source_sha256"],"scope":p["scope"],"run":p["run"],"ids":ids,"anchor":p["anchor"],"budget":request.cap});
     let delivery =

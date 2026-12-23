@@ -1,0 +1,389 @@
+//! Single-shot, self-contained evidence. Count both copies of the packet:
+//! structured tool output and the binary delivery to the caller.
+use super::{
+    Connection, Error, Projection, Result, Value, agent, compact::append_digest, failures, finding,
+    invalid, json,
+};
+use crate::window::{KINDS, STATES, index};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use evidence_ledger::Ledger;
+use serde::{Deserialize, Serialize};
+
+const SOURCES: &[&str] = &["codex", "claude-code"];
+const COVERAGE: &[&str] = &["complete", "budget", "limit"];
+type Citation = (i64, String, i64, i64, i64, String);
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Finding {
+    run: i64,
+    anchor: i64,
+    harness: String,
+    kind: String,
+    exit_code: Option<i64>,
+    parent_status: String,
+    tool: Option<String>,
+    journal_sha256: String,
+    citations: Vec<Citation>,
+}
+
+use super::compact::unsigned as put;
+const _: () = assert!(KINDS.len() <= 8 && STATES.len() <= 4);
+
+fn string(out: &mut Vec<u8>, s: &str) {
+    put(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+impl Finding {
+    fn write(&self, out: &mut Vec<u8>, previous: i64) -> Result<()> {
+        let groups = self.citations.chunk_by(|a, b| a.2 == b.2);
+        let count = groups.clone().count();
+        if !(1..=4).contains(&count) {
+            return Err(invalid());
+        }
+        let flags = index(SOURCES, &self.harness)?
+            | (usize::from(self.run != previous) << 1)
+            | ((count - 1) << 2)
+            | (index(STATES, &self.parent_status)? << 4)
+            | (usize::from(self.exit_code.is_some()) << 6)
+            | (usize::from(self.tool.is_some()) << 7);
+        out.push(flags as u8);
+        if self.run != previous {
+            put(out, self.run as u64);
+            append_digest(out, &self.journal_sha256)?;
+        }
+        if let Some(exit) = self.exit_code {
+            put(out, ((exit << 1) ^ (exit >> 63)) as u64);
+        }
+        if let Some(tool) = &self.tool {
+            string(out, tool);
+        }
+        let (mut last_id, mut last_line, mut end) = (0, 0, 0);
+        for group in groups {
+            let (_, _, line, offset, size, digest) = &group[0];
+            if *line <= last_line || *offset < end || *size <= 0 {
+                return Err(invalid());
+            }
+            put(out, (line - last_line) as u64);
+            put(out, (offset - end) as u64);
+            put(out, *size as u64);
+            last_line = *line;
+            end = offset.checked_add(*size).ok_or_else(invalid)?;
+            append_digest(out, digest)?;
+            for (i, (id, kind, ..)) in group.iter().enumerate() {
+                if *id <= last_id || *id > 200_000 {
+                    return Err(invalid());
+                }
+                let tag = index(KINDS, kind)? as u64 * 2 + u64::from(i + 1 == group.len());
+                put(out, ((id - last_id) as u64) << 4 | tag);
+                last_id = *id;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Canonical outer request for a single p1 exchange. Both endpoints must
+/// use the same scope, optional SHA-256 pin, finding limit and byte cap.
+fn packet_plan(scope: &str, pin: Option<&str>, limit: usize, cap: usize) -> Result<Vec<u8>> {
+    crate::store::check_scope(scope)?;
+    if !(1..=32).contains(&limit) || !(1024..=16384).contains(&cap) {
+        return Err(invalid());
+    }
+    let mut plan = b"p1".to_vec();
+    string(&mut plan, scope);
+    plan.push(limit as u8);
+    plan.extend_from_slice(&(cap as u16).to_be_bytes());
+    if let Some(pin) = pin {
+        append_digest(&mut plan, pin)?;
+    }
+    Ok(plan)
+}
+
+fn exhausted() -> Error {
+    Error::new(
+        "budget_exhausted",
+        "Increase the budget to fit the complete exchange",
+    )
+}
+
+/// One client-side exchange. Supply actual framing lengths and a trusted
+/// upper bound for a refusal, including any final error delivery.
+pub struct PacketRequest<'a> {
+    plan: Vec<u8>,
+    scope: &'a str,
+    pin: Option<&'a str>,
+    limit: usize,
+    cap: usize,
+    remaining: usize,
+}
+
+impl<'a> PacketRequest<'a> {
+    /// Call before writing the CLI argv or MCP request. Do not retry on error.
+    pub fn admit(
+        scope: &'a str,
+        pin: Option<&'a str>,
+        limit: usize,
+        cap: usize,
+        request_bytes: usize,
+        error_bound: usize,
+    ) -> Result<Self> {
+        let plan = packet_plan(scope, pin, limit, cap)?;
+        let remaining = cap
+            .checked_sub(plan.len())
+            .and_then(|n| n.checked_sub(request_bytes))
+            .filter(|n| request_bytes > 0 && error_bound > 0 && *n >= error_bound)
+            .ok_or_else(exhausted)?;
+        Ok(Self {
+            plan,
+            scope,
+            pin,
+            limit,
+            cap,
+            remaining,
+        })
+    }
+
+    pub fn plan(&self) -> &[u8] {
+        &self.plan
+    }
+
+    /// Check a successful result before forwarding its binary delivery.
+    /// The host must first check the response envelope and correlate its ID.
+    pub fn finish(self, result: &Value, response_bytes: usize) -> Result<Vec<u8>> {
+        let text = result["p1"]
+            .as_str()
+            .filter(|s| s.len() <= self.remaining)
+            .ok_or_else(invalid)?;
+        if result.as_object().is_none_or(|o| o.len() != 1) || response_bytes < text.len() + 9 {
+            return Err(invalid());
+        }
+        let bytes = B64.decode(text).map_err(|_| invalid())?;
+        let left = self
+            .remaining
+            .checked_sub(response_bytes)
+            .and_then(|n| n.checked_sub(bytes.len()))
+            .ok_or_else(exhausted)?;
+        let page = decode_packet(&bytes)?;
+        if page["scope"] != self.scope
+            || self.pin.is_some_and(|pin| page["source_sha256"] != pin)
+            || page["spent"] != self.cap - left
+            || page["findings"]
+                .as_array()
+                .is_none_or(|v| v.len() > self.limit)
+        {
+            return Err(invalid());
+        }
+        Ok(bytes)
+    }
+}
+
+pub(super) fn collect(
+    db: &Connection,
+    ctx: &Value,
+    pin: Option<&str>,
+    cap: usize,
+    limit: usize,
+    overhead: usize,
+) -> Result<Value> {
+    let scope = ctx["scope"].as_str().ok_or_else(invalid)?;
+    let snapshot = ctx["source_sha256"].as_str().ok_or_else(invalid)?;
+    let plan = packet_plan(scope, pin, limit, cap)?.len();
+    let remaining = cap
+        .checked_sub(plan)
+        .and_then(|b| b.checked_sub(overhead))
+        .ok_or_else(exhausted)?;
+    let mut bytes = b"p1\0\0\0".to_vec();
+    string(&mut bytes, scope);
+    append_digest(&mut bytes, snapshot)?;
+    let width = |n: usize| 9 + (n * 8).div_ceil(6); // {"p1":"..."}
+    let mut stmt = failures(db, true)?;
+    let mut rows = stmt.query([0, 0, limit as i64 + 1])?;
+    let mut previous: Option<Finding> = None;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        if count == limit {
+            bytes[4] = 2;
+            break;
+        }
+        let run = row.get(0)?;
+        let value = finding(db, row, run, row.get(1)?, &mut Projection::default())?;
+        let item: Finding = serde_json::from_value(value).map_err(|_| invalid())?;
+        let start = bytes.len();
+        item.write(&mut bytes, previous.as_ref().map_or(0, |p| p.run))?;
+        if bytes.len() + width(bytes.len()) > remaining {
+            bytes.truncate(start);
+            bytes[4] = 1;
+            break;
+        }
+        let mut check = Reader(&bytes[start..]);
+        if check.finding(previous.as_ref())? != item || !check.0.is_empty() {
+            return Err(invalid());
+        }
+        previous = Some(item);
+        count += 1;
+    }
+    bytes[4] |= (count as u8) << 2;
+    let delivered = bytes.len();
+    let mut ledger =
+        Ledger::new(snapshot, &[], false, cap, plan, delivered).map_err(|_| exhausted())?;
+    let wire = overhead
+        .checked_add(width(delivered))
+        .ok_or_else(exhausted)?;
+    ledger.admit(wire).map_err(|_| exhausted())?;
+    ledger
+        .settle(snapshot, wire, &[])
+        .map_err(|_| exhausted())?;
+    let (spent, _) = ledger.finish(delivered).map_err(|_| exhausted())?;
+    bytes[2..4].copy_from_slice(&(spent as u16).to_be_bytes());
+    let result = json!({"p1":B64.encode(bytes)});
+    if result.to_string().len() != width(delivered) {
+        return Err(invalid());
+    }
+    Ok(result)
+}
+
+struct Reader<'a>(&'a [u8]);
+impl Reader<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8]> {
+        let (bytes, tail) = self.0.split_at_checked(n).ok_or_else(invalid)?;
+        self.0 = tail;
+        Ok(bytes)
+    }
+    fn number(&mut self) -> Result<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let b = self.take(1)?[0];
+            if (shift == 63 && b > 1) || (shift != 0 && b == 0) {
+                return Err(invalid());
+            }
+            n |= u64::from(b & 127) << shift;
+            if b < 128 {
+                return Ok(n);
+            }
+        }
+        Err(invalid())
+    }
+    fn integer(&mut self) -> Result<i64> {
+        self.number()?.try_into().map_err(|_| invalid())
+    }
+    fn text(&mut self) -> Result<String> {
+        let len = usize::try_from(self.number()?).map_err(|_| invalid())?;
+        String::from_utf8(self.take(len)?.to_vec()).map_err(|_| invalid())
+    }
+    fn digest(&mut self) -> Result<String> {
+        use std::fmt::Write;
+        let mut text = String::with_capacity(64);
+        for b in self.take(32)? {
+            write!(text, "{b:02x}").map_err(|_| invalid())?;
+        }
+        Ok(text)
+    }
+    fn citations(&mut self, count: u8) -> Result<Vec<Citation>> {
+        let mut rows = Vec::new();
+        let (mut last_id, mut last_line, mut end) = (0i64, 0i64, 0i64);
+        for _ in 0..count {
+            let line = last_line.checked_add(self.integer()?).ok_or_else(invalid)?;
+            let offset = end.checked_add(self.integer()?).ok_or_else(invalid)?;
+            let size = self.integer()?;
+            if line <= last_line || size == 0 {
+                return Err(invalid());
+            }
+            last_line = line;
+            end = offset.checked_add(size).ok_or_else(invalid)?;
+            let digest = self.digest()?;
+            loop {
+                let v = self.integer()?;
+                let id = last_id.checked_add(v >> 4).ok_or_else(invalid)?;
+                if id <= last_id || id > 200_000 || rows.len() == 4 {
+                    return Err(invalid());
+                }
+                let kind = *KINDS.get(((v >> 1) & 7) as usize).ok_or_else(invalid)?;
+                rows.push((id, kind.to_owned(), line, offset, size, digest.clone()));
+                last_id = id;
+                if v & 1 == 1 {
+                    break;
+                }
+            }
+        }
+        Ok(rows)
+    }
+    fn finding(&mut self, prev: Option<&Finding>) -> Result<Finding> {
+        let flags = self.take(1)?[0];
+        let harness = SOURCES[(flags & 1) as usize];
+        let (run, journal_sha256) = if flags & 2 != 0 {
+            (self.integer()?, self.digest()?)
+        } else {
+            let f = prev.filter(|p| p.harness == harness).ok_or_else(invalid)?;
+            (f.run, f.journal_sha256.clone())
+        };
+        let parent_status = STATES
+            .get(((flags >> 4) & 3) as usize)
+            .ok_or_else(invalid)?;
+        let exit_code = if flags & 64 != 0 {
+            let n = self.number()?;
+            Some((n >> 1) as i64 ^ -((n & 1) as i64))
+        } else {
+            None
+        };
+        let tool = if flags & 128 != 0 {
+            Some(self.text()?)
+        } else {
+            None
+        };
+        let citations = self.citations(1 + ((flags >> 2) & 3))?;
+        let kinds = citations.iter().map(|r| r.1.as_str()).collect::<Vec<_>>();
+        let at = match (harness, kinds.as_slice(), *parent_status) {
+            ("codex", ["command_completion"], "unknown") => 0,
+            ("codex", ["call", "command_completion", "result", "command"], "unknown")
+            | ("codex", ["call", "mcp_completion", "result"], "error")
+            | ("claude-code", ["call", "result"], "error") => 1,
+            _ => return Err(invalid()),
+        };
+        if run < 1 {
+            return Err(invalid());
+        }
+        Ok(Finding {
+            run,
+            anchor: citations[at].0,
+            harness: harness.into(),
+            kind: citations[at].1.clone(),
+            parent_status: (*parent_status).into(),
+            tool,
+            journal_sha256,
+            exit_code,
+            citations,
+        })
+    }
+}
+
+/// Decode the final binary delivery without a store or journal. Check the
+/// trusted server, scope, snapshot and actual transfer cost separately.
+pub fn decode_packet(raw: &[u8]) -> Result<Value> {
+    let mut reader = Reader(raw.strip_prefix(b"p1").ok_or_else(invalid)?);
+    let spent = u16::from_be_bytes(reader.take(2)?.try_into().map_err(|_| invalid())?);
+    if raw.len() > 16384
+        || !(raw.len() + 9 + (raw.len() * 8).div_ceil(6)..=16384).contains(&usize::from(spent))
+    {
+        return Err(invalid());
+    }
+    let header = reader.take(1)?[0];
+    let coverage = COVERAGE.get((header & 3) as usize).ok_or_else(invalid)?;
+    let scope = reader.text()?;
+    crate::store::check_scope(&scope)?;
+    let pin = reader.digest()?;
+    let mut findings = Vec::new();
+    while !reader.0.is_empty() {
+        if findings.len() == 32 {
+            return Err(invalid());
+        }
+        findings.push(reader.finding(findings.last())?);
+    }
+    if findings.len() != usize::from(header >> 2) {
+        return Err(invalid());
+    }
+    Ok(
+        json!({"version":agent::VERSION,"scope":scope,"source_sha256":pin,"recovery":"unknown",
+        "coverage":coverage,"next_cursor":null,"findings":findings,"spent":spent}),
+    )
+}

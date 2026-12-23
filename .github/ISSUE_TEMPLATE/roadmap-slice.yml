@@ -7,7 +7,7 @@ body:
     id: goal
     attributes:
       label: Goal & Non-Goals
-      description: What this slice delivers and what is explicitly out of scope.
+      description: What is in or out of scope? Name the owner, what you can reuse or retire, and any gap that requires a new interface or dependency.
     validations:
       required: true
 
@@ -20,6 +20,8 @@ body:
         - [ ] C unit tests (`python3 scripts/build_native.py --prefix /tmp/vec-check test-unit`)
         - [ ] Rust workspace (`cargo test --manifest-path engine/Cargo.toml --offline`)
         - [ ] Loadable pytest / WASM parity (if applicable)
+        - [ ] For structural changes, compare two likely follow-ups and identify affected consumers
+        - [ ] Record the ArchGraph baseline, scope and findings or explain missing coverage
         - [ ] `archgraph` `diff_architecture` shows 0 new Rust cycles and no unaddressed CC>=15/clone regressions
     validations:
       required: true

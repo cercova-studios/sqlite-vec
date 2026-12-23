@@ -99,6 +99,34 @@ class Peer:
         return result
 
 
+def expand_index(item):
+    run, harness, encoded = item["i1"]
+    data = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    journal, stream = data[:32].hex(), BytesIO(data[64:])
+
+    def unsigned():
+        value = 0
+        for shift in range(0, 70, 7):
+            byte, = stream.read(1)
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+        raise ValueError("Invalid integer")
+
+    def delta():
+        value = unsigned()
+        return (value >> 1) ^ -(value & 1)
+
+    anchor = 0
+    entries = []
+    while stream.tell() < len(data) - 64:
+        tag = unsigned()
+        anchor += tag >> 2
+        ids = [anchor] + [anchor + delta() for _ in range(tag & 3)]
+        entries.append((anchor, sorted(ids)))
+    return run, harness, journal, data[32:64], entries
+
+
 def expand_finding(item, previous=None):
     run, anchor, harness, exit_code, parent, tool, records, hashes = item["f1"]
     digests = base64.urlsafe_b64decode(hashes+"="*(-len(hashes)%4))
@@ -247,6 +275,41 @@ class Stdio(unittest.TestCase):
             self.assertEqual(expected, window())
             self.assertNotIn("event_line", [r[1] for r in writer.execute("PRAGMA index_list(events)")])
 
+    def test_canonical_route_is_selected_before_io(self):
+        db = self.root / "exact.db"
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", ROOT / "examples/traces/child.ndjson", "--db", db,
+            "--scope", "study", "--format", "codex"]))
+        q = dict(snapshot=info["source_sha256"], scope="study", run=1,
+                 ids=[1, 2, 3, 4], anchor=2, budget=1024)
+        config = dict(store=STORE, db=db, scope="study")
+        outer = wire.encode(q)
+        tx = BytesIO()
+        client = wire.Client(tx, BytesIO(), 100000, META)
+        body, route, spent = client.cite_or_direct(outer, **config)
+        self.assertEqual(route, "direct")
+        self.assertEqual(hashlib.sha256(body).hexdigest(),
+                         "5bd8bd0fb0923310593a69e8d35d08c253f16147753c3b609d19694fcaaa812c")
+        argv = [STORE, "cite", "--db", db, "--scope", "study", "--exact-ids"]
+        self.assertEqual(spent, len(outer)+len(body)+1+sum(len(os.fsencode(x))+1 for x in argv))
+        for bad in [outer+b" ", wire.encode(dict(q, snapshot="0"*64)),
+                    wire.encode(dict(q, scope="other")), wire.encode(dict(q, ids=[1,2,3])),
+                    outer.replace(b'"run":1', b'"run":true,"run":1')]:
+            with self.assertRaises(ValueError):
+                client.cite_or_direct(bad, **config)
+        self.assertEqual((tx.getvalue(),client.last_id), (b"",100000))
+        large = wire.encode(dict(q, budget=4096))
+        # No reply. A second attempt against the working store would succeed.
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            client.cite_or_direct(large, **config)
+        self.assertEqual(tx.getvalue().count(b"\n"), 1)
+        with subprocess.Popen([ENGINE/"trace-mcp",db,"study"],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+            peer = wire.Client(proc.stdin, proc.stdout, 100000, META)
+            remote, route, total = peer.cite_or_direct(large, **config)
+            self.assertEqual((remote,route), (body,"mcp"))
+            self.assertLessEqual(total,4096)
+
     def test_citation_budget(self):
         db = self.root / "child.db"
         source = ROOT / "examples/traces/child.ndjson"
@@ -369,6 +432,63 @@ class Stdio(unittest.TestCase):
             bad = exchange(p, larger)[0]["result"]["structuredContent"]
             self.assertEqual(bad["error"], "invalid_evidence")
             self.assertNotIn("v1", bad)
+
+    def test_standalone_json_envelopes(self):
+        db = self.root / "envelopes.db"
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", ROOT / "examples/traces/child.ndjson", "--db", db,
+            "--scope", "study", "--format", "codex"]))
+        q = dict(snapshot=info["source_sha256"], scope="study", run=1,
+                 ids=[1, 2, 3, 4], anchor=2, budget=1024)
+        outer = wire.encode_envelope(q)
+        argv = [ENGINE / "trace-mcp", db, "study"]
+        sink = BytesIO()
+        blocked = wire.Client(sink, BytesIO(), 100000, dict(META, pad="x"*600))
+        for bad in (outer+b" ", outer[:-1], b'{"v3":"AA","v3":"AA"}', outer):
+            with self.assertRaises(ValueError):
+                blocked.cite_envelope(bad)
+        self.assertEqual((sink.getvalue(), blocked.last_id), (b"", 100000))
+        with server(argv) as peer:
+            tool = next(t for t in peer.rpc("tools/list")["tools"] if t["name"] == "trace_cite")
+            if SCHEMA:
+                Draft202012Validator(tool["inputSchema"]).validate(json.loads(outer))
+        with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            client = wire.Client(proc.stdin, proc.stdout, 100000, META)
+            delivery, spent = client.cite_envelope(outer)
+            restored, body, packet = wire.decode_envelope(delivery)
+            self.assertEqual(restored, wire.encode(q))
+            self.assertEqual(hashlib.sha256(body).hexdigest(),
+                             "5bd8bd0fb0923310593a69e8d35d08c253f16147753c3b609d19694fcaaa812c")
+            self.assertEqual(packet["linked_ids"], q["ids"])
+            for bad in (delivery+b" ", delivery[:-1], outer, b'{"v3":"!"}'):
+                with self.assertRaises(ValueError):
+                    wire.decode_envelope(bad)
+            for change in (dict(ids=[1,2,3]), dict(snapshot="0"*64), dict(scope="other")):
+                with self.assertRaises(ValueError):
+                    client.cite_envelope(wire.encode_envelope(q | change))
+            params = dict(name="trace_cite", arguments=json.loads(outer), _meta=META)
+            frame = wire.encode(dict(jsonrpc="2.0", id=200001, method="tools/call", params=params))
+            def send(raw):
+                proc.stdin.write(raw + b"\n")
+                proc.stdin.flush()
+                return proc.stdout.readline()
+            reply = send(frame)
+            content = json.loads(reply)["result"]["structuredContent"]
+            if SCHEMA:
+                Draft202012Validator(tool["outputSchema"]).validate(content)
+            self.assertEqual(wire.unpack(content["v3"]), packet)
+            self.assertEqual(spent, len(outer)+len(frame)+1+len(reply)+len(delivery))
+            room = 1024 - spent
+            self.assertGreaterEqual(room, 0)
+            self.assertEqual(send(frame+b" "*room), reply)
+            self.assertIn("error", json.loads(send(frame+b" "*(room+1))))
+            for extra in (b'"v\\u0033":false,', b'"_frame":0,', b'"v2":"AA",'):
+                bad = frame.replace(b'"v3":', extra+b'"v3":')
+                self.assertEqual(json.loads(send(bad))["error"]["code"], -32602)
+            with sqlite3.connect(db) as writer:
+                writer.execute("UPDATE nested_calls SET receipt_id=3")
+            with self.assertRaises(ValueError):
+                client.cite_envelope(outer)
 
     def test_citation_cap_is_independent_of_window_size(self):
         # The verbose checked window can exceed the cap while the packed
@@ -559,6 +679,25 @@ class Stdio(unittest.TestCase):
         full = subprocess.check_output([*cli[:-1], "4096"])
         exact = len(full.rstrip(b"\n"))
         self.assertEqual(json.loads(full)["findings"], page["findings"] + tail["findings"])
+        index_cli = [*cli, "--selection", "index", "--total-budget", "1024"]
+        packet_cli = [*cli, "--selection", "packet"]
+        response = subprocess.check_output(packet_cli)
+        binary = base64.urlsafe_b64decode(json.loads(response)["p1"] + "===")
+        self.assertEqual(binary[:2], b"p1")
+        charge = 10 + sum(len(os.fsencode(x))+1 for x in packet_cli) + len(response) + len(binary)
+        self.assertEqual(int.from_bytes(binary[2:4], "big"), charge)
+        self.assertLessEqual(charge, 1024)
+        self.assertGreater(binary[4] >> 2, 0)
+        for extra in [["--snapshot", "0"*64], ["--compact"], ["--total-budget", "4096"]]:
+            self.assertNotEqual(subprocess.run(packet_cli + extra, capture_output=True).returncode, 0)
+        raw_index = subprocess.check_output(index_cli)
+        index = json.loads(raw_index)
+        self.assertEqual(index["spent"], len(raw_index) + sum(len(os.fsencode(x))+1 for x in index_cli))
+        self.assertEqual(index["coverage"], "complete")
+        for code, (item, f) in enumerate(zip(index["findings"], json.loads(full)["findings"], strict=True)):
+            digest = hashlib.sha256(json.dumps(f, separators=(",", ":")).encode()).digest()
+            self.assertEqual(expand_index(item), (f["run"], code, f["journal_sha256"], digest,
+                             [(f["anchor"], [r[0] for r in f["citations"]])]))
         compact_cli = [*cli, "--snapshot", pin, "--compact", "--total-budget", "1024"]
         raw = subprocess.check_output(compact_cli)
         small = json.loads(raw)
@@ -574,6 +713,35 @@ class Stdio(unittest.TestCase):
                 p.schemas = {t["name"]: t["outputSchema"] for t in p.rpc("tools/list")["tools"]}
                 def read(**kw):
                     return p.call("trace_investigate", budget=1024, **kw)["structuredContent"]
+                params = dict(name="trace_investigate", arguments=dict(selection="packet", budget=1024))
+                reply = p.rpc("tools/call", params)
+                value = reply["structuredContent"]
+                if SCHEMA:
+                    Draft202012Validator(p.schemas["trace_investigate"]).validate(value)
+                raw = base64.urlsafe_b64decode(value["p1"] + "===")
+                self.assertEqual(raw[:2], b"p1")
+                frame = dict(jsonrpc="2.0", id=p.seq, method="tools/call",
+                             params=dict(_meta=META, **params) if modern else params)
+                answer = dict(jsonrpc="2.0", id=p.seq, result=reply)
+                total = 10 + len(raw) + len(json.dumps(frame).encode()) + 2
+                total += len(json.dumps(answer, separators=(",", ":")).encode())
+                self.assertEqual(int.from_bytes(raw[2:4], "big"), total)
+                self.assertLessEqual(total, 1024)
+                for selection in ("index", "linked"):
+                    params = dict(name="trace_investigate", arguments=dict(
+                        selection=selection, total_budget=4096, budget=1024))
+                    reply = p.rpc("tools/call", params)
+                    self.assertEqual(reply["content"], [])
+                    chosen = reply["structuredContent"]
+                    if SCHEMA:
+                        Draft202012Validator(p.schemas["trace_investigate"]).validate(chosen)
+                    self.assertIsNone(chosen["next_cursor"])
+                    self.assertEqual(chosen["coverage"], "complete")
+                    if selection == "index":
+                        self.assertEqual(chosen["findings"], index["findings"])
+                    else:
+                        self.assertEqual([expand_finding(x) for x in chosen["findings"]],
+                                         json.loads(full)["findings"])
                 self.assertEqual(read(), page)
                 self.assertEqual(read(snapshot=pin, cursor=cursor), tail)
                 self.assertEqual(read(snapshot="0"*64)["error"], "stale_snapshot")
@@ -603,6 +771,10 @@ class Stdio(unittest.TestCase):
         self.assertEqual(json.loads(failed.stdout)["error"], "invalid_evidence")
         denied = subprocess.run(compact_cli, capture_output=True)
         self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
+        for selection in ("index", "linked", "packet"):
+            denied = subprocess.run([*cli, "--selection", selection, "--total-budget", "1024"],
+                                    capture_output=True)
+            self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
 
     def test_investigate_latest_command_and_empty_scope(self):
         db = self.root / "commands.db"

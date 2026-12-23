@@ -2,10 +2,32 @@ use super::*;
 use evidence_ledger::Ledger;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Selection {
+    #[default]
+    Chronological,
+    Linked,
+    Packet,
+    Index,
+}
+
+impl Selection {
+    pub fn parse(name: Option<&str>) -> Result<Self> {
+        match name {
+            None => Ok(Self::Chronological),
+            Some("linked") => Ok(Self::Linked),
+            Some("packet") => Ok(Self::Packet),
+            Some("index") => Ok(Self::Index),
+            _ => Err(Error::invalid("Use selection linked, index or packet")),
+        }
+    }
+}
+
 /// Optional trusted host settings. Never deserialize journal paths or
 /// transport byte counts from a tool request.
 #[derive(Default, Clone)]
 pub struct Investigation {
+    pub selection: Selection,
     pub journals: Option<PathBuf>,
     pub compact: bool,
     pub total_budget: Option<usize>,
@@ -14,6 +36,7 @@ pub struct Investigation {
 }
 
 pub(super) struct Page {
+    one_shot: bool,
     limit: usize,
     budget: usize,
     total: Option<usize>,
@@ -58,6 +81,7 @@ impl Page {
         out["next_cursor"] = Value::Null;
         out["findings"] = json!([]);
         Ok(Self {
+            one_shot: host.selection != Selection::Chronological,
             limit,
             budget,
             total,
@@ -151,16 +175,53 @@ impl Page {
         }
     }
 
-    pub fn push(&mut self, item: Value, run: i64, id: i64, more: bool) -> Result<bool> {
-        let used = self.used + item.to_string().len() + usize::from(!self.items.is_empty());
-        let terminal = self
-            .total
-            .is_some_and(|cap| cap.saturating_sub(self.debit) < 1024);
+    // Grow one run at a time. Keep the last whole prefix if the next
+    // checked chain or its receipt would exceed either byte cap.
+    pub fn push_index(&mut self, item: Value, run: i64, more: bool, last: bool) -> Result<bool> {
+        let replace = self.items.last().is_some_and(|v| v["i1"][0] == run);
+        if !replace && self.items.len() == self.limit {
+            self.out = self
+                .envelope(0, 0, false, self.used, "limit")?
+                .ok_or_else(invalid)?;
+            return Ok(false);
+        }
+        let mut used = self.used + item.to_string().len();
+        if replace {
+            used -= self.items.last().unwrap().to_string().len();
+        } else if !self.items.is_empty() {
+            used += 1;
+        }
         let coverage = if !more {
             "complete"
-        } else if terminal {
+        } else if last {
+            "limit"
+        } else {
             "budget"
-        } else if self.items.len() + 1 == self.limit {
+        };
+        let Some(out) = self.envelope(0, 0, false, used, coverage)? else {
+            if self.items.is_empty() {
+                self.out["coverage"] = json!("budget");
+            }
+            return Ok(false);
+        };
+        if replace {
+            self.items.pop();
+        }
+        self.items.push(item);
+        self.out = out;
+        self.used = used;
+        Ok(true)
+    }
+
+    pub fn push(&mut self, item: Value, run: i64, id: i64, more: bool) -> Result<bool> {
+        let used = self.used + item.to_string().len() + usize::from(!self.items.is_empty());
+        let terminal = self.one_shot
+            || self
+                .total
+                .is_some_and(|cap| cap.saturating_sub(self.debit) < 1024);
+        let coverage = if !more {
+            "complete"
+        } else if (self.one_shot || !terminal) && self.items.len() + 1 == self.limit {
             "limit"
         } else {
             "budget"

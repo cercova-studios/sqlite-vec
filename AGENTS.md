@@ -22,6 +22,32 @@ Run `python3 scripts/bootstrap.py` for a read-only prerequisite report.
   No Codex account, private memory, global skill installation or chat access is
   required to follow the repository guidance.
 
+## Check work in progress before building
+
+Before starting a feature, experiment or substantial refactor, check who is
+already solving the problem, even in other files. Use the
+[integration roadmap](https://github.com/cercova-studios/sqlite-vec/wiki/Integration-Roadmap)
+and the [workflow checklist](.agents/skills/sqlite-vec-workflow/SKILL.md#check-work-in-progress).
+For a small fix, limit the check to the affected area.
+
+1. Coordinate overlapping work with its owner. Identify the component that
+   should own the change and the consumers that depend on it.
+2. Reuse tests and experiment harnesses. Reuse results only when the revision,
+   workload and acceptance criteria still apply.
+
+## Keep the architecture cohesive
+
+Choose the simplest design that preserves correctness and existing guarantees.
+First remove unnecessary work. Prefer reusing, composing or extending existing
+capabilities, in that order. Explain the gap before adding a dependency,
+interface or primitive. Introduce a subsystem only when the existing boundaries
+cannot support the requirement.
+
+For structural changes, walk through two plausible follow-ups. Favor a design
+that keeps each change local without building speculative features. Identify
+what can be consolidated or retired. For parallel implementations, state why
+they need to be independent and when to retire them.
+
 ## Preserve the boundaries
 
 Keep the C core dependent only on SQLite. Optional Rust adapters, Lance storage,
@@ -37,6 +63,9 @@ explicit paths. Use an isolated checkout when another agent is changing sources
 needed for your baseline. Never discard their work to make a build pass.
 
 ## Finish with evidence
+
+At handoff, record the revision, results, blockers and next owner on the
+relevant issue when authorized. Otherwise include them in the local handoff.
 
 Reproduce issues before fixes and test the affected public interface. The native
 bootstrap runs C unit and disposable in-memory vector/FTS checks; it does not

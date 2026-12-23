@@ -62,12 +62,10 @@ pub(crate) fn manifest(
     if !db.table_exists(None, "manifest")? {
         return Ok(None);
     }
+    // Reuse the statement on the window connection. Read the pin in this transaction.
     let (bound, pin, n, version): (String, String, u64, String) = db
-        .query_row(
-            "SELECT scope,snapshot,events,version FROM manifest",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
+        .prepare_cached("SELECT scope,snapshot,events,version FROM manifest")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
                 Error::new("wrong_store", "Unknown agent trace version")

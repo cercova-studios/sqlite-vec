@@ -51,6 +51,105 @@ parent outcome stays unknown. Recovery always stays unknown.
    classes are exhausted from this position. On `stale_snapshot`, restart
    from page one. Keep results from different snapshots separate.
 
+### Choose evidence for one small exchange
+
+Use `--selection packet` when the recipient needs citations without
+access to the journal. For example, run
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection packet --budget 1024
+```
+
+For MCP, call `trace_investigate` with
+`{"selection":"packet","budget":1024}`. Add `snapshot` to require a
+specific store revision. Omit the cursor, compact flag and repeat grouping.
+The finding limit defaults to 32. The budget is 1,024–16,384 bytes.
+If you also supply `total_budget`, use the same value.
+
+The result is `{"p1":"…"}` in CLI JSON or MCP `structuredContent`.
+The string encodes the binary delivery as unpadded base64url.
+`trace_store::decode_packet` takes those decoded bytes. It returns the
+named findings, source and journal pins, full citations, coverage,
+unknown recovery and total bytes spent. It needs neither a database nor
+a journal. Trust the server for the source checks. The packet contains
+record hashes and locations, so checking the original text still requires
+the source.
+
+For a bounded exchange, use the Rust client as follows.
+
+1. Serialize the request. Count CLI arguments including the executable and
+   each terminating NUL, or count the MCP request including its line ending.
+   Call `PacketRequest::admit(scope, pin, limit, budget, request_bytes, error_bound)`
+   before sending. Supply a trusted upper bound for the entire error reply
+   and any error delivery. Stop on refusal. The server cannot recover
+   bytes already sent by a caller that skips this check.
+2. Charge `plan()` once. Its bytes are ASCII `p1`, the unsigned LEB128
+   length of the UTF-8 scope, the scope, a one-byte limit, a big-endian
+   two-byte budget and the optional 32-byte snapshot digest.
+3. Check the response envelope and request ID. Count the full response
+   including its line ending. On success, call
+   `finish(&result, response_bytes)` with the CLI object or MCP structured
+   result. Forward the returned bytes once. On failure, count the actual
+   error and stop. Never reset the budget for a retry.
+
+The cap includes that plan, one exchange and one binary delivery.
+Setup and discovery are separate. Expanding to named JSON is local.
+Sending expanded JSON or a second copy costs extra. Longer arguments,
+MCP metadata, whitespace and request IDs reduce space for evidence.
+The server takes whole findings in linked-first order. Check `coverage`
+for `complete`, `limit` or `budget`. A partial page can be empty and
+cannot establish absence. A larger investigation needs its own budget.
+
+### Choose linked citations or a local journal index
+
+Use `--selection linked` to prioritize failures with a verified call or
+parent link. The server ranks candidates before the row limit, verifies
+each selected chain and returns full `f1` citations. A linked failure can
+take more bytes than a standalone failure. Use chronological paging when
+you need every finding.
+
+If your Rust client already has the exact journal bytes, use
+`--selection index` to locate more failures in one exchange.
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection index --budget 1024 --total-budget 1024
+```
+
+For MCP, call `trace_investigate` with
+`{"selection":"index","budget":1024,"total_budget":1024}`.
+The linked and index selections require a cumulative budget and return one page. Omit the
+cursor and repeat grouping. You can include a snapshot pin. Selection
+determines the output format even when `compact` is set. Rust callers
+constructing `Investigation` explicitly can use
+`selection: Selection::Chronological` to keep the default behavior.
+
+The index accepts no `limit`. It covers at most 128 failures in 32 runs,
+in run and event order. Each entry in `findings` represents one run.
+Check `coverage` even when `next_cursor` is null. Both `budget` and
+`limit` indicate a partial result. Recovery remains unknown.
+
+1. Check the response scope, snapshot and coverage on the trusted connection.
+2. For each item, read `i1` as `[run, harness, encoded]`. Select the local
+   journal prefix for that run. The harness codes are 0 for Codex and
+   1 for Claude Code.
+3. Call `trace_store::resolve_index(&item, &journal_bytes)?` for the named
+   findings. The reader hashes the entire prefix and decodes events through
+   the last referenced record. It rejects changed or appended bytes and
+   mismatched findings. Use only the original prefix for a growing journal.
+
+The exchange budget includes the successful request and response. Local
+journal reads and expanded results stay in the client. Transferring a
+journal or forwarding the expanded answer costs additional bytes.
+
+The unpadded base64url payload starts with the 32-byte journal SHA-256
+and the 32-byte SHA-256 of the concatenated compact named finding objects
+in server field order, without separators. Each subsequent unsigned LEB128
+tag encodes the positive anchor ID delta from the previous anchor (initially
+zero) in the high bits and the number of other events in the low two bits.
+Read that many ZigZag-encoded unsigned LEB128 offsets relative to the
+anchor, in event order. These checks detect mismatches. They do not
+authenticate the server.
+
 ### Fit general findings into a small exchange
 
 Use `investigate --compact --budget 1024 --total-budget 1024` with your
@@ -314,6 +413,11 @@ bytes. The returned JSON has no newline. This direct path starts at the
 pinned request and ends at the delivered citations. Wrapping an additional
 MCP exchange between those endpoints consumes a separate transfer.
 
+Use `cite --exact-ids` or `WindowReader::cite_exact` to require every
+observation ID in source order, including siblings on the same line.
+This mode checks the window at 16,384 bytes internally. Only the compact
+request, framing and final JSON count against the transfer budget.
+
 ### Deliver checked citations through MCP
 
 Use `trace_cite` on a trusted, dedicated stdio connection when you already
@@ -351,6 +455,64 @@ whitespace and per-request metadata can prevent delivery at 1 KiB.
 Increase the budget explicitly when needed. The client must check the
 actual total even when the server accepts a request.
 
+#### Keep the exact JSON with a local store
+
+If the host already has read access to the same pinned database, it can
+choose one route before sending anything. Configure the executable,
+database and scope in trusted host code. Never take them from tool input.
+
+```python
+body, route, spent = client.cite_or_direct(
+    outer_json_bytes, store="./trace-store", db="db", scope="study"
+)
+```
+
+Use a dedicated connection and the same compact request as v1. The
+reference client estimates a conservative maximum using the actual MCP
+request, up to four records and the widest fields for every requested ID.
+It can choose direct delivery even when a smaller actual reply would fit.
+The error allowance assumes a trusted endpoint with errors of at most 512
+bytes. Startup and discovery are separate.
+
+- `mcp` counts the outer request, both framed messages and the final JSON.
+- `direct` sends no MCP message. The native CLI reads the original request
+  at EOF and returns the final JSON. The charge includes argv terminators
+  and the output newline. Keep paths short and count any additional
+  forwarding separately.
+
+Both routes return the same citation fields. An error ends the attempt.
+Use `client.cite` when MCP is mandatory or you need the extra window fields.
+
+#### Standalone MCP with compact JSON envelopes (v3)
+
+Use v3 when the recipient accepts compact JSON and needs to restore the
+named citations locally. It makes one `trace_cite` call without a local
+store or CLI fallback. Supply all observation IDs in source order.
+
+```python
+outer = citation_wire.encode_envelope(request)
+delivery, spent = client.cite_envelope(outer)
+request_json, citation_json, evidence = citation_wire.decode_envelope(delivery)
+```
+
+The outer request and delivery are each one compact UTF-8 JSON object
+`{"v3":"…"}` without whitespace or a line ending. The string is the
+unpadded base64url encoding of the corresponding v2 body without its
+outer length prefix. The delivery retains the embedded request length.
+Use the outer object as the tool arguments. The server returns the v1
+record encoding under `structuredContent.v3`. The client checks the IDs
+and anchor before combining the framed request and records for delivery.
+
+The budget includes both envelopes and both MCP frames with line feeds.
+Keep the metadata and request ID in the count. The client reserves 512
+bytes for a trusted error response and stops on the first failure.
+Longer IDs or metadata can prevent delivery. Setup and discovery are
+separate. The decoder restores the standard compact request field order
+(`snapshot`, `scope`, `run`, `ids`, `anchor`, `budget`) and the exact v1
+citation JSON. It does not preserve arbitrary input whitespace or key order.
+Use trusted transport and check the restored request against your expected
+investigation. Forwarding the expanded documents costs additional bytes.
+
 #### Packed client frames (v2)
 
 Use v2 only when both ends accept binary frames. Keep the same dedicated
@@ -367,7 +529,7 @@ The server compares the encoded IDs with the checked window. The client
 counts the packed request, every stdio exchange with LF and the packed
 delivery. Decode the delivery locally before using any evidence. Decoding
 checks membership and restores the v1 citation JSON and evidence packet.
-If you transfer JSON at either boundary, use v1 accounting instead.
+Use v1 for named JSON at both boundaries or v3 for compact JSON envelopes.
 
 Each binary frame starts with a two-byte big-endian body length. The
 request body uses the v1 snapshot, run, anchor and budget encoding,
@@ -395,6 +557,34 @@ reuse replies across connections.
    bits of each tag use the compact window codes. Bit 6 adds a ZigZag-encoded
    exit code after the tag. Bit 7 marks the last observation in the record.
    Repeat through the end of the response.
+
+### Account for a Rust client answer
+
+For a named `trace_window` response, check the JSON-RPC request ID and pass
+the response's `result` object to `trace_store::window_receipt::named_window`.
+It returns the borrowed structured packet and its size in bytes for
+`Window::packet_bytes`. The client compares the text copy with the serialized
+packet and parses the text only if the bytes differ. Mismatched content,
+duplicate keys in the text and tool errors fail the check. Compact responses
+have no text copy and use the compact decoding procedure above.
+
+After verifying the evidence, pass the exact logical request bytes and
+ordered `Window` projections to `trace_store::window_receipt::encode`.
+The returned `Answer` contains the projected JSON body and an in-memory
+receipt. Use `encode_without_receipt(&windows)` for the same body without
+hashing or accounting. Both functions expect verified inputs. Neither
+function checks lineage or grants access to a store.
+
+Count each source record once per window, even when it has several cited
+observations. Use decoded packet sizes for compact responses. Only a
+verified successful correction counts as recovered. A zero recovery
+count can include unknown outcomes.
+
+The receipt hashes the answer body and counts logical request and response
+bytes. It excludes transport framing, discovery and retries. Measure these
+separately for a transfer limit. Use `observation` to record elapsed
+nanoseconds and peak resident bytes separately from the deterministic
+receipt. The library sends and persists neither record.
 
 ### Read older agent stores
 
@@ -719,7 +909,7 @@ count, byte position and SHA-256 of the entire file, including skipped scopes.
 | `trace_query` | `{"sql":"SELECT id FROM events WHERE run=? ORDER BY seq","params":[1],"limit":2}` | IDs 10 and 11, then 12 and 13 when repeated with `cursor` set to `next_cursor` |
 | `trace_fetch` | `{"run":1,"id":12}` | Event and byte citation. An absent ID returns `returned=0` and `event=null` |
 | `trace_window` | Supply `snapshot`, `run`, `id` and `budget` | [Checked evidence for one call](#check-the-evidence-for-one-call) |
-| `trace_cite` | Supply one encoded investigation, `v1` or `v2` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
+| `trace_cite` | Supply one encoded investigation, `v1`, `v2` or `v3` | [Complete citations within a transfer budget](#deliver-checked-citations-through-mcp) |
 | `trace_report` | `{}` or `{"html":true}` | Retry summary or a standalone HTML string. The client decides where to save it |
 
 The host selects one trusted database and scope. Each call starts a fresh

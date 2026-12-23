@@ -18,6 +18,11 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
   investigate     Discover cited failures. --budget 1024..16384 [--limit 1..32]
                   [--journals MANIFEST] Group repeats from pinned sources.
                   [--compact] Use f1 findings or g1 repeat groups.
+                  [--selection packet] Self-contained p1. --budget includes
+                  the binary plan, exchange and one binary delivery.
+                  [--selection linked|index] One page with --total-budget.
+                  Prefer linked f1 findings or return i1 event IDs for local
+                  journal expansion. Omit --limit for index. No cursor or journals.
                   [--total-budget 1024..1048576] Count successful CLI exchanges.
                   Continue with --snapshot SHA256 --cursor TOKEN.
   query           Run one read-only SELECT with --sql SQL or stdin.
@@ -26,6 +31,7 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
                   --html or --html-json exports one page including SQL and bindings.
   fetch           Retrieve one event and citation with --run N --id N.
   cite            Read {snapshot,scope,run,ids,anchor,budget} as JSONL. Return checked citations.
+                  [--exact-ids] Require all observation IDs in source order.
   window          Check linked agent evidence with --snapshot SHA256 --run N --id N --budget 1024..16384 [--compact].
   report          Summarize retries. Use --html or --html-json for an offline report.
 Reads accept --snapshot SHA256. Returns JSON by default. Exit codes 0 success, 1 error, 2 usage.
@@ -49,6 +55,7 @@ fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
             "limit",
             "cursor",
             "journals",
+            "selection",
             "compact",
             "total-budget",
         ],
@@ -65,7 +72,7 @@ fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
             "html-json",
         ],
         "fetch" => &["db", "scope", "snapshot", "run", "id"],
-        "cite" => &["db", "scope"],
+        "cite" => &["db", "scope", "exact-ids"],
         "window" => &["db", "scope", "snapshot", "run", "id", "budget", "compact"],
         "report" => &["db", "scope", "snapshot", "html", "html-json"],
         "analyze" => &["scope", "verify", "html"],
@@ -84,7 +91,10 @@ fn option(
     if !valid.contains(&key) {
         return Err("Unsupported option".into());
     }
-    let value = if matches!(key, "html" | "html-json" | "input-json" | "compact") {
+    let value = if matches!(
+        key,
+        "html" | "html-json" | "input-json" | "compact" | "exact-ids"
+    ) {
         if val.is_some() {
             return Err(format!("--{key} takes no value"));
         }
@@ -352,6 +362,9 @@ fn execute(action: &str, args: &Args) -> Result<Value> {
         "describe" => Request::Describe {},
         "investigate" => Request::Delivery {
             host: trace_store::Investigation {
+                selection: trace_store::Selection::parse(
+                    args.get("selection").map(String::as_str),
+                )?,
                 journals: args.get("journals").map(Into::into),
                 compact: args.contains_key("compact"),
                 total_budget: args
@@ -431,13 +444,12 @@ fn cite(args: &Args) -> Result<()> {
         if (&mut stream).take(16385).read_until(b'\n', &mut input)? == 0 {
             return Ok(());
         }
-        let mut output = reader.cite(
-            Path::new(&args["db"]),
-            &args["scope"],
-            &input,
-            argv + 1,
-            || false,
-        )?;
+        let path = Path::new(&args["db"]);
+        let mut output = if args.contains_key("exact-ids") {
+            reader.cite_exact(path, &args["scope"], &input, argv + 1, || false)?
+        } else {
+            reader.cite(path, &args["scope"], &input, argv + 1, || false)?
+        };
         output.push(b'\n');
         stdout.write_all(&output)?;
         stdout.flush()?;

@@ -30,6 +30,29 @@ fn too_large() -> Error {
     )
 }
 
+impl Investigation {
+    fn parse(scope: &str, input: &[u8]) -> Result<Self> {
+        if input.len() > 16384 {
+            return Err(too_large());
+        }
+        // Decode into a closed struct before any map can collapse duplicate keys.
+        let q: Self = serde_json::from_slice(input)
+            .map_err(|_| Error::invalid("Expected snapshot, scope, run, anchor, ids and budget"))?;
+        if q.scope != scope {
+            return Err(Error::new("wrong_scope", "Use the configured scope"));
+        }
+        if !(1024..=16384).contains(&q.budget) {
+            return Err(Error::invalid("Use a budget of 1024–16384 bytes"));
+        }
+        if q.ids.is_empty() || q.ids.len() > 512 || !q.ids.contains(&q.anchor) {
+            return Err(Error::invalid(
+                "Include the anchor in the ordered evidence IDs",
+            ));
+        }
+        Ok(q)
+    }
+}
+
 impl WindowReader {
     /// Return one compact JSON document. Charge the exact input plus any
     /// transport overhead (including output framing) supplied by the host.
@@ -41,21 +64,32 @@ impl WindowReader {
         overhead: usize,
         cancelled: impl Fn() -> bool + Send + 'static,
     ) -> Result<Vec<u8>> {
-        if input.len() > 16384 {
-            return Err(too_large());
-        }
-        // Deserialize directly into the closed struct. Duplicate and unknown
-        // keys must fail before any conversion to a JSON map.
-        let q: Investigation = serde_json::from_slice(input)
-            .map_err(|_| Error::invalid("Expected snapshot, scope, run, anchor, ids and budget"))?;
-        if q.scope != scope {
-            return Err(Error::new("wrong_scope", "Use the configured scope"));
-        }
-        if q.ids.is_empty() || q.ids.len() > 512 || !q.ids.contains(&q.anchor) {
-            return Err(Error::invalid(
-                "Include the anchor in the ordered evidence IDs",
-            ));
-        }
+        self.deliver(path, scope, input, overhead, false, cancelled)
+    }
+
+    /// Require every observation ID in source order, including siblings.
+    /// Only the canonical request and response cross the local boundary.
+    pub fn cite_exact(
+        &mut self,
+        path: &Path,
+        scope: &str,
+        input: &[u8],
+        overhead: usize,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Vec<u8>> {
+        self.deliver(path, scope, input, overhead, true, cancelled)
+    }
+
+    fn deliver(
+        &mut self,
+        path: &Path,
+        scope: &str,
+        input: &[u8],
+        overhead: usize,
+        exact: bool,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Vec<u8>> {
+        let q = Investigation::parse(scope, input)?;
         let available = q
             .budget
             .checked_sub(input.len())
@@ -68,7 +102,8 @@ impl WindowReader {
             Request::Window {
                 run: q.run,
                 id: q.anchor,
-                budget: q.budget,
+                // Like trace_cite, the full checked window stays in process.
+                budget: if exact { 16384 } else { q.budget },
                 compact: false,
             },
             cancelled,
@@ -88,11 +123,11 @@ impl WindowReader {
             }
         }
         if !citations.iter().map(|c| c.0).eq(q.ids.iter().copied())
-            && packet["linked_ids"] != serde_json::json!(q.ids)
+            && (exact || packet["linked_ids"] != serde_json::json!(q.ids))
         {
             return Err(Error::new(
                 "invalid_evidence",
-                "Use the complete linked IDs or all observations in source order",
+                "Check the requested IDs and include all observations in source order",
             ));
         }
         let body = serde_json::to_vec(&Delivery {

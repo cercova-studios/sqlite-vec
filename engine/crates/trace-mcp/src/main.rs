@@ -31,6 +31,7 @@ fn tools() -> Vec<Tool> {
             json!({"budget":{"type":"integer","minimum":1024,"maximum":16384},
                 "limit":{"type":"integer","minimum":1,"maximum":32,"default":32},
                 "group_repeats":{"type":"boolean","description":"Requires host-selected journals. Check matching requests and intervening diagnostic reads."},
+                "selection":{"type":"string","enum":["linked","index","packet"],"description":"One page without group_repeats or cursor. packet returns self-contained p1. Decode base64url without padding then use trace_store::decode_packet. budget counts binary plan, exchange and one binary delivery. linked and index require total_budget. linked prioritizes verified links in f1. index requires local journals for trace_store::resolve_index. Omit limit for index."},
                 "compact":{"type":"boolean","description":"Each f1 is [run,anchor,harness,exit,parent,tool,records,digests]. Decode in page order. Only the first finding per run per page includes the journal digest. See the trace store guide for codes. With group_repeats, g1 gives counts [sessions,failures,without_verified_repeat,groups]. Each g is [run,harness,journal_sha256,attempts]. Attempts are [request,failure,next,status,target,reads]. Reads are [request,result,comparison,prior,target]. Locations are line or [line,block]."},
                 "total_budget":{"type":"integer","minimum":1024,"maximum":1048576,"description":"Cumulative successful stdio bytes across this cursor chain. Structured output only."},
                 "cursor":{"type":"string","maxLength":114}}),
@@ -69,7 +70,7 @@ fn tools() -> Vec<Tool> {
         ),
         (
             "trace_cite",
-            "Send one pinned investigation using v1 JSON or v2 packed client framing. Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
+            "Send one pinned investigation. Use v1 for named JSON, v2 for binary frames or v3 for compact JSON envelopes with local decoding. Returns complete checked citations only. Use trace_window for journal metadata or partial coverage.",
             json!({"v1":{"type":"string","minLength":47,"maxLength":1024,"pattern":"^[A-Za-z0-9_-]+$"}}),
             vec![],
             json!({"v1":{"type":"string"}}),
@@ -92,7 +93,8 @@ fn tools() -> Vec<Tool> {
             "required":required,"additionalProperties":false});
             if name == "trace_cite" {
                 schema["properties"]["v2"] = json!({"type":"string","maxLength":8192,"minLength":51,"pattern":"^[A-Za-z0-9_-]+$"});
-                schema["oneOf"] = json!([{"required":["v1"]},{"required":["v2"]}]);
+                schema["properties"]["v3"] = schema["properties"]["v2"].clone();
+                schema["oneOf"] = json!([{"required":["v1"]},{"required":["v2"]},{"required":["v3"]}]);
             }
             let mut ann = ToolAnnotations::default();
             ann.read_only_hint = Some(true);
@@ -112,6 +114,8 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     let required: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
     let mut success = json!({"required":required});
     if name == "trace_investigate" {
+        fields["p1"] = json!({"type":"string","maxLength":16384});
+        success = json!({"oneOf":[success,{"required":["p1"]}]});
         fields["spent"] = json!({"type":"integer","minimum":0});
         fields["selection_sha256"] = json!({"type":"string"});
         fields["observed"] = json!({"type":"object"});
@@ -119,7 +123,8 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     }
     if name == "trace_cite" {
         fields["v2"] = json!({"type":"string"});
-        success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]}]});
+        fields["v3"] = json!({"type":"string"});
+        success = json!({"oneOf":[{"required":["v1"]},{"required":["v2"]},{"required":["v3"]}]});
     }
     if name == "trace_report" {
         success["oneOf"] = json!([{"required":["html"]},{"required":["outcomes","failures"]}]);
@@ -420,6 +425,12 @@ impl Server {
         };
         let mut host = trace_store::Investigation {
             journals,
+            selection: match args.remove("selection") {
+                None => trace_store::Selection::default(),
+                Some(Value::String(s)) => trace_store::Selection::parse(Some(&s))
+                    .map_err(|_| invalid("Use selection linked, index or packet"))?,
+                _ => return Err(invalid("Use selection linked, index or packet")),
+            },
             compact: match args.remove("compact") {
                 None => false,
                 Some(Value::Bool(b)) => b,
@@ -427,7 +438,11 @@ impl Server {
             },
             ..Default::default()
         };
-        if let Some(cap) = args.remove("total_budget") {
+        let cap = args.remove("total_budget").or_else(|| {
+            (host.selection == trace_store::Selection::Packet)
+                .then(|| args.get("budget").cloned().unwrap_or(Value::Null))
+        });
+        if let Some(cap) = cap {
             let size = |v: Value| {
                 v.as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -496,7 +511,8 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
         params["name"] = json!("");
         params["arguments"] = json!({});
     } else if params["name"] == "trace_investigate"
-        && params["arguments"].get("total_budget").is_some()
+        && (params["arguments"].get("total_budget").is_some()
+            || params["arguments"]["selection"] == "packet")
     {
         if params["arguments"].get("_frame").is_some() {
             params["name"] = json!("");
@@ -506,7 +522,7 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
     } else if params["name"] == "trace_cite" {
         if let Some(args) = params.get_mut("arguments").and_then(Value::as_object_mut) {
             // Never trust a caller-supplied frame length.
-            if args.len() == 1 && (args.contains_key("v1") || args.contains_key("v2")) {
+            if args.len() == 1 && ["v1", "v2", "v3"].iter().any(|key| args.contains_key(*key)) {
                 args.insert("_frame".into(), json!(frame.len()));
             } else {
                 args.clear();
