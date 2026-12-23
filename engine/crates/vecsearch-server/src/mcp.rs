@@ -52,8 +52,14 @@ fn graph_schema(op: &str) -> Value {
         "required":["index","query"],"additionalProperties":false})
 }
 
-fn build_tools(allow_writes: bool) -> Vec<Tool> {
+fn build_tools(allow_writes: bool, graph_read: bool) -> Vec<Tool> {
     let defs = [
+        (
+            "graph_read",
+            "Evaluate a scoped graph read with a work and full response byte allowance.",
+            crate::graph_read::schema(),
+            true,
+        ),
         (
             "indices",
             "List all indices with doc counts and settings (TOON output).",
@@ -186,6 +192,7 @@ fn build_tools(allow_writes: bool) -> Vec<Tool> {
     ];
 
     defs.into_iter()
+        .filter(|(name, ..)| *name != "graph_read" || graph_read)
         .filter(|(_, _, _, read_only)| *read_only || allow_writes)
         .map(|(name, desc, schema, ro)| {
             let mut ann = ToolAnnotations::default();
@@ -265,6 +272,9 @@ impl ServerHandler for McpServer {
         let name = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
         self.validate(&name, &args)?;
+        if name == "graph_read" {
+            return crate::graph_read::mcp(self.engine.clone(), args, context).await;
+        }
         let control = Arc::new(vecsearch_core::graph::Control::default());
         let worker = control.clone();
         let engine = self.engine.clone();
@@ -417,10 +427,10 @@ impl ServerHandler for McpServer {
     }
 }
 
-pub async fn serve_mcp(engine: Arc<Engine>, allow_writes: bool) -> Result<(), String> {
+pub async fn serve_mcp(engine: Arc<Engine>, allow_writes: bool, graph_read: bool) -> Result<(), String> {
     let server = McpServer {
         engine,
-        tools: build_tools(allow_writes),
+        tools: build_tools(allow_writes, graph_read),
     };
     let (transport, forward) = crate::frames::stdio();
     let service = server.serve(transport).await.map_err(|e| e.to_string())?;

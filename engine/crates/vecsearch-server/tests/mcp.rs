@@ -15,6 +15,15 @@ fn with_data(
     flags: &[&str],
     check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
 ) {
+    with_encoder(dir, flags, Value::to_string, check);
+}
+
+fn with_encoder(
+    dir: &std::path::Path,
+    flags: &[&str],
+    encode: impl Fn(&Value) -> String,
+    check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
+) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
         .arg("--data-dir")
         .arg(dir)
@@ -38,7 +47,7 @@ fn with_data(
     let mut rpc = |method: &str, params: Value| {
         id += 1;
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        writeln!(input, "{msg}").unwrap();
+        writeln!(input, "{}", encode(&msg)).unwrap();
         let line = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["id"], id, "{response}");
@@ -504,4 +513,70 @@ fn scoped_traversals_match_shared_graph_cases() {
             }
         }
     }
+}
+
+#[test]
+fn graph_read_denials_preserve_document_and_file_state() {
+    let dir = graph_fixture();
+    let path = dir.path().join("denied.db");
+    let before = common::run(dir.path(), &["get", "demo", "graph"]);
+    let query = |text: &str| {
+        json!({"work":1000000,"bytes":4096,"request":{
+        "generation":1,"node_type":"Function","edge_type":"CALLS","cypher":text}})
+    };
+    let call = |q: &Value| json!({"name":"graph_read","arguments":{"index":"demo","query":q}});
+    let attach = format!("ATTACH DATABASE '{}' AS extra", path.display());
+    let mut unknown = query("MATCH (n:Function) RETURN n.id");
+    unknown["unexpected"] = json!("restricted");
+    let bad = [
+        unknown,
+        query("MATCH (n:Function) RETURN n.id; DELETE n"),
+        query(&attach),
+        query("MATCH (n:Function) DELETE n"),
+        query("CALL readfile('restricted')"),
+    ];
+    let denied = |response: &Value| {
+        assert!(response["error"]["category"].is_string(), "{response}");
+        assert!(response.get("result").is_none());
+        assert!(!response.to_string().contains("restricted"));
+    };
+    session(&[], |rpc| {
+        assert_eq!(rpc("tools/call", call(&bad[0]))["error"]["code"], -32602)
+    });
+    let data = dir.path().join("data");
+    for q in &bad {
+        let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+        assert!(!out.status.success());
+        denied(&serde_json::from_slice(&out.stdout).unwrap());
+    }
+    let mut tiny = bad[1].clone();
+    tiny["bytes"] = json!(1);
+    let out = common::cli(dir.path(), &["graph_read", "demo", &tiny.to_string()]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("output_limit"));
+    with_data(&data, &["--graph-read"], |rpc| {
+        for q in &bad {
+            let response = rpc("tools/call", call(q));
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            denied(&response["result"]["structuredContent"]);
+        }
+        assert_eq!(rpc("tools/call", call(&tiny))["error"]["code"], -32602);
+        assert_eq!(
+            rpc("tools/call", json!({"name":"bulk","arguments":{}}))["error"]["code"],
+            -32602
+        );
+    });
+    let duplicate = |value: &Value| {
+        value
+            .to_string()
+            .replace(r#""work":1000000"#, r#""work":1,"\u0077ork":1000000"#)
+    };
+    let out = common::cli(dir.path(), &["graph_read", "demo", &duplicate(&bad[1])]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("duplicate"));
+    with_encoder(&data, &["--graph-read"], duplicate, |rpc| {
+        let response = rpc("tools/call", call(&bad[1]));
+        assert_eq!(response["error"]["code"], -32600, "{response}");
+    });
+    assert_eq!(common::run(dir.path(), &["get", "demo", "graph"]), before);
+    assert!(!path.exists());
 }

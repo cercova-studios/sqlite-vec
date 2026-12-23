@@ -117,17 +117,25 @@ impl GraphRead<'static> {
     pub fn document(engine: &Engine, scope: Scope<'_>) -> Result<Self, DslError> {
         let (graph, revision) = Graph::load(engine, scope.graph)?;
         graph.check_size()?;
-        let mut db = Connection::open_in_memory().map_err(sql)?;
-        let tx = db.transaction().map_err(sql)?;
+        let db = Connection::open_in_memory().map_err(sql)?;
+        Self::materialize(&db, graph, revision.as_i64(), scope)?;
+        Ok(Self {
+            source: Source::Document(db),
+            keys: scope.keys,
+        })
+    }
+
+    pub(super) fn materialize(
+        db: &Connection,
+        graph: Graph,
+        revision: Option<i64>,
+        scope: Scope<'_>,
+    ) -> Result<(), DslError> {
+        let tx = db.unchecked_transaction().map_err(sql)?;
         tx.execute_batch(SCHEMA).map_err(sql)?;
         tx.execute(
             "INSERT INTO graph_catalog VALUES(?,?,?,?,'integer')",
-            params![
-                scope.graph,
-                revision.as_i64(),
-                graph.node_type,
-                graph.edge_type
-            ],
+            params![scope.graph, revision, graph.node_type, graph.edge_type],
         )
         .map_err(sql)?;
         {
@@ -145,25 +153,25 @@ impl GraphRead<'static> {
             }
         }
         admit(&tx, scope)?;
-        tx.commit().map_err(sql)?;
-        Ok(Self {
-            source: Source::Document(db),
-            keys: scope.keys,
-        })
+        tx.commit().map_err(sql)
     }
 }
 
 impl<'a> GraphRead<'a> {
+    pub(super) fn snapshot(db: &'a Connection, keys: KeyKind) -> Self {
+        Self {
+            source: Source::Tables(db),
+            keys,
+        }
+    }
+
     /// Borrow a caller-owned active transaction. Never commit or roll it back.
     pub fn tables(tx: &'a mut Transaction<'_>, scope: Scope<'_>) -> Result<Self, DslError> {
         if tx.is_autocommit() {
             return Err(invalid("graph read requires an active transaction"));
         }
         admit(tx, scope)?;
-        Ok(Self {
-            source: Source::Tables(tx),
-            keys: scope.keys,
-        })
+        Ok(Self::snapshot(tx, scope.keys))
     }
 
     fn connection(&self, key: &Key) -> Result<&Connection, DslError> {

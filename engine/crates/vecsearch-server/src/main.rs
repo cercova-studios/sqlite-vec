@@ -5,6 +5,7 @@ mod identifier;
 mod ingest;
 mod http_api;
 mod frames;
+mod graph_read;
 mod mcp;
 mod python_sites;
 
@@ -23,7 +24,8 @@ const USAGE: &str = "\
 usage: vecsearch [--data-dir PATH] [--format toon|json] <command> [args]
 commands:
   serve [--bind 127.0.0.1:9200]       Start HTTP ES/OS REST server (VECSEARCH_COLD_SEARCH_COUNTERS=1 adds counters to /_health)
-  mcp [--allow-writes]                 Start stdio MCP with read tools only unless writes are enabled
+  mcp [--allow-writes|--graph-read]    Start stdio MCP with optional writes or graph evaluation
+  graph_read <index> <json|->         Evaluate a bounded graph document read
   indices                              List indices
   create <index> [mapping-json|-]      Create typed index
   delete <index> [--execute]           Preview or delete index (dry-run by default)
@@ -604,6 +606,9 @@ fn cmd_graph(engine: &Engine, op: &str, mut args: impl Iterator<Item = String>) 
     }
     let query = vecsearch_dsl::strict_json(&raw)
         .map_err(|e| DslError::invalid(e.to_string(), "pass one graph query object"))?;
+    if op == "graph_read" {
+        return graph_read::cli(engine, &index, query);
+    }
     println!("{}", vecsearch_core::graph::graph_query(engine, &index, op, query, &Default::default())?);
     Ok(0)
 }
@@ -620,11 +625,12 @@ fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<
     Ok(0)
 }
 
-fn mcp_writes(mut args: impl Iterator<Item = String>) -> Result<bool, DslError> {
+fn mcp_mode(mut args: impl Iterator<Item = String>) -> Result<(bool, bool), DslError> {
     match (args.next().as_deref(), args.next()) {
-        (None, None) => Ok(false),
-        (Some("--allow-writes"), None) => Ok(true),
-        _ => Err(DslError::invalid("invalid MCP arguments", "use mcp [--allow-writes]")),
+        (None, None) => Ok((false, false)),
+        (Some("--allow-writes"), None) => Ok((true, false)),
+        (Some("--graph-read"), None) => Ok((false, true)),
+        _ => Err(DslError::invalid("invalid MCP arguments", "use mcp [--allow-writes|--graph-read]")),
     }
 }
 
@@ -646,8 +652,8 @@ async fn run() -> Result<i32, DslError> {
     };
 
     if cmd == "mcp" {
-        let allow_writes = mcp_writes(args)?;
-        mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes)
+        let (allow_writes, graph_read) = mcp_mode(args)?;
+        mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes, graph_read)
             .await
             .map_err(|reason| DslError::Storage { reason })?;
         return Ok(0);
@@ -693,7 +699,7 @@ async fn run() -> Result<i32, DslError> {
             println!("{}", identifier::search(&engine, request, None)?);
             Ok(0)
         }
-        op @ ("traverse" | "reach" | "witness") => cmd_graph(&engine, op, args),
+        op @ ("traverse" | "reach" | "witness" | "graph_read") => cmd_graph(&engine, op, args),
         "fetch" => cmd_fetch(&engine, args),
         "search" => cmd_search(&engine, &ambient, args, format),
         "undo" => cmd_undo(&engine, args, format),

@@ -1,6 +1,7 @@
 //! Scoped graph reads. Never resolve caller-provided SQL identifiers or
 //! join across graph revisions.
 pub mod read;
+pub mod runtime;
 use crate::Engine;
 use rusqlite::{Connection, InterruptHandle, ffi, params};
 use serde::Deserialize;
