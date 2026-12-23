@@ -1,0 +1,63 @@
+.agents/skills/repo-hygiene/SKILL.md
+  s_acc9b2d5315f8a::t_7421ca80d5ba73 3,57-73
+.agents/skills/sqlite-vec-workflow/SKILL.md
+  s_acc9b2d5315f8a::t_1e61c24b93200d 25-53,57-59
+.github/ISSUE_TEMPLATE/roadmap-slice.yml
+  s_acc9b2d5315f8a::t_8d0bd1704f3805 10,23-24
+AGENTS.md
+  s_acc9b2d5315f8a::t_3e245695c129f7 25-50,67-69
+ARCHITECTURE.md
+  s_acc9b2d5315f8a::t_b7766f5ae39b27 320-324,328-334,359-377,390-396
+docs/trace-store.md
+  s_acc9b2d5315f8a::t_f6cb3dc0156181 54-152,416-420,458-515,532,561-588,912
+engine/crates/trace-mcp/src/cite.rs
+  s_acc9b2d5315f8a::t_6413df0d0d80a9 34,36-54,66-69,71,73,80,89-93,206-207,210-211
+engine/crates/trace-mcp/src/main.rs
+  s_acc9b2d5315f8a::t_22d85853547690 34,73,96-97,117-118,126-127,428-433,441-445,514-515,525
+engine/crates/trace-store/src/agent.rs
+  s_acc9b2d5315f8a::t_c21c042bd0a68a 65,67-68
+engine/crates/trace-store/src/agent_tests.rs
+  s_acc9b2d5315f8a::t_fc81cc59245984 5-47
+engine/crates/trace-store/src/citations.rs
+  s_acc9b2d5315f8a::t_f4696d354dd9ff 33-34,38-39,44-46,52-92,105-106,126,130
+engine/crates/trace-store/src/cli.rs
+  s_acc9b2d5315f8a::t_e5821d6b4089b7 21-25,34,58,75,94-97,365-367,447-452
+engine/crates/trace-store/src/failure_index.rs
+  s_acc9b2d5315f8a::t_f3e5309916d2d4 1-132
+engine/crates/trace-store/src/lib.rs
+  s_acc9b2d5315f8a::t_f7190f90649522 19-21,28,164-169
+engine/crates/trace-store/src/window/investigate.rs
+  s_acc9b2d5315f8a::t_c51a1f2304e724 20,63,85-87,93,95-99,104,106,108-115,118-130,153-163,179-197,200-206,209,211-216,223-231
+engine/crates/trace-store/src/window/investigate/compact.rs
+  s_acc9b2d5315f8a::t_708787b0dbed07 6,10-71
+engine/crates/trace-store/src/window/investigate/packet.rs
+  s_acc9b2d5315f8a::t_226eca46a19f06 1-389
+engine/crates/trace-store/src/window/investigate/page.rs
+  s_acc9b2d5315f8a::t_f67d385c9592fc 5-25,30,39,84,178-215,218-221,224
+engine/crates/trace-store/src/window_receipt.rs
+  s_acc9b2d5315f8a::t_e9f5c2a73a85fd 1-238
+engine/crates/trace-store/tests/selection.rs
+  s_acc9b2d5315f8a::t_44e34be8f59831 1-189
+examples/traces/citation_wire.py
+  s_acc9b2d5315f8a::t_36cc227bbdbde1 5-6,191,195-276,287-289,291,311,319-331,341-358
+tests/test-trace-mcp.py
+  s_acc9b2d5315f8a::t_bf6223bf46fad5 102-129,278-312,436-492,682-700,716-744,774-777
+tests/test-trace-store.py
+  s_acc9b2d5315f8a::t_4c14e6daf015c0 154-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4e2e659f953deba62b1798caab969dde0e5ad92a",
+  "prompts": {},
+  "sessions": {
+    "s_acc9b2d5315f8a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28059-b60e-7bd2-a091-8b65c865f338",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
