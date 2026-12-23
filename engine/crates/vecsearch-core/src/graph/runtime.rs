@@ -11,12 +11,13 @@ use rusqlite::{
     hooks::{AuthAction, AuthContext, Authorization},
 };
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     io::{self, Write},
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use vecsearch_dsl::DslError;
@@ -25,10 +26,20 @@ pub const MAX_WORK: u64 = 1_000_000_000;
 pub const MAX_BYTES: usize = 65_536;
 const EXHAUSTED: u64 = u64::MAX;
 
+/// Host-provided evidence and the canonical records it describes, pinned
+/// to exactly the same document revision as the private read.
+#[derive(Serialize)]
+pub struct Records<'a> {
+    pub nodes: &'a [i64],
+    pub edges: &'a [[i64; 3]],
+    pub evidence: Option<&'a Value>,
+}
+
 #[derive(Clone)]
 pub struct Meter {
     control: Arc<Control>,
     left: Arc<AtomicU64>,
+    pub(super) restarted: Arc<AtomicBool>,
     bytes: usize,
 }
 
@@ -40,6 +51,7 @@ impl Meter {
         Ok(Self {
             control,
             left: Arc::new(AtomicU64::new(work)),
+            restarted: Arc::default(),
             bytes,
         })
     }
@@ -146,12 +158,34 @@ impl Meter {
         result
     }
 
+    /// Discover only the imported graph's scope and read limits.
+    pub fn describe(&self, engine: &Engine, index: &str) -> Result<Value, DslError> {
+        self.charge(1)?;
+        let (graph, revision) = Graph::load(engine, index)?;
+        graph.check_size()?;
+        self.charge((graph.nodes.len() + graph.edges.len()) as u64)?;
+        Ok(
+            serde_json::json!({"graph":index,"generation":revision,"node_type":graph.node_type,
+            "edge_type":graph.edge_type,"keys":"integer","time":null,
+            "limits":{"bytes":MAX_BYTES,"work":MAX_WORK,"request_bytes":super::REQUEST_BYTES}}),
+        )
+    }
+
     /// Pin a host document once. Meter admission, private materialization and reads together.
     pub fn document<T>(
         &self,
         engine: &Engine,
         scope: Scope<'_>,
         read: impl FnOnce(&GraphRead<'_>) -> Result<T, DslError>,
+    ) -> Result<T, DslError> {
+        self.document_records(engine, scope, |graph, _| read(graph))
+    }
+
+    pub fn document_records<T>(
+        &self,
+        engine: &Engine,
+        scope: Scope<'_>,
+        read: impl FnOnce(&GraphRead<'_>, Records<'_>) -> Result<T, DslError>,
     ) -> Result<T, DslError> {
         self.charge(1)?;
         let (graph, revision) = Graph::load(engine, scope.graph)?;
@@ -176,10 +210,17 @@ impl Meter {
         let db = Connection::open_in_memory().map_err(sql)?;
         crate::shard::register_sqlite_vec(&db)?;
         self.run(&db, || {
-            GraphRead::materialize(&db, graph, revision.as_i64(), scope)?;
+            GraphRead::materialize(&db, &graph, revision.as_i64(), scope)?;
             db.execute_batch("PRAGMA query_only=ON").map_err(sql)?;
             let tx = db.unchecked_transaction().map_err(sql)?;
-            read(&GraphRead::snapshot(&tx, scope.keys))
+            read(
+                &GraphRead::snapshot(&tx, scope.keys),
+                Records {
+                    nodes: &graph.nodes,
+                    edges: &graph.edges,
+                    evidence: graph.evidence.as_ref(),
+                },
+            )
         })
     }
 }

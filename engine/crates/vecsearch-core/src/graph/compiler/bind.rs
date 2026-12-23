@@ -19,6 +19,7 @@ struct Scalar {
 }
 
 struct Binder<'a> {
+    schema: &'static str,
     db: &'a Connection,
     plan: Plan,
     slots: HashMap<String, (Slot, bool)>,
@@ -50,9 +51,12 @@ impl Binder<'_> {
             let bad: bool = self
                 .db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM main.graph_nodes
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {}.graph_nodes
                  WHERE visible=1 AND property IS NOT NULL
                    AND CAST(CAST(property AS INTEGER) AS TEXT)<>property)",
+                        self.schema
+                    ),
                     [],
                     |r| r.get(0),
                 )
@@ -85,7 +89,8 @@ impl Binder<'_> {
         let name = self.parameter(SqlValue::Text(field.into()));
         Ok((
             format!(
-                "(SELECT value FROM main.graph_properties WHERE edge={} AND owner={id} AND name={name})",
+                "(SELECT value FROM {}.graph_properties WHERE edge={} AND owner={id} AND name={name})",
+                self.schema,
                 u8::from(edge)
             ),
             kind,
@@ -110,8 +115,23 @@ impl Binder<'_> {
         })
     }
 
+    // The evaluation profile provides convenience aliases. Application
+    // fields must be declared in the pinned schema, even for empty inputs.
+    fn require_declared(&self, edge: bool, field: &str) -> Result<()> {
+        if self.schema == "temp"
+            && !self
+                .properties
+                .iter()
+                .any(|p| p.edge == edge && p.name == field)
+        {
+            return Err(invalid("undeclared graph field"));
+        }
+        Ok(())
+    }
+
     fn field(&mut self, variable: &str, field: &str) -> Result<Scalar> {
         let (slot, optional) = self.slot(variable)?;
+        self.require_declared(matches!(slot, Slot::Edge(_)), field)?;
         let (sql, kind, nullable) = match (slot, field) {
             (Slot::Node(i), "id" | "k") => (format!("n{i}.id"), self.plan.key, optional),
             (Slot::Node(i), "property" | "labeltext") => {
@@ -152,9 +172,14 @@ impl Binder<'_> {
             Expr::Field(var, name) => return self.field(var, name),
             Expr::Cosine(var, field, param) => return self.cosine(var, field, param),
             Expr::Count(None) => "*".into(),
-            Expr::Count(Some(var)) => self.field(var, "id")?.sql,
+            Expr::Count(Some(var)) => match self.slot(var)?.0 {
+                Slot::Node(i) => format!("n{i}.id"),
+                Slot::Edge(i) => format!("e{i}.id"),
+                _ => return Err(invalid("expected a node or edge for count")),
+            },
             Expr::CountField(var, name) => self.field(var, name)?.sql,
             Expr::RelIds(path, field) => {
+                self.require_declared(true, field)?;
                 if !matches!(self.slot(path)?.0, Slot::Path)
                     || !matches!(field.as_str(), "eid" | "id")
                 {
@@ -268,18 +293,21 @@ impl Binder<'_> {
         } else {
             ("src", "dst")
         };
+        let schema = self.schema;
         let edges = match step.direction {
             Direction::Either => {
-                "(SELECT id,src,dst,visible FROM main.graph_edges UNION ALL SELECT id,dst,src,visible FROM main.graph_edges)"
+                format!(
+                    "(SELECT id,src,dst,visible FROM {schema}.graph_edges UNION ALL SELECT id,dst,src,visible FROM {schema}.graph_edges)"
+                )
             }
-            _ => "main.graph_edges",
+            _ => format!("{schema}.graph_edges"),
         };
         while self.depth < end {
             let prev = self.depth;
             self.depth += 1;
             let i = self.depth;
             self.joins.push_str(&format!(
-                " {join} ({edges} e{i} JOIN main.graph_nodes n{i}
+                " {join} ({edges} e{i} JOIN {schema}.graph_nodes n{i}
                   ON n{i}.id=e{i}.{dst} AND n{i}.visible=1)
                   ON e{i}.{src}=n{prev}.id AND e{i}.visible=1"
             ));
@@ -322,8 +350,9 @@ impl Binder<'_> {
         }
         let distinct = if read.distinct { "DISTINCT " } else { "" };
         let mut sql = format!(
-            "SELECT {distinct}{} FROM main.graph_nodes n0{} WHERE n0.visible=1{condition}",
+            "SELECT {distinct}{} FROM {}.graph_nodes n0{} WHERE n0.visible=1{condition}",
             select.join(","),
+            self.schema,
             self.joins
         );
         if !groups.is_empty() && groups.len() != columns.len() {
@@ -408,11 +437,23 @@ impl GraphRead<'_> {
         params: &Value,
         properties: &[Property<'_>],
     ) -> Result<CheckedRead<'_>> {
+        self.bind_scope(read, params, properties, false)
+    }
+
+    // Only a trusted application session can select its private projection.
+    pub(in crate::graph) fn bind_scope(
+        &self,
+        read: Read,
+        params: &Value,
+        properties: &[Property<'_>],
+        application: bool,
+    ) -> Result<CheckedRead<'_>> {
+        let schema = if application { "temp" } else { "main" };
         read.check_shape()?;
         let db = self.db()?;
         let plan = db
             .query_row(
-                "SELECT graph,generation,node_type,edge_type,key_kind FROM main.graph_catalog",
+                &format!("SELECT graph,generation,node_type,edge_type,key_kind FROM {schema}.graph_catalog"),
                 [],
                 |r| {
                     Ok(Plan {
@@ -439,6 +480,7 @@ impl GraphRead<'_> {
             .as_object()
             .ok_or_else(|| invalid("expected named graph parameters"))?;
         let mut binder = Binder {
+            schema,
             properties,
             db,
             plan,

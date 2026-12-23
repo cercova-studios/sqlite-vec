@@ -232,6 +232,23 @@ shares cancellation and work across admission, private SQLite execution, expansi
 and full-frame encoding. The host must isolate data directories across trust domains.
 MCP graph evaluation and write mode are mutually exclusive.
 
+[Evidence checks](engine/crates/vecsearch-server/src/graph_read/evidence.rs)
+bind an operation and its answer to the authorized document. The graph and
+code readers share UTF-8 span validation. Coverage comes from the host.
+Missing lineage prevents a positive universal claim. A fresh fetch recomputes
+the answer. [Host continuations](engine/crates/vecsearch-core/src/graph/evidence.rs)
+hold pending pages privately until the host rechecks permission, expiry,
+query, order, scope, schema, generation and an independent restore identity.
+One shared meter permits one restart.
+
+The [application session](engine/crates/vecsearch-core/src/graph/application.rs)
+owns a separate SQLite connection. Strict `app_*` tables store the catalog,
+typed records and generation. Connection-local views project a selected label
+pair into the same pattern compiler. SQLite maintains both adjacency indexes
+inside the transaction. Only Rust application code can register CSV bytes,
+prepare mutations or commit. The server has no application-session dispatch.
+See [application transactions](docs/graph.md#application-transactions).
+
 ### Indexed code citations
 
 The [code search CLI](docs/code-search.md) imports a committed Git subtree.

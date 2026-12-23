@@ -9,6 +9,7 @@ default = []
 grpc = ["dep:http", "dep:hyper", "dep:hyper-util", "dep:prost", "dep:tokio", "dep:tonic", "dep:tonic-prost", "dep:tower"]
 
 [dependencies]
+csv = "1.4"
 http = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }

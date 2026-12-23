@@ -133,12 +133,12 @@ prefiltered document indexes. Supply the expected document version as
 
 | Operation | Arguments | Evidence within the selected snapshot |
 | --- | --- | --- |
-| find | id, or type alone for a singleton | Visible node ID |
+| find | id, type, or name with optional zone | Visible node or up to five authorized candidates on ambiguity |
 | neighbors | id | Outgoing edges, including parallel edges |
 | path | id, to | Shortest route, [] for self, null if disconnected |
 | impact | id | One discovery edge for each distinct upstream caller |
-| verify | id, to, via | A bypass disproves necessity. Otherwise coverage is unknown. |
-| fetch | ref | Visible node by ID. Document properties are null. |
+| verify | id, to, via | Whether every eligible directed route visits via |
+| fetch | ref | Visible node by ID or rechecked answer by citation object |
 
 Direct tool names omit `op`. The `explore` group accepts neighbors, path
 and impact. For a pattern, replace both `tool` and `args` with
@@ -152,8 +152,105 @@ SQLite progress ticks, probe work and encoding. SQLite ticks approximate
 instructions and exclude work inside native functions. Document loading,
 JSON decoding, process memory and elapsed time have no physical bound from
 this meter. Complete frames include escapes, MCP framing and the final LF.
-If a result cannot fit, the response contains only an error with a category,
+The encoder can drop optional context and source bodies. If the required
+result cannot fit, the response contains only an error with a category,
 field and optional action. If the error itself cannot fit, admission fails
 on CLI stderr or with an MCP protocol error outside the result allowance.
 On stale generation, refresh the scope before retrying. On ambiguity,
 supply an authorized ID. Reduce the requested output on exhaustion.
+
+### Check a claim and fetch its evidence
+
+Discover the graph and limits with `{"tool":"describe","args":{}}` in
+`request`. Use the returned generation and types for subsequent calls.
+For the example above, pass this request inside the same budget envelope.
+
+```json
+{"generation":1,"node_type":"Function","edge_type":"CALLS","tool":"query","args":{"op":"verify","id":1,"to":4,"via":2},"view":"compact","context":true}
+```
+
+The example has a route through 2 and no coverage record. The verdict is
+`unknown`. A verified bypass establishes `false` even on partial data.
+Only complete coverage without known gaps can establish `true` for a
+nonempty set of routes or `not_applicable` for an empty set. An error
+has no verdict. A path citation proves existence alone.
+
+The trusted importer can add an `evidence` object to the graph document.
+Supply a nonempty source `revision`, independent `coverage` (`complete`,
+`partial` or `unknown`), and `gap: true` for known ingestion loss.
+Optional `labels` contain `id`, `name` and `zone`. Each entry in `spans`
+contains `edge`, `revision`, zero-based UTF-8 byte offsets `start` and
+exclusive `end`, lowercase `sha256`, and the exact record `body` such as
+`"10 1 CALLS 2\n"`. The importer owns source identity and positions.
+With this metadata, typed investigations use only edges with matching
+record bytes, offsets, digest and revision. Missing or invalid records
+create a gap. Raw patterns still see the imported graph. Filter out all
+unauthorized records before import, including their labels and spans.
+
+Use `result.checked` and inspect the returned request, evidence, scope,
+coverage and freshness. A bare citation is a locator. For detail, replace
+the tool with `fetch` and set `args.ref` to the entire `result.citation`
+object. The server recomputes the cited operation in a fresh snapshot.
+Changing the proposition or graph invalidates the check. A digest grants
+no access. `view: "expanded"` requests source bodies. `omitted` lists
+missing sections and `clipped` indicates a budget reduction. Time remains
+unknown in both views.
+
+For continuity across reads, retain a Rust `Reference` on the host. Bind
+the ordered source IDs or last page key into `Stamp.query`. Check it in
+the serving transaction using the current policy, time and independent
+restore identity. Only `Use::Current` returns the pending state, once.
+On `Use::Restart` the reference discards that state. Rerun the root under
+the same meter. Without restore authority use one snapshot. The CLI and
+MCP issue fresh reads and never accept host continuation state.
+
+## Application transactions
+
+Use [Session](../engine/crates/vecsearch-core/src/graph/application.rs) in
+a trusted Rust application with a dedicated new or session-owned SQLite
+file. Keep access to this file separate from the read server. This example
+uses an in-memory store.
+
+```rust
+use serde_json::json;
+use vecsearch_core::graph::application::{Error, Session};
+
+fn main() -> Result<(), Error> {
+    let mut db = Session::open(":memory:")?;
+    let empty = json!({});
+    db.execute("CREATE NODE TABLE V(k INT64 PRIMARY KEY, score INT64)", &empty)?;
+    let read = db.prepare("MATCH (n:V) WHERE n.k=$k RETURN n.score")?;
+    db.execute("BEGIN TRANSACTION", &empty)?;
+    db.execute("CREATE (:V {k:$k,score:$s})", &json!({"k":1,"s":7}))?;
+    assert_eq!(db.execute_prepared(&read, &json!({"k":1}))?[0][0][0], 7);
+    db.execute("ROLLBACK", &empty)?;
+    assert!(db.execute_prepared(&read, &json!({"k":1}))?[0].is_empty());
+    Ok(())
+}
+```
+
+The session returns buffered rows per statement. Declare one integer or
+string primary key named `k` or `id`. A declared `score` is INT64. A
+relationship uses a unique INT64 `eid` or an internal ID when undeclared.
+Create relationships by matching two keys. SET changes one non-key field.
+DELETE requires an isolated node. Reads support one node label per pattern.
+Raw vector and cross-label projections are outside this profile.
+
+Register trusted bytes with `register_csv("items", bytes)`, then execute
+`COPY V FROM 'items' (header=true, delim=',')`. Headers must follow field
+order. Relationship files start with FROM and TO. COPY never opens a path.
+A failed row rolls back the statement. CHECKPOINT requires autocommit.
+
+Pass an empty parameter object for a batch. The session parses all
+statements and checks allowed effects before dispatch. A syntax failure
+prevents the batch from starting. Outside a transaction each successful
+statement commits separately. A later runtime error preserves prior commits.
+Inside a transaction a binding or mutation failure aborts the transaction.
+Use the Rust methods `savepoint`, `rollback_to` and `release` for nested
+work. A rolled-back generation is never published to other sessions.
+
+Prepare one statement at a time. On `Stale`, inspect the new schema before
+preparing again. Use `interrupt_handle` to cancel SQLite execution. A busy
+explicit commit leaves the transaction available for rollback. On
+`Uncertain`, stop using the session, reopen the store and inspect durable
+state before deciding whether to retry. Never blindly replay a commit.

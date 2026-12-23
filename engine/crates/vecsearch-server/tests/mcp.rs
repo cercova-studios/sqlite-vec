@@ -680,3 +680,180 @@ fn graph_read_transport_parity_and_recovery() {
         }
     });
 }
+
+fn evidence_fixture(coverage: &str, revision: &str, extra: bool, gap: bool) -> tempfile::TempDir {
+    use sha2::{Digest, Sha256};
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mut edges = vec![[10, 5, 6], [11, 6, 7]];
+    if extra {
+        edges.extend([[12, 5, 7], [13, 5, 7]])
+    }
+    let mut start = 0;
+    let spans:Vec<_>=edges.iter().map(|[edge,a,b]|{
+        let body=format!("{edge} {a} CALLS {b}\n");
+        let end=start+body.len();
+        let sha256=if *edge==12{"bad".to_string()}else{format!("{:x}",Sha256::digest(body.as_bytes()))};
+        let span=json!({"edge":edge,"revision":revision,"start":start,"end":end,"body":body,"sha256":sha256});
+        start=end;span
+    }).collect();
+    let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[5,6,7,8,9],"edges":edges,
+        "evidence":{"revision":revision,"coverage":coverage,"gap":gap,"spans":spans,
+            "labels":[{"id":8,"name":"Sync","zone":"east"},{"id":9,"name":"Sync","zone":"west"}]}});
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    dir
+}
+
+fn evidence_query(tool: &str, args: Value) -> Value {
+    json!({"work":1000000,"bytes":4096,"request":{"generation":2,"node_type":"Function","edge_type":"CALLS","tool":tool,"args":args}})
+}
+
+fn evidence_cli(dir: &tempfile::TempDir, q: &Value) -> Value {
+    let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.success(), value.get("result").is_some());
+    value
+}
+
+#[test]
+fn graph_claim_holds_across_views_and_requires_its_own_citation() {
+    let dir = evidence_fixture("partial", "r1", false, false);
+    let discover = json!({"work":1000000,"bytes":4096,"request":{"tool":"describe","args":{}}});
+    assert_eq!(evidence_cli(&dir, &discover)["result"]["generation"], 2);
+    let verify = evidence_query("query", json!({"op":"verify","id":5,"to":7,"via":6}));
+    let path = evidence_query("path", json!({"id":5,"to":7}));
+    let mut expanded = path.clone();
+    expanded["request"]["view"] = json!("expanded");
+    expanded["request"]["context"] = json!(true);
+    let existence = evidence_cli(&dir, &path);
+    let detail = evidence_cli(&dir, &expanded);
+    let claim = evidence_cli(&dir, &verify);
+    assert_eq!(claim["result"]["evidence"]["verdict"], "unknown");
+    assert_eq!(claim["result"]["time"], Value::Null);
+    assert_ne!(claim["result"]["citation"], existence["result"]["citation"]);
+    assert_eq!(
+        existence["result"]["citation"],
+        detail["result"]["citation"]
+    );
+    assert_eq!(existence["result"]["sources"][0]["start"], 0);
+    assert_eq!(detail["result"]["sources"][0]["body"], "10 5 CALLS 6\n");
+    assert_eq!(detail["result"]["context"]["edges"][0]["edge"], 10);
+    let fetch = evidence_query("fetch", json!({"ref":existence["result"]["citation"]}));
+    let fetched = evidence_cli(&dir, &fetch);
+    assert_eq!(fetched["result"]["sources"], detail["result"]["sources"]);
+    assert_eq!(fetched["result"]["checked"], true);
+    let mut forged = fetch.clone();
+    forged["request"]["args"]["ref"]["request"] = claim["result"]["request"].clone();
+    assert_eq!(
+        evidence_cli(&dir, &forged)["error"]["category"],
+        "stale_generation"
+    );
+    let restored = evidence_fixture("partial", "r2", false, false);
+    assert_eq!(
+        evidence_cli(&restored, &fetch)["error"]["category"],
+        "stale_generation"
+    );
+    let fresh = evidence_cli(&restored, &path);
+    assert_ne!(fresh["result"]["citation"], existence["result"]["citation"]);
+    let ambiguous = evidence_query("find", json!({"name":"Sync"}));
+    let exact = evidence_query("find", json!({"name":"Sync","zone":"west"}));
+    assert_eq!(
+        evidence_cli(&dir, &ambiguous)["error"]["candidates"][1]["zone"],
+        "west"
+    );
+    assert_eq!(evidence_cli(&dir, &exact)["result"]["evidence"]["id"], 9);
+    let bad = evidence_query("find", json!({"idd":8}));
+    assert_eq!(
+        evidence_cli(&dir, &bad)["error"]["category"],
+        "invalid_request"
+    );
+    let requests = [
+        discover, path, verify, expanded, fetch, forged, ambiguous, exact, bad,
+    ];
+    let outputs: Vec<_> = requests.iter().map(|q| evidence_cli(&dir, q)).collect();
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        for (q, want) in requests.iter().zip(outputs) {
+            let r = rpc(
+                "tools/call",
+                json!({"name":"graph_read","arguments":{"index":"demo","query":q}}),
+            );
+            assert_eq!(r["result"]["structuredContent"], want, "{q}");
+        }
+    });
+}
+
+#[test]
+fn graph_absence_requires_independent_coverage_and_a_valid_route() {
+    let verify = evidence_query("verify", json!({"id":5,"to":7,"via":6}));
+    for (coverage, extra, gap, want) in [
+        ("complete", false, false, "true"),
+        ("complete", false, true, "unknown"),
+        ("unknown", true, false, "false"),
+        ("complete", true, true, "false"),
+    ] {
+        let dir = evidence_fixture(coverage, "r1", extra, gap);
+        let output = evidence_cli(&dir, &verify);
+        let result = &output["result"];
+        assert_eq!(result["evidence"]["verdict"], want);
+        if want == "true" {
+            assert_eq!(result["evidence"]["route"][1]["dst"], 7);
+            assert_eq!(result["sources"].as_array().unwrap().len(), 2);
+            let empty = evidence_query("verify", json!({"id":5,"to":8,"via":6}));
+            assert_eq!(
+                evidence_cli(&dir, &empty)["result"]["evidence"]["verdict"],
+                "not_applicable"
+            );
+        }
+        if want == "false" {
+            assert_eq!(result["sources"][0]["edge"], 13);
+            assert_eq!(result["evidence"]["bypass"][0]["edge"], 13);
+        }
+        let mut tiny = verify.clone();
+        tiny["work"] = json!(500);
+        let error = evidence_cli(&dir, &tiny);
+        assert!(error.get("result").is_none());
+        assert_eq!(error["error"]["category"], "exhausted_allowance");
+    }
+}
+
+#[test]
+fn graph_clips_optional_context_without_changing_the_claim() {
+    let dir = graph_fixture();
+    {
+        let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+        let edges: Vec<_> = (0..200).map(|i| [i, 1, 2]).collect();
+        let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1,2],"edges":edges});
+        engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    }
+    let query = evidence_query("path", json!({"id":1,"to":2}));
+    let direct = evidence_cli(&dir, &query);
+    let mut context = query.clone();
+    context["request"]["context"] = json!(true);
+    let clipped = evidence_cli(&dir, &context);
+    assert_eq!(clipped["result"]["clipped"], true, "{clipped}");
+    assert_eq!(clipped["result"]["omitted"], json!(["context"]));
+    assert_eq!(clipped["result"]["evidence"], direct["result"]["evidence"]);
+    assert_eq!(clipped["result"]["citation"], direct["result"]["citation"]);
+    assert_eq!(clipped["result"]["checked"], true);
+    assert_eq!(clipped["result"]["citation"].get("checked"), None);
+    let mut full = context.clone();
+    full["bytes"] = json!(65536);
+    let expanded = evidence_cli(&dir, &full);
+    assert_eq!(
+        expanded["result"]["context"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        200
+    );
+    let mut tight = full.clone();
+    tight["bytes"] = json!(serde_json::to_vec(&expanded).unwrap().len());
+    assert_eq!(evidence_cli(&dir, &tight), clipped);
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        let r = rpc(
+            "tools/call",
+            json!({"name":"graph_read","arguments":{"index":"demo","query":context}}),
+        );
+        assert_eq!(r["result"]["structuredContent"], clipped);
+    });
+}

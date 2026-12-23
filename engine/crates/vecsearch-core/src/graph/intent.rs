@@ -1,6 +1,7 @@
 //! Normalize evaluation tool names before reading a single admitted snapshot.
 //! Citations identify visible records within this graph generation only.
 use super::{
+    evidence::Coverage,
     invalid,
     read::{GraphRead, Key},
     runtime::Meter,
@@ -8,7 +9,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use vecsearch_dsl::DslError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,9 +71,21 @@ struct Step {
 struct Probe<'a> {
     db: &'a rusqlite::Connection,
     meter: &'a Meter,
+    observed: Option<&'a HashSet<i64>>,
 }
 
 impl Probe<'_> {
+    fn verify(&self, id: &Key, to: &Key, via: &Key, coverage: Coverage) -> Result<Value, DslError> {
+        let bypass = self.search(id, Some(to), Some(via))?;
+        Ok(if bypass.is_some() || coverage != Coverage::Complete {
+            json!({"verdict":if bypass.is_some() {"false"} else {"unknown"},"bypass":bypass})
+        } else if let Some(route) = self.search(id, Some(to), None)? {
+            json!({"verdict":"true","bypass":null,"route":route})
+        } else {
+            json!({"verdict":"not_applicable","bypass":null})
+        })
+    }
+
     fn expand(
         &self,
         start: &Key,
@@ -94,6 +107,9 @@ impl Probe<'_> {
         while let Some(row) = rows.next().map_err(sql)? {
             self.meter.charge(1)?;
             let edge = row.get(0).map_err(sql)?;
+            if self.observed.is_some_and(|set| !set.contains(&edge)) {
+                continue;
+            }
             let other = row.get(1).map_err(sql)?;
             let (src, dst) = if reverse {
                 (other, start.clone())
@@ -174,6 +190,29 @@ impl GraphRead<'_> {
     /// None means a required endpoint is unavailable. A missing counterexample
     /// cannot establish a universal claim without an ingestion coverage proof.
     pub fn answer(&self, intent: &Intent, meter: &Meter) -> Result<Option<Value>, DslError> {
+        self.answer_with_coverage(intent, meter, Coverage::Unknown)
+    }
+
+    /// Coverage is an independent assertion from the host for this exact
+    /// snapshot, node and edge domain. It is never inferred from execution.
+    pub fn answer_with_coverage(
+        &self,
+        intent: &Intent,
+        meter: &Meter,
+        coverage: Coverage,
+    ) -> Result<Option<Value>, DslError> {
+        self.answer_observed(intent, meter, coverage, None)
+    }
+
+    /// Restrict traversal to independently validated edge IDs. The caller
+    /// must downgrade coverage if any eligible record failed validation.
+    pub fn answer_observed(
+        &self,
+        intent: &Intent,
+        meter: &Meter,
+        coverage: Coverage,
+        observed: Option<&HashSet<i64>>,
+    ) -> Result<Option<Value>, DslError> {
         use Intent::*;
         let keys = match intent {
             Find { id } | Neighbors { id } | Impact { id } | Fetch { reference: id } => vec![id],
@@ -195,7 +234,11 @@ impl GraphRead<'_> {
                 return Ok(None);
             }
         }
-        let probe = Probe { db, meter };
+        let probe = Probe {
+            db,
+            meter,
+            observed,
+        };
         let evidence = match intent {
             Find { id } => json!({"id":id}),
             Fetch { reference } => {
@@ -219,10 +262,7 @@ impl GraphRead<'_> {
             }
             Impact { id } => json!({"tree":probe.search(id,None,None)?}),
             Path { id, to } => json!({"route":probe.search(id,Some(to),None)?}),
-            Verify { id, to, via } => {
-                let bypass = probe.search(id, Some(to), Some(via))?;
-                json!({"verdict":if bypass.is_some() {"false"} else {"unknown"},"bypass":bypass})
-            }
+            Verify { id, to, via } => probe.verify(id, to, via, coverage)?,
         };
         let scope = db
             .query_row(
@@ -238,7 +278,7 @@ impl GraphRead<'_> {
             .map_err(sql)?;
         meter.check()?;
         Ok(Some(
-            json!({"scope":scope,"request":intent,"time":null,"coverage":"unknown","exact_in_snapshot":true,"evidence":evidence}),
+            json!({"scope":scope,"request":intent,"time":null,"coverage":coverage,"exact_in_snapshot":true,"evidence":evidence}),
         ))
     }
 }

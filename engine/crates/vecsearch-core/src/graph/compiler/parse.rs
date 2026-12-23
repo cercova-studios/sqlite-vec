@@ -6,9 +6,8 @@ pub(super) fn identifier(word: &str) -> bool {
         && word.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
 }
 
-// Every token is a borrowed slice. The only string literals in this subset
-// are property names in properties(rels(path), 'field').
-fn lex(mut input: &str) -> Result<Vec<&str>> {
+// Tokens borrow the input. Each frontend decides which literals are allowed.
+pub(in crate::graph) fn lex(mut input: &str) -> Result<Vec<&str>> {
     if input.len() > crate::graph::REQUEST_BYTES || !input.is_ascii() {
         return Err(invalid("expected a bounded ASCII graph read"));
     }
@@ -41,10 +40,10 @@ fn lex(mut input: &str) -> Result<Vec<&str>> {
     Ok(tokens)
 }
 
-struct Parser<'a>(&'a [&'a str]);
+pub(in crate::graph) struct Parser<'a>(pub(in crate::graph) &'a [&'a str]);
 
 impl Parser<'_> {
-    fn take(&mut self, expected: &str) -> bool {
+    pub(in crate::graph) fn take(&mut self, expected: &str) -> bool {
         if self
             .0
             .first()
@@ -56,14 +55,14 @@ impl Parser<'_> {
             false
         }
     }
-    fn expect(&mut self, expected: &str) -> Result<()> {
+    pub(in crate::graph) fn expect(&mut self, expected: &str) -> Result<()> {
         if self.take(expected) {
             Ok(())
         } else {
             Err(invalid(format!("expected {expected} in graph read")))
         }
     }
-    fn name(&mut self) -> Result<String> {
+    pub(in crate::graph) fn name(&mut self) -> Result<String> {
         let Some((&word, tail)) = self.0.split_first() else {
             return Err(invalid("missing identifier"));
         };
@@ -73,7 +72,7 @@ impl Parser<'_> {
         self.0 = tail;
         Ok(word.into())
     }
-    fn number(&mut self) -> Result<u32> {
+    pub(in crate::graph) fn number(&mut self) -> Result<u32> {
         let Some((&word, tail)) = self.0.split_first() else {
             return Err(invalid("missing integer"));
         };
@@ -81,7 +80,7 @@ impl Parser<'_> {
         word.parse()
             .map_err(|_| invalid("expected a nonnegative integer"))
     }
-    fn parameter(&mut self) -> Result<String> {
+    pub(in crate::graph) fn parameter(&mut self) -> Result<String> {
         self.expect("$")?;
         self.name()
     }

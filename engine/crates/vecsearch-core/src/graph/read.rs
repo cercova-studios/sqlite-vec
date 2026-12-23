@@ -120,7 +120,7 @@ impl GraphRead<'static> {
         let (graph, revision) = Graph::load(engine, scope.graph)?;
         graph.check_size()?;
         let db = Connection::open_in_memory().map_err(sql)?;
-        Self::materialize(&db, graph, revision.as_i64(), scope)?;
+        Self::materialize(&db, &graph, revision.as_i64(), scope)?;
         Ok(Self {
             source: Source::Document(db),
             keys: scope.keys,
@@ -129,7 +129,7 @@ impl GraphRead<'static> {
 
     pub(super) fn materialize(
         db: &Connection,
-        graph: Graph,
+        graph: &Graph,
         revision: Option<i64>,
         scope: Scope<'_>,
     ) -> Result<(), DslError> {
@@ -144,14 +144,14 @@ impl GraphRead<'static> {
             let mut nodes = tx
                 .prepare("INSERT INTO graph_nodes(id) VALUES(?)")
                 .map_err(sql)?;
-            for id in graph.nodes {
+            for id in &graph.nodes {
                 nodes.execute([id]).map_err(sql)?;
             }
             let mut edges = tx
                 .prepare("INSERT INTO graph_edges(id,src,dst) VALUES(?,?,?)")
                 .map_err(sql)?;
-            for edge in graph.edges {
-                edges.execute(edge).map_err(sql)?;
+            for edge in &graph.edges {
+                edges.execute(*edge).map_err(sql)?;
             }
         }
         admit(&tx, scope)?;

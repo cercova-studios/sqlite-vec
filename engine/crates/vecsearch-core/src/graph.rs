@@ -1,6 +1,8 @@
 //! Scoped graph reads. Never resolve caller-provided SQL identifiers or
 //! join across graph revisions.
+pub mod application;
 pub mod compiler;
+pub mod evidence;
 pub mod intent;
 pub mod read;
 pub mod runtime;
@@ -75,6 +77,8 @@ struct Graph {
     edge_type: String,
     nodes: Vec<i64>,
     edges: Vec<[i64; 3]>,
+    #[serde(default)]
+    evidence: Option<Value>,
 }
 
 #[derive(Deserialize)]

@@ -11,7 +11,7 @@
 //! node property as text (property or labeltext). The score view requires
 //! canonical decimal i64 text for every visible non-null property.
 mod bind;
-mod parse;
+pub(super) mod parse;
 mod properties;
 pub use properties::{PROPERTIES, Property, PropertyType, enable_cosine};
 

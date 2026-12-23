@@ -1,4 +1,5 @@
 //! Opt-in evaluation transport. The caller never supplies SQL or a file path.
+mod evidence;
 use rmcp::{
     ErrorData, RoleServer,
     model::*,
@@ -19,15 +20,19 @@ use vecsearch_dsl::DslError;
 pub fn schema() -> Value {
     let request = json!({
         "type":"object","additionalProperties":false,
-        "required":["generation","node_type","edge_type"],
         "properties":{
             "generation":{"type":"integer"},"node_type":{"type":"string"},"edge_type":{"type":"string"},
             "cypher":{"type":"string"},"params":{"type":"object"},
-            "tool":{"enum":["query","explore","find","neighbors","path","impact","verify","fetch"]},
-            "args":{"type":"object","description":"For query supply op. Use id for find, neighbors and impact, id and to for path, add via for verify, or ref for fetch."}
+            "tool":{"enum":["describe","query","explore","find","neighbors","path","impact","verify","fetch"]},
+            "view":{"enum":["compact","expanded"]},"context":{"type":"boolean"},
+            "args":{"type":"object","description":"Use describe with {} first. For query supply op. Use id or name and optional zone for find, id for neighbors and impact, id and to for path, add via for verify, or ref with the exact citation object for fetch."}
         },
-        "oneOf":[{"required":["cypher"],"not":{"anyOf":[{"required":["tool"]},{"required":["args"]}]}},{"required":["tool","args"],"not":{"anyOf":[{"required":["cypher"]},{"required":["params"]}]}}],
-        "examples":[{"generation":1,"node_type":"Function","edge_type":"CALLS","tool":"query","args":{"op":"path","id":1,"to":4}}]
+        "oneOf":[
+            {"required":["tool","args"],"properties":{"tool":{"const":"describe"},"args":{"maxProperties":0}},"maxProperties":2},
+            {"required":["generation","node_type","edge_type","cypher"],"not":{"anyOf":[{"required":["tool"]},{"required":["args"]},{"required":["view"]},{"required":["context"]}]}},
+            {"required":["generation","node_type","edge_type","tool","args"],"properties":{"tool":{"not":{"const":"describe"}}},"not":{"anyOf":[{"required":["cypher"]},{"required":["params"]}]}}
+        ],
+        "examples":[{"tool":"describe","args":{}},{"generation":1,"node_type":"Function","edge_type":"CALLS","tool":"query","args":{"op":"path","id":1,"to":4}}]
     });
     json!({"type":"object","required":["index","query"],"additionalProperties":false,
         "properties":{"index":{"type":"string"},"query":{"type":"object",
@@ -44,10 +49,10 @@ struct Query {
     request: Value,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Failure {
     Invalid,
-    Ambiguous,
+    Candidates(Vec<Value>, bool),
     Empty,
     Unavailable,
     Stale,
@@ -72,10 +77,10 @@ impl From<DslError> for Failure {
 }
 
 impl Failure {
-    fn envelope(self) -> Value {
+    fn envelope(&self) -> Value {
         let (category, field, action) = match self {
             Self::Invalid => ("invalid_request", "request", Some("correct_request")),
-            Self::Ambiguous => ("ambiguous_entity", "request.args", Some("specify_id")),
+            Self::Candidates(..) => ("ambiguous_entity", "request.args", Some("specify_id")),
             Self::Empty => ("empty_scope", "request", Some("revise_filter")),
             Self::Unavailable => ("unavailable_evidence", "index", None),
             Self::Stale => (
@@ -88,6 +93,10 @@ impl Failure {
             Self::Cancelled => ("cancelled", "query", None),
         };
         let mut error = json!({"category":category,"field":field});
+        if let Self::Candidates(candidates, more) = self {
+            error["candidates"] = json!(candidates);
+            error["clipped"] = json!(more);
+        }
         if let Some(action) = action {
             error["action"] = json!(action);
         }
@@ -115,6 +124,10 @@ enum Operation {
     Tool {
         tool: String,
         args: Value,
+        #[serde(default)]
+        view: evidence::View,
+        #[serde(default)]
+        context: bool,
     },
 }
 
@@ -156,11 +169,10 @@ pub(crate) fn evaluate(
     request: Value,
     meter: &Meter,
 ) -> Result<Value, Failure> {
-    use vecsearch_core::graph::{
-        compiler::Read,
-        intent::Intent,
-        read::{KeyKind, Scope},
-    };
+    use vecsearch_core::graph::read::{KeyKind, Scope};
+    if request == json!({"tool":"describe","args":{}}) {
+        return meter.describe(engine, index).map_err(Into::into);
+    }
     let Request {
         generation,
         node_type,
@@ -175,40 +187,17 @@ pub(crate) fn evaluate(
         keys: KeyKind::Integer,
     };
 
-    meter.document(engine, scope, |graph| match operation {
+    meter.document_records(engine, scope, |graph, records| match operation {
         Operation::Pattern { cypher, params } => {
             pattern(graph, scope, &cypher, &params, meter).map(Ok)
         }
-        Operation::Tool { tool, args } => {
-            // A type alone identifies an entity only in a singleton scope.
-            let by_type = (tool == "find" && args == json!({"type":node_type}))
-                || (tool == "query" && args == json!({"op":"find","type":node_type}));
-            let intent = if by_type {
-                use vecsearch_core::graph::compiler::Expr;
-                let mut scan = Read::scan("n", &node_type);
-                scan.columns
-                    .push((Expr::Field("n".into(), "id".into()), None));
-                scan.limit = Some(2);
-                let mut matches = vec![];
-                graph.bind(scan, &json!({}))?.execute(|row| {
-                    matches.push(row);
-                    Ok(())
-                })?;
-                match matches.len() {
-                    0 => return Ok(Err(Failure::Empty)),
-                    1 => Intent::resolve("find", json!({"id":matches[0][0]}))?,
-                    _ => return Ok(Err(Failure::Ambiguous)),
-                }
-            } else {
-                Intent::resolve(&tool, args)?
-            };
-            let missing = if matches!(intent, Intent::Fetch { .. }) {
-                Failure::Unavailable
-            } else {
-                Failure::Empty
-            };
-            Ok(graph.answer(&intent, meter)?.ok_or(missing))
-        }
+        Operation::Tool {
+            tool,
+            args,
+            view,
+            context,
+        } => Ok(evidence::Evaluation::new(graph, scope, records, meter)
+            .and_then(|e| e.answer(tool, args, view, context))),
     })?
 }
 
@@ -275,7 +264,14 @@ impl Wire {
             }
             evaluate(engine, index, query.request, &meter)
         })();
-        match self.encode(&meter, outcome) {
+        let reduced = outcome.as_ref().ok().and_then(evidence::without_details);
+        let mut frame = self.encode(&meter, outcome);
+        if matches!(frame, Err(DslError::GraphLimit("output_limit")))
+            && let Some(reduced) = reduced
+        {
+            frame = self.encode(&meter, Ok(reduced));
+        }
+        match frame {
             Ok(frame) => Ok(frame),
             Err(DslError::GraphLimit(_)) => Ok(fallback),
             Err(error) => Err(error),
@@ -364,7 +360,7 @@ mod tests {
             }
             for failure in [
                 Failure::Invalid,
-                Failure::Ambiguous,
+                Failure::Candidates(vec![json!({"id":1}), json!({"id":2})], false),
                 Failure::Empty,
                 Failure::Unavailable,
                 Failure::Stale,
@@ -372,11 +368,11 @@ mod tests {
                 Failure::Denied,
                 Failure::Cancelled,
             ] {
-                let frame = wire.encode(&meter(4096), Err(failure)).unwrap();
+                let frame = wire.encode(&meter(4096), Err(failure.clone())).unwrap();
                 let n = frame.data.len();
-                assert!(wire.encode(&meter(n - 1), Err(failure)).is_err());
+                assert!(wire.encode(&meter(n - 1), Err(failure.clone())).is_err());
                 assert_eq!(
-                    wire.encode(&meter(n), Err(failure)).unwrap().data,
+                    wire.encode(&meter(n), Err(failure.clone())).unwrap().data,
                     frame.data
                 );
                 let data: Value = serde_json::from_slice(&frame.data).unwrap();
