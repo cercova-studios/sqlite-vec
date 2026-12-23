@@ -1,0 +1,21 @@
+tests/rust-packaging.py
+  s_4afdf820eb306c::t_d4a69684674404 109
+bindings/rust/README.md
+  s_4afdf820eb306c::t_d4a69684674404 49-52
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9e8fb2d59ebe787f963198329c00f95e7194c362",
+  "prompts": {},
+  "sessions": {
+    "s_4afdf820eb306c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2b23b527-f023-4e53-9335-3786ce6b25d1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
