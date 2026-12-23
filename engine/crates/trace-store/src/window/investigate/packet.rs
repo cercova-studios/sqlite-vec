@@ -1,16 +1,17 @@
-//! Single-shot, self-contained evidence. Count both copies of the packet:
+//! Single-shot evidence, self-contained or locally resolved. Count both copies:
 //! structured tool output and the binary delivery to the caller.
 use super::{
     Connection, Error, Projection, Result, Value, agent, compact::append_digest, failures, finding,
     invalid, json,
 };
+use crate::failure_index::MAX_ANCHORS;
 use crate::window::{KINDS, STATES, index};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use evidence_ledger::Ledger;
 use serde::{Deserialize, Serialize};
 
 const SOURCES: &[&str] = &["codex", "claude-code"];
-const COVERAGE: &[&str] = &["complete", "budget", "limit"];
+const COVERAGE: &[&str] = &["complete", "budget", "limit", "satisfied"];
 type Citation = (i64, String, i64, i64, i64, String);
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -83,14 +84,23 @@ impl Finding {
     }
 }
 
-/// Canonical outer request for a single p1 exchange. Both endpoints must
-/// use the same scope, optional SHA-256 pin, finding limit and byte cap.
-fn packet_plan(scope: &str, pin: Option<&str>, limit: usize, cap: usize) -> Result<Vec<u8>> {
+/// Local indexes use a fixed bound and require a snapshot.
+fn packet_plan(
+    scope: &str,
+    pin: Option<&str>,
+    limit: Option<usize>,
+    cap: usize,
+) -> Result<Vec<u8>> {
     crate::store::check_scope(scope)?;
-    if !(1..=32).contains(&limit) || !(1024..=16384).contains(&cap) {
+    if !(1024..=16384).contains(&cap) {
         return Err(invalid());
     }
-    let mut plan = b"p1".to_vec();
+    let (tag, limit) = match limit {
+        Some(n @ 1..=32) => (b"p1", n),
+        None if pin.is_some() => (b"i2", MAX_ANCHORS),
+        _ => return Err(invalid()),
+    };
+    let mut plan = tag.to_vec();
     string(&mut plan, scope);
     plan.push(limit as u8);
     plan.extend_from_slice(&(cap as u16).to_be_bytes());
@@ -113,17 +123,39 @@ pub struct PacketRequest<'a> {
     plan: Vec<u8>,
     scope: &'a str,
     pin: Option<&'a str>,
-    limit: usize,
+    limit: Option<usize>,
     cap: usize,
     remaining: usize,
 }
 
 impl<'a> PacketRequest<'a> {
+    /// Reserve an i2 exchange. Resolve the returned bytes against the exact
+    /// journal before using any evidence.
+    pub fn admit_local(
+        scope: &'a str,
+        pin: &'a str,
+        cap: usize,
+        request_bytes: usize,
+        error_bound: usize,
+    ) -> Result<Self> {
+        Self::reserve(scope, Some(pin), None, cap, request_bytes, error_bound)
+    }
     /// Call before writing the CLI argv or MCP request. Do not retry on error.
     pub fn admit(
         scope: &'a str,
         pin: Option<&'a str>,
         limit: usize,
+        cap: usize,
+        request_bytes: usize,
+        error_bound: usize,
+    ) -> Result<Self> {
+        Self::reserve(scope, pin, Some(limit), cap, request_bytes, error_bound)
+    }
+
+    fn reserve(
+        scope: &'a str,
+        pin: Option<&'a str>,
+        limit: Option<usize>,
         cap: usize,
         request_bytes: usize,
         error_bound: usize,
@@ -151,7 +183,7 @@ impl<'a> PacketRequest<'a> {
     /// Check a successful result before forwarding its binary delivery.
     /// The host must first check the response envelope and correlate its ID.
     pub fn finish(self, result: &Value, response_bytes: usize) -> Result<Vec<u8>> {
-        let text = result["p1"]
+        let text = result[if self.limit.is_none() { "i2" } else { "p1" }]
             .as_str()
             .filter(|s| s.len() <= self.remaining)
             .ok_or_else(invalid)?;
@@ -164,18 +196,57 @@ impl<'a> PacketRequest<'a> {
             .checked_sub(response_bytes)
             .and_then(|n| n.checked_sub(bytes.len()))
             .ok_or_else(exhausted)?;
-        let page = decode_packet(&bytes)?;
-        if page["scope"] != self.scope
-            || self.pin.is_some_and(|pin| page["source_sha256"] != pin)
-            || page["spent"] != self.cap - left
-            || page["findings"]
-                .as_array()
-                .is_none_or(|v| v.len() > self.limit)
-        {
-            return Err(invalid());
+        let spent = self.cap - left;
+        if let Some(limit) = self.limit {
+            self.check_findings(&bytes, limit, spent)?;
+        } else {
+            let page = local_header(&bytes)?;
+            if page.scope != self.scope
+                || Some(page.pin.as_str()) != self.pin
+                || page.spent != spent
+            {
+                return Err(invalid());
+            }
         }
         Ok(bytes)
     }
+
+    fn check_findings(&self, bytes: &[u8], limit: usize, spent: usize) -> Result<()> {
+        let page = decode_packet(bytes)?;
+        if page["scope"] != self.scope
+            || self.pin.is_some_and(|pin| page["source_sha256"] != pin)
+            || page["spent"] != spent
+            || page["findings"].as_array().is_none_or(|v| v.len() > limit)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+fn width(n: usize) -> usize {
+    9 + (n * 8).div_ceil(6) // {"p1":"..."}
+}
+
+// Charge the encoded response and the binary delivery. Skips must leave
+// the previous run unchanged because the next digest depends on it.
+fn append_if_fits(
+    bytes: &mut Vec<u8>,
+    item: &Finding,
+    previous: Option<&Finding>,
+    remaining: usize,
+) -> Result<bool> {
+    let start = bytes.len();
+    item.write(bytes, previous.map_or(0, |p| p.run))?;
+    if bytes.len() + width(bytes.len()) > remaining {
+        bytes.truncate(start);
+        return Ok(false);
+    }
+    let mut check = Reader(&bytes[start..]);
+    if check.finding(previous)? != *item || !check.0.is_empty() {
+        return Err(invalid());
+    }
+    Ok(true)
 }
 
 pub(super) fn collect(
@@ -184,11 +255,13 @@ pub(super) fn collect(
     pin: Option<&str>,
     cap: usize,
     limit: usize,
-    overhead: usize,
+    host: &super::Investigation,
 ) -> Result<Value> {
+    let overhead = host.overhead;
+    let adaptive = host.selection == super::Selection::Chains;
     let scope = ctx["scope"].as_str().ok_or_else(invalid)?;
     let snapshot = ctx["source_sha256"].as_str().ok_or_else(invalid)?;
-    let plan = packet_plan(scope, pin, limit, cap)?.len();
+    let plan = packet_plan(scope, pin, Some(limit), cap)?.len();
     let remaining = cap
         .checked_sub(plan)
         .and_then(|b| b.checked_sub(overhead))
@@ -196,34 +269,53 @@ pub(super) fn collect(
     let mut bytes = b"p1\0\0\0".to_vec();
     string(&mut bytes, scope);
     append_digest(&mut bytes, snapshot)?;
-    let width = |n: usize| 9 + (n * 8).div_ceil(6); // {"p1":"..."}
-    let mut stmt = failures(db, true)?;
+    let mut stmt = failures(db, host.selection != super::Selection::Oldest)?;
     let mut rows = stmt.query([0, 0, limit as i64 + 1])?;
     let mut previous: Option<Finding> = None;
     let mut count = 0;
-    while let Some(row) = rows.next()? {
-        if count == limit {
-            bytes[4] = 2;
+    let mut stop = None;
+    for examined in 0..=limit {
+        let Some(row) = rows.next()? else { break };
+        if examined == limit {
+            stop.get_or_insert(2);
             break;
         }
         let run = row.get(0)?;
         let value = finding(db, row, run, row.get(1)?, &mut Projection::default())?;
         let item: Finding = serde_json::from_value(value).map_err(|_| invalid())?;
-        let start = bytes.len();
-        item.write(&mut bytes, previous.as_ref().map_or(0, |p| p.run))?;
-        if bytes.len() + width(bytes.len()) > remaining {
-            bytes.truncate(start);
-            bytes[4] = 1;
+        // The linked-first query groups all linked failures before singletons.
+        // Only a verified, delivered chain can satisfy this policy.
+        if adaptive
+            && item.citations.len() == 1
+            && previous.as_ref().is_some_and(|p| p.citations.len() > 1)
+        {
+            stop.get_or_insert(3);
             break;
         }
-        let mut check = Reader(&bytes[start..]);
-        if check.finding(previous.as_ref())? != item || !check.0.is_empty() {
-            return Err(invalid());
+        if !append_if_fits(&mut bytes, &item, previous.as_ref(), remaining)? {
+            stop = Some(1);
+            // Flags, three record varints, a digest and an observation tag.
+            let minimum = bytes.len() + 1 + 3 + 32 + 1;
+            if adaptive && minimum + width(minimum) <= remaining {
+                continue;
+            }
+            break;
         }
         previous = Some(item);
         count += 1;
     }
-    bytes[4] |= (count as u8) << 2;
+    bytes[4] = stop.unwrap_or(0) | (count as u8) << 2;
+    finish_packet("p1", bytes, snapshot, cap, plan, overhead)
+}
+
+fn finish_packet(
+    key: &str,
+    mut bytes: Vec<u8>,
+    snapshot: &str,
+    cap: usize,
+    plan: usize,
+    overhead: usize,
+) -> Result<Value> {
     let delivered = bytes.len();
     let mut ledger =
         Ledger::new(snapshot, &[], false, cap, plan, delivered).map_err(|_| exhausted())?;
@@ -236,11 +328,123 @@ pub(super) fn collect(
         .map_err(|_| exhausted())?;
     let (spent, _) = ledger.finish(delivered).map_err(|_| exhausted())?;
     bytes[2..4].copy_from_slice(&(spent as u16).to_be_bytes());
-    let result = json!({"p1":B64.encode(bytes)});
+    let result = json!({(key):B64.encode(bytes)});
     if result.to_string().len() != width(delivered) {
         return Err(invalid());
     }
     Ok(result)
+}
+
+pub(super) fn local(
+    db: &Connection,
+    ctx: &Value,
+    pin: Option<&str>,
+    cap: usize,
+    overhead: usize,
+) -> Result<Value> {
+    let pin = pin.ok_or_else(|| Error::invalid("Pin the local index snapshot"))?;
+    let scope = ctx["scope"].as_str().ok_or_else(invalid)?;
+    let plan = packet_plan(scope, Some(pin), None, cap)?.len();
+    let (harness, journal):(String,String) = db.query_row(
+        "SELECT harness,source_sha256 FROM sessions WHERE run=1 AND NOT EXISTS(SELECT 1 FROM sessions WHERE run<>1)",
+        [], |row| Ok((row.get(0)?,row.get(1)?))
+    ).map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Error::invalid("Use local with one journal"),
+        other => other.into(),
+    })?;
+    let mut bytes = b"i2\0\0\0\0".to_vec();
+    string(&mut bytes, scope);
+    append_digest(&mut bytes, pin)?;
+    bytes.push(index(SOURCES, &harness)? as u8);
+    let start = bytes.len();
+    append_digest(&mut bytes, &journal)?;
+    let mut projection = Projection {
+        index: Some(super::compact::Index::default()),
+        ..Default::default()
+    };
+    let mut stmt = failures(db, false)?;
+    let mut rows = stmt.query([0, 0, MAX_ANCHORS as i64 + 1])?;
+    while let Some(row) = rows.next()? {
+        if bytes[5] as usize == MAX_ANCHORS {
+            bytes[4] = 2;
+            break;
+        }
+        let item = finding(db, row, 1, row.get(1)?, &mut projection)?;
+        let data = B64
+            .decode(item["i1"][2].as_str().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let n = start + data.len();
+        if plan + n + width(n) > cap.saturating_sub(overhead) {
+            bytes[4] = 1;
+            break;
+        }
+        bytes.truncate(start);
+        bytes.extend(data);
+        bytes[5] += 1;
+    }
+    finish_packet("i2", bytes, pin, cap, plan, overhead)
+}
+
+struct LocalHeader<'a> {
+    scope: String,
+    pin: String,
+    spent: usize,
+    coverage: &'static str,
+    count: usize,
+    source: u8,
+    data: &'a [u8],
+}
+
+fn local_header(raw: &[u8]) -> Result<LocalHeader<'_>> {
+    let mut r = Reader(raw.strip_prefix(b"i2").ok_or_else(invalid)?);
+    let spent = u16::from_be_bytes(r.take(2)?.try_into().map_err(|_| invalid())?) as usize;
+    let coverage = *COVERAGE[..3]
+        .get(r.take(1)?[0] as usize)
+        .ok_or_else(invalid)?;
+    let count = r.take(1)?[0] as usize;
+    let scope = r.text()?;
+    crate::store::check_scope(&scope)?;
+    let pin = r.digest()?;
+    let source = r.take(1)?[0];
+    if raw.len() > 16384
+        || !(raw.len() + width(raw.len())..=16384).contains(&spent)
+        || source as usize >= SOURCES.len()
+        || count > MAX_ANCHORS
+        || (coverage == "limit" && count != MAX_ANCHORS)
+        || (count == 0 && r.0.len() != 32)
+        || (count > 0 && r.0.len() <= 64)
+    {
+        return Err(invalid());
+    }
+    Ok(LocalHeader {
+        scope,
+        pin,
+        spent,
+        coverage,
+        count,
+        source,
+        data: r.0,
+    })
+}
+
+/// Resolve a trusted single-run i2 delivery after PacketRequest::finish.
+pub fn resolve_local(raw: &[u8], journal: &[u8]) -> Result<Value> {
+    let h = local_header(raw)?;
+    let findings = if h.count == 0 {
+        if crate::encoding::hash(journal) != Reader(h.data).digest()? {
+            return Err(invalid());
+        }
+        Vec::new()
+    } else {
+        crate::resolve_index(&json!({"i1":[1,h.source,B64.encode(h.data)]}), journal)?
+    };
+    if findings.len() != h.count {
+        return Err(invalid());
+    }
+    Ok(
+        json!({"version":agent::VERSION,"scope":h.scope,"source_sha256":h.pin,"spent":h.spent,
+        "coverage":h.coverage,"next_cursor":null,"recovery":"unknown","findings":findings}),
+    )
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -379,7 +583,10 @@ pub fn decode_packet(raw: &[u8]) -> Result<Value> {
         }
         findings.push(reader.finding(findings.last())?);
     }
-    if findings.len() != usize::from(header >> 2) {
+    if findings.len() != usize::from(header >> 2)
+        || (*coverage == "satisfied"
+            && (findings.is_empty() || findings.iter().any(|f| f.citations.len() < 2)))
+    {
         return Err(invalid());
     }
     Ok(

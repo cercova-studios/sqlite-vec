@@ -66,6 +66,22 @@ specific store revision. Omit the cursor, compact flag and repeat grouping.
 The finding limit defaults to 32. The budget is 1,024–16,384 bytes.
 If you also supply `total_budget`, use the same value.
 
+Choose the order with `--selection` or the MCP `selection` argument.
+All three modes charge the same plan and include the mode in the request.
+
+* `oldest` visits failures in run and event ID order.
+* `packet` visits linked failures first. Both batch modes stop at the first
+  finding that exceeds the remaining budget.
+* `chains` uses the same linked order. It skips oversized findings while
+  another whole finding could fit. The limit bounds candidates examined,
+  including skips. Once a linked finding fits, the reader stops at the
+  first standalone failure. Otherwise it can return standalone failures.
+
+Use `chains` with an updated decoder. Coverage `satisfied` means the reader
+stopped before standalone failures. Earlier budget gaps take precedence
+and return `budget`. Neither status means the page covers all failures.
+Older decoders reject the new coverage code. Use `packet` with those clients.
+
 The result is `{"p1":"…"}` in CLI JSON or MCP `structuredContent`.
 The string encodes the binary delivery as unpadded base64url.
 `trace_store::decode_packet` takes those decoded bytes. It returns the
@@ -96,9 +112,83 @@ The cap includes that plan, one exchange and one binary delivery.
 Setup and discovery are separate. Expanding to named JSON is local.
 Sending expanded JSON or a second copy costs extra. Longer arguments,
 MCP metadata, whitespace and request IDs reduce space for evidence.
-The server takes whole findings in linked-first order. Check `coverage`
-for `complete`, `limit` or `budget`. A partial page can be empty and
+The server takes whole findings in selection order. Check `coverage`
+for `complete`, `limit`, `budget` or `satisfied`. A partial page can be empty and
 cannot establish absence. A larger investigation needs its own budget.
+
+### Fit more failures when you have the journal
+
+If the store contains one journal and the recipient has the exact indexed
+prefix, use `local` to transfer a compact failure index. For example, with
+the snapshot from `describe` in `$PIN`, run
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection local --snapshot "$PIN" --budget 1024
+```
+
+For MCP, pass `selection` set to `local`, the snapshot and the budget to
+`trace_investigate`. Omit the limit, cursor, compact flag and journal
+manifest. The server considers up to 128 failures in event order. A partial
+result can miss linked failures later in the journal.
+
+1. Before sending, use `PacketRequest::admit_local` with the same framing
+   checks as above. The plan uses the `i2` tag, a fixed limit of 128 and a
+   required snapshot. Charge the plan once.
+2. Check the envelope and pass the `{"i2":"…"}` result and actual response
+   length to `finish`. Deliver the returned bytes once.
+3. At the recipient, call `trace_store::resolve_local(&bytes, journal)`.
+   Supply the exact prefix, including line endings. Stop on any error.
+   Reading and hashing the local journal costs work outside the transfer
+   budget. If you lack those bytes, choose `packet` before sending.
+
+The resolved findings include full citations. Check coverage before acting.
+The result cannot establish recovery, and the transfer cap excludes later
+model calls, actions and any further delivery.
+
+### Filter a verified delivery for a question
+
+Keep the binary bytes returned by `PacketRequest::finish` in `page.i2`.
+Use the same scope and expected snapshot you supplied to the client.
+The following command reads the trusted binary delivery on stdin and
+checks it against the local journal. It does not open the database.
+
+```sh
+trace-store focus --scope demo --snapshot "$PIN" --journal session.jsonl \
+  --question 'tool:Bash' < page.i2
+```
+
+For either a CLI or MCP delivery, Rust callers can use
+`trace_store::focus_local(&bytes, journal, scope, pin, question)`.
+The recipient reads the journal locally. The question and journal path
+stay off the wire. Treat the original server and the saved delivery as
+trusted. Checking the journal alone cannot authenticate the page.
+
+| Question | Selected findings |
+|---|---|
+| `anchor:42` | The failure at event 42 in this snapshot |
+| `tool:Bash` | All failures with this exact tool name |
+| `service:api and worker` | Failed command completions explicitly naming either service |
+| `Report the exit code for api as a JSON map from service to code.` | The same selection as `service:api` |
+
+Service names start with a lowercase ASCII letter and may also contain
+digits, underscores and hyphens. Join names with ` and `. Only a recorded
+`payload.item.service` supplies a service name. Ordinary command text
+does not. Prefer the explicit selectors when generating requests.
+The question must use 1–4,096 UTF-8 bytes.
+
+Check `question_coverage` before using the findings.
+
+* `covered` means the anchor matched, the complete page contained the
+  named tool, or each requested service had one failure with an exit code
+  on a complete page.
+* `partial` leaves the request unresolved. A missing match can reflect
+  missing metadata or a retrieval limit.
+* `ambiguous` retains repeated service matches. Use an anchor to distinguish them.
+* `unsupported` returns all available findings for unrecognized wording.
+
+`available` counts findings before filtering. `coverage` and `spent` still
+describe the original delivery. The filtered JSON is a local view, and
+forwarding it consumes additional bytes.
 
 ### Choose linked citations or a local journal index
 

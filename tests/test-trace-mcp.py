@@ -657,6 +657,36 @@ class Stdio(unittest.TestCase):
             self.assertEqual(p.call("trace_window", **warm)["structuredContent"]["error"],
                              "stale_snapshot")
 
+    def test_pinned_local_delivery(self):
+        db = self.root / "local.db"
+        args = ["--db", db, "--scope", "demo"]
+        info = json.loads(subprocess.check_output([
+            STORE, "ingest", *args, "--format", "codex", ROOT / "examples/traces/child.ndjson"]))
+        pin = info["source_sha256"]
+        cli = [STORE, "investigate", *args, "--budget", "1024", "--snapshot", pin, "--selection", "local"]
+        rx = subprocess.check_output(cli)
+        raw = base64.urlsafe_b64decode(json.loads(rx)["i2"] + "===")
+        self.assertEqual(raw[:2], b"i2")
+        self.assertEqual(raw[4:6], bytes([0, 1]))
+        self.assertEqual(int.from_bytes(raw[2:4], "big"),
+                         42 + sum(len(os.fsencode(x))+1 for x in cli) + len(rx) + len(raw))
+        for modern in (True, False):
+            with server([ENGINE / "trace-mcp", db, "demo"], modern) as p:
+                params = dict(name="trace_investigate", arguments=dict(
+                    selection="local", budget=1024, snapshot=pin))
+                reply = p.rpc("tools/call", params)
+                binary = base64.urlsafe_b64decode(reply["structuredContent"]["i2"] + "===")
+                frame = dict(jsonrpc="2.0", id=p.seq, method="tools/call",
+                             params=dict(_meta=META, **params) if modern else params)
+                answer = dict(jsonrpc="2.0", id=p.seq, result=reply)
+                total = 42 + len(binary) + len(json.dumps(frame).encode()) + 2
+                total += len(json.dumps(answer, separators=(",", ":")).encode())
+                self.assertEqual(int.from_bytes(binary[2:4], "big"), total)
+                self.assertLessEqual(total, 1024)
+                self.assertEqual(binary[4:], raw[4:])
+                stale = p.call("trace_investigate", selection="local", budget=1024, snapshot="0"*64)
+                self.assertEqual(stale["structuredContent"]["error"], "stale_snapshot")
+
     def test_discover_failures(self):
         db = self.root / "agents.db"
         args = ["--db", db, "--scope", "demo"]
@@ -680,6 +710,8 @@ class Stdio(unittest.TestCase):
         exact = len(full.rstrip(b"\n"))
         self.assertEqual(json.loads(full)["findings"], page["findings"] + tail["findings"])
         index_cli = [*cli, "--selection", "index", "--total-budget", "1024"]
+        multi = subprocess.run([*cli, "--selection", "local", "--snapshot", pin], capture_output=True)
+        self.assertEqual(json.loads(multi.stdout)["error"], "invalid_input")
         packet_cli = [*cli, "--selection", "packet"]
         response = subprocess.check_output(packet_cli)
         binary = base64.urlsafe_b64decode(json.loads(response)["p1"] + "===")
@@ -690,6 +722,14 @@ class Stdio(unittest.TestCase):
         self.assertGreater(binary[4] >> 2, 0)
         for extra in [["--snapshot", "0"*64], ["--compact"], ["--total-budget", "4096"]]:
             self.assertNotEqual(subprocess.run(packet_cli + extra, capture_output=True).returncode, 0)
+        for selection in ("oldest", "chains"):
+            cmd = [*cli, "--selection", selection]
+            response = subprocess.check_output(cmd)
+            binary = base64.urlsafe_b64decode(json.loads(response)["p1"] + "===")
+            self.assertEqual(int.from_bytes(binary[2:4], "big"),
+                             10 + sum(len(os.fsencode(x))+1 for x in cmd) + len(response) + len(binary))
+            stale = subprocess.run([*cmd, "--snapshot", "0"*64], capture_output=True)
+            self.assertEqual(json.loads(stale.stdout)["error"], "stale_snapshot")
         raw_index = subprocess.check_output(index_cli)
         index = json.loads(raw_index)
         self.assertEqual(index["spent"], len(raw_index) + sum(len(os.fsencode(x))+1 for x in index_cli))
@@ -713,20 +753,23 @@ class Stdio(unittest.TestCase):
                 p.schemas = {t["name"]: t["outputSchema"] for t in p.rpc("tools/list")["tools"]}
                 def read(**kw):
                     return p.call("trace_investigate", budget=1024, **kw)["structuredContent"]
-                params = dict(name="trace_investigate", arguments=dict(selection="packet", budget=1024))
-                reply = p.rpc("tools/call", params)
-                value = reply["structuredContent"]
-                if SCHEMA:
-                    Draft202012Validator(p.schemas["trace_investigate"]).validate(value)
-                raw = base64.urlsafe_b64decode(value["p1"] + "===")
-                self.assertEqual(raw[:2], b"p1")
-                frame = dict(jsonrpc="2.0", id=p.seq, method="tools/call",
-                             params=dict(_meta=META, **params) if modern else params)
-                answer = dict(jsonrpc="2.0", id=p.seq, result=reply)
-                total = 10 + len(raw) + len(json.dumps(frame).encode()) + 2
-                total += len(json.dumps(answer, separators=(",", ":")).encode())
-                self.assertEqual(int.from_bytes(raw[2:4], "big"), total)
-                self.assertLessEqual(total, 1024)
+                self.assertEqual(read(selection="local", snapshot=pin)["error"], "invalid_input")
+                for selection in ("packet", "oldest", "chains"):
+                    params = dict(name="trace_investigate", arguments=dict(selection=selection, budget=1024))
+                    reply = p.rpc("tools/call", params)
+                    value = reply["structuredContent"]
+                    if SCHEMA:
+                        Draft202012Validator(p.schemas["trace_investigate"]).validate(value)
+                    raw = base64.urlsafe_b64decode(value["p1"] + "===")
+                    self.assertEqual(raw[:2], b"p1")
+                    frame = dict(jsonrpc="2.0", id=p.seq, method="tools/call",
+                                 params=dict(_meta=META, **params) if modern else params)
+                    answer = dict(jsonrpc="2.0", id=p.seq, result=reply)
+                    total = 10 + len(raw) + len(json.dumps(frame).encode()) + 2
+                    total += len(json.dumps(answer, separators=(",", ":")).encode())
+                    self.assertEqual(int.from_bytes(raw[2:4], "big"), total)
+                    self.assertLessEqual(total, 1024)
+                    self.assertEqual(read(selection=selection, snapshot="0"*64)["error"], "stale_snapshot")
                 for selection in ("index", "linked"):
                     params = dict(name="trace_investigate", arguments=dict(
                         selection=selection, total_budget=4096, budget=1024))
@@ -771,7 +814,7 @@ class Stdio(unittest.TestCase):
         self.assertEqual(json.loads(failed.stdout)["error"], "invalid_evidence")
         denied = subprocess.run(compact_cli, capture_output=True)
         self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")
-        for selection in ("index", "linked", "packet"):
+        for selection in ("index", "linked", "packet", "oldest", "chains"):
             denied = subprocess.run([*cli, "--selection", selection, "--total-budget", "1024"],
                                     capture_output=True)
             self.assertEqual(json.loads(denied.stdout)["error"], "invalid_evidence")

@@ -1,5 +1,6 @@
 """Exercise the persistent CLI across processes and compare the standalone report."""
 
+import base64
 import hashlib
 from html import unescape
 import json
@@ -24,6 +25,62 @@ class TraceStore(unittest.TestCase):
         self.db = Path(directory.name) / "investigation #1?.db"
         self.source = Path(directory.name) / "source.jsonl"
         self.source.write_bytes(b"".join(EXAMPLE))
+
+    def test_local_question_coverage(self):
+        demo = (ROOT / "examples/traces/child.ndjson").read_bytes().splitlines()
+        items = [demo[0]]
+        for i, service in enumerate(("api", "worker", "api")):
+            event = json.loads(demo[2])
+            event["payload"]["item"].update(
+                id=f"failure-{i}", service=service, exit_code=i + 1, aggregated_output="")
+            items.append(json.dumps(event).encode())
+        self.source.write_bytes(b"\n".join(items) + b"\n")
+        pin = self.invoke("ingest", self.source, "--format", "codex")["source_sha256"]
+        packet = self.invoke("investigate", "--selection", "local", "--snapshot", pin, "--budget", "1024")
+        raw = base64.urlsafe_b64decode(packet["i2"] + "===")
+
+        def focus(text, snapshot=pin, status=0):
+            proc = subprocess.run([STORE, "focus", "--scope", "demo", "--snapshot", snapshot,
+                                   "--journal", self.source, "--question", text],
+                                  input=raw, capture_output=True)
+            self.assertEqual(proc.returncode, status, proc.stdout)
+            return json.loads(proc.stdout)
+
+        page = focus("Report the exit code for worker as a JSON map from service to code.")
+        self.assertEqual((page["available"], page["question_coverage"], page["coverage"]),
+                         (3, "covered", "complete"))
+        item, = page["findings"]
+        self.assertEqual((item["service"], item["exit_code"]), ("worker", 2))
+        self.assertEqual(focus("anchor:" + str(item["anchor"]))["findings"][0]["citations"],
+                         item["citations"])
+        self.assertEqual(focus("service:api")["question_coverage"], "ambiguous")
+        self.assertEqual(focus("service:worker and api")["question_coverage"], "ambiguous")
+        self.assertEqual(focus("service:worker and missing")["question_coverage"], "partial")
+        self.assertEqual(focus("tool:worker")["findings"], [])
+        for text in ("service:worker and worker", "Why did worker fail?", "anchor:02"):
+            unfiltered = focus(text)
+            self.assertEqual(unfiltered["question_coverage"], "unsupported")
+            self.assertEqual(len(unfiltered["findings"]), 3)
+        self.assertEqual(focus("service:api", snapshot="0"*64, status=1)["error"], "stale_snapshot")
+        self.source.write_bytes(self.source.read_bytes()+b"\n")
+        self.assertIn("error", focus("service:api", status=1))
+
+    def test_incomplete_local_page_cannot_prove_unique_service(self):
+        demo = (ROOT / "examples/traces/child.ndjson").read_bytes().splitlines()
+        items = [demo[0]]
+        for i in range(129):
+            event = json.loads(demo[2])
+            event["payload"]["item"].update(id=str(i), aggregated_output="",
+                                             service="api" if i in (0, 128) else "worker")
+            items.append(json.dumps(event).encode())
+        self.source.write_bytes(b"\n".join(items) + b"\n")
+        pin = self.invoke("ingest", self.source, "--format", "codex")["source_sha256"]
+        packet = self.invoke("investigate", "--selection", "local", "--snapshot", pin, "--budget", "4096")
+        page = json.loads(subprocess.check_output(
+            [STORE, "focus", "--scope", "demo", "--snapshot", pin, "--journal", self.source,
+             "--question", "service:api"], input=base64.urlsafe_b64decode(packet["i2"] + "===")))
+        self.assertEqual((page["coverage"], page["question_coverage"]), ("limit", "partial"))
+        self.assertEqual((page["available"], len(page["findings"])), (128, 1))
 
     def invoke(self, command, *options, scope="demo", code=0, stdin=None):
         result = subprocess.run(
