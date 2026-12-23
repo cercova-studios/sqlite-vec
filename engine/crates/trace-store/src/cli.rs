@@ -22,6 +22,8 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
                   packet prioritizes links, oldest uses run and event order,
                   chains stops before standalone failures after a link fits.
                   --budget includes the plan, exchange and one binary delivery.
+                  [--selection local] Pinned single journal i2. Omit --limit.
+                  Requires the exact local prefix for resolve_local.
                   [--selection linked|index] One page with --total-budget.
                   Prefer linked f1 findings or return i1 event IDs for local
                   journal expansion. Omit --limit for index. No cursor or journals.

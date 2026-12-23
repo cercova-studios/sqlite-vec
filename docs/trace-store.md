@@ -112,9 +112,38 @@ The cap includes that plan, one exchange and one binary delivery.
 Setup and discovery are separate. Expanding to named JSON is local.
 Sending expanded JSON or a second copy costs extra. Longer arguments,
 MCP metadata, whitespace and request IDs reduce space for evidence.
-The server takes whole findings in linked-first order. Check `coverage`
-for `complete`, `limit` or `budget`. A partial page can be empty and
+The server takes whole findings in selection order. Check `coverage`
+for `complete`, `limit`, `budget` or `satisfied`. A partial page can be empty and
 cannot establish absence. A larger investigation needs its own budget.
+
+### Fit more failures when you have the journal
+
+If the store contains one journal and the recipient has the exact indexed
+prefix, use `local` to transfer a compact failure index. For example, with
+the snapshot from `describe` in `$PIN`, run
+
+```sh
+trace-store investigate --db demo.db --scope demo --selection local --snapshot "$PIN" --budget 1024
+```
+
+For MCP, pass `selection` set to `local`, the snapshot and the budget to
+`trace_investigate`. Omit the limit, cursor, compact flag and journal
+manifest. The server considers up to 128 failures in event order. A partial
+result can miss linked failures later in the journal.
+
+1. Before sending, use `PacketRequest::admit_local` with the same framing
+   checks as above. The plan uses the `i2` tag, a fixed limit of 128 and a
+   required snapshot. Charge the plan once.
+2. Check the envelope and pass the `{"i2":"…"}` result and actual response
+   length to `finish`. Deliver the returned bytes once.
+3. At the recipient, call `trace_store::resolve_local(&bytes, journal)`.
+   Supply the exact prefix, including line endings. Stop on any error.
+   Reading and hashing the local journal costs work outside the transfer
+   budget. If you lack those bytes, choose `packet` before sending.
+
+The resolved findings include full citations. Check coverage before acting.
+The result cannot establish recovery, and the transfer cap excludes later
+model calls, actions and any further delivery.
 
 ### Choose linked citations or a local journal index
 

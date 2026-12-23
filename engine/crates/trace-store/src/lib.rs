@@ -18,7 +18,9 @@ mod citations;
 pub mod diagnostics;
 mod failure_index;
 pub use failure_index::resolve_index;
-pub use window::investigate::{Investigation, PacketRequest, Selection, decode_packet};
+pub use window::investigate::{
+    Investigation, PacketRequest, Selection, decode_packet, resolve_local,
+};
 mod record_index;
 mod report;
 mod store;
@@ -162,7 +164,7 @@ fn execute(
             limit,
             cursor,
         } => {
-            if host.selection == Selection::Index && limit.is_some() {
+            if matches!(host.selection, Selection::Index | Selection::Local) && limit.is_some() {
                 return Err(Error::invalid("Omit limit for the failure index"));
             }
             return host.page(db, context, pin, budget, limit.unwrap_or(32), cursor);

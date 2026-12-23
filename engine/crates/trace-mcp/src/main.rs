@@ -31,7 +31,7 @@ fn tools() -> Vec<Tool> {
             json!({"budget":{"type":"integer","minimum":1024,"maximum":16384},
                 "limit":{"type":"integer","minimum":1,"maximum":32,"default":32},
                 "group_repeats":{"type":"boolean","description":"Requires host-selected journals. Check matching requests and intervening diagnostic reads."},
-                "selection":{"type":"string","enum":["linked","index","packet","oldest","chains"],"description":"One page without group_repeats or cursor. Self-contained p1 modes: packet prioritizes links, oldest uses run and event order, chains skips oversized findings and stops before standalone failures after a link fits. Decode base64url without padding then use trace_store::decode_packet. budget counts binary plan, exchange and one binary delivery. linked and index require total_budget. linked prioritizes verified links in f1. index requires local journals for trace_store::resolve_index. Omit limit for index."},
+                "selection":{"type":"string","enum":["linked","index","packet","oldest","chains","local"],"description":"One page without group_repeats or cursor. local requires snapshot, a single journal, no limit and exact local bytes for trace_store::resolve_local on decoded i2. Self-contained p1 modes: packet prioritizes links, oldest uses run and event order, chains skips oversized findings and stops before standalone failures after a link fits. Decode base64url without padding then use trace_store::decode_packet. budget counts binary plan, exchange and one binary delivery. linked and index require total_budget. linked prioritizes verified links in f1. index requires local journals for trace_store::resolve_index. Omit limit for index."},
                 "compact":{"type":"boolean","description":"Each f1 is [run,anchor,harness,exit,parent,tool,records,digests]. Decode in page order. Only the first finding per run per page includes the journal digest. See the trace store guide for codes. With group_repeats, g1 gives counts [sessions,failures,without_verified_repeat,groups]. Each g is [run,harness,journal_sha256,attempts]. Attempts are [request,failure,next,status,target,reads]. Reads are [request,result,comparison,prior,target]. Locations are line or [line,block]."},
                 "total_budget":{"type":"integer","minimum":1024,"maximum":1048576,"description":"Cumulative successful stdio bytes across this cursor chain. Structured output only."},
                 "cursor":{"type":"string","maxLength":114}}),
@@ -115,7 +115,8 @@ fn output_schema(name: &str, mut fields: Value) -> JsonObject {
     let mut success = json!({"required":required});
     if name == "trace_investigate" {
         fields["p1"] = json!({"type":"string","maxLength":16384});
-        success = json!({"oneOf":[success,{"required":["p1"]}]});
+        fields["i2"] = json!({"type":"string","maxLength":16384});
+        success = json!({"oneOf":[success,{"required":["p1"]},{"required":["i2"]}]});
         fields["spent"] = json!({"type":"integer","minimum":0});
         fields["selection_sha256"] = json!({"type":"string"});
         fields["observed"] = json!({"type":"object"});
@@ -429,12 +430,12 @@ impl Server {
                 None => trace_store::Selection::default(),
                 Some(Value::String(s)) => {
                     trace_store::Selection::parse(Some(&s)).map_err(|_| {
-                        invalid("Use selection linked, index, packet, oldest or chains")
+                        invalid("Use selection linked, index, packet, oldest, chains or local")
                     })?
                 }
                 _ => {
                     return Err(invalid(
-                        "Use selection linked, index, packet, oldest or chains",
+                        "Use selection linked, index, packet, oldest, chains or local",
                     ));
                 }
             },

@@ -284,6 +284,15 @@ and verify the transfer before forwarding bytes. `decode_packet` needs
 no source files. It assumes a trusted producer and cannot authenticate
 the cited records. A budget stop can leave zero findings.
 
+For a pinned single-run store, `local` carries the existing failure index
+inside an `i2` packet. It shares the packet ledger and charges the plan,
+both frames and one binary delivery. The reader checks up to 128 failures
+in event order. `PacketRequest::admit_local` and `finish` bind the exchange
+to its scope, snapshot and spend. `resolve_local` requires the exact local
+journal prefix and reuses `resolve_index` to check the expanded findings.
+Journal reads and downstream actions are separate costs. The server
+remains read-only and responsible for link checks and coverage.
+
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
 the imported prefixes and projects repeat chains from the diagnostic

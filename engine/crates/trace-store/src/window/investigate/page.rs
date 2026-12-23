@@ -10,12 +10,16 @@ pub enum Selection {
     Packet,
     Oldest,
     Chains,
+    Local,
     Index,
 }
 
 impl Selection {
     pub fn is_packet(self) -> bool {
-        matches!(self, Self::Packet | Self::Oldest | Self::Chains)
+        matches!(
+            self,
+            Self::Packet | Self::Oldest | Self::Chains | Self::Local
+        )
     }
 
     pub fn parse(name: Option<&str>) -> Result<Self> {
@@ -25,9 +29,10 @@ impl Selection {
             Some("packet") => Ok(Self::Packet),
             Some("oldest") => Ok(Self::Oldest),
             Some("chains") => Ok(Self::Chains),
+            Some("local") => Ok(Self::Local),
             Some("index") => Ok(Self::Index),
             _ => Err(Error::invalid(
-                "Use selection linked, index, packet, oldest or chains",
+                "Use selection linked, index, packet, oldest, chains or local",
             )),
         }
     }
