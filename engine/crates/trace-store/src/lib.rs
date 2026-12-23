@@ -18,6 +18,8 @@ mod citations;
 pub mod diagnostics;
 mod failure_index;
 pub use failure_index::resolve_index;
+mod focus;
+pub use focus::focus_local;
 pub use window::investigate::{
     Investigation, PacketRequest, Selection, decode_packet, resolve_local,
 };

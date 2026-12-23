@@ -145,6 +145,51 @@ The resolved findings include full citations. Check coverage before acting.
 The result cannot establish recovery, and the transfer cap excludes later
 model calls, actions and any further delivery.
 
+### Filter a verified delivery for a question
+
+Keep the binary bytes returned by `PacketRequest::finish` in `page.i2`.
+Use the same scope and expected snapshot you supplied to the client.
+The following command reads the trusted binary delivery on stdin and
+checks it against the local journal. It does not open the database.
+
+```sh
+trace-store focus --scope demo --snapshot "$PIN" --journal session.jsonl \
+  --question 'tool:Bash' < page.i2
+```
+
+For either a CLI or MCP delivery, Rust callers can use
+`trace_store::focus_local(&bytes, journal, scope, pin, question)`.
+The recipient reads the journal locally. The question and journal path
+stay off the wire. Treat the original server and the saved delivery as
+trusted. Checking the journal alone cannot authenticate the page.
+
+| Question | Selected findings |
+|---|---|
+| `anchor:42` | The failure at event 42 in this snapshot |
+| `tool:Bash` | All failures with this exact tool name |
+| `service:api and worker` | Failed command completions explicitly naming either service |
+| `Report the exit code for api as a JSON map from service to code.` | The same selection as `service:api` |
+
+Service names start with a lowercase ASCII letter and may also contain
+digits, underscores and hyphens. Join names with ` and `. Only a recorded
+`payload.item.service` supplies a service name. Ordinary command text
+does not. Prefer the explicit selectors when generating requests.
+The question must use 1–4,096 UTF-8 bytes.
+
+Check `question_coverage` before using the findings.
+
+* `covered` means the anchor matched, the complete page contained the
+  named tool, or each requested service had one failure with an exit code
+  on a complete page.
+* `partial` leaves the request unresolved. A missing match can reflect
+  missing metadata or a retrieval limit.
+* `ambiguous` retains repeated service matches. Use an anchor to distinguish them.
+* `unsupported` returns all available findings for unrecognized wording.
+
+`available` counts findings before filtering. `coverage` and `spent` still
+describe the original delivery. The filtered JSON is a local view, and
+forwarding it consumes additional bytes.
+
 ### Choose linked citations or a local journal index
 
 Use `--selection linked` to prioritize failures with a verified call or

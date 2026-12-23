@@ -293,6 +293,13 @@ journal prefix and reuses `resolve_index` to check the expanded findings.
 Journal reads and downstream actions are separate costs. The server
 remains read-only and responsible for link checks and coverage.
 
+`trace-store focus` and `trace_store::focus_local` are recipient operations.
+They resolve a trusted `i2` delivery before selecting by event anchor,
+tool name or explicit command service. `focus.rs` checks every delivered
+match for repeated service names before reporting question coverage.
+The original coverage and spend describe retrieval. The filtered view
+retains citations and cannot establish task success or recovery.
+
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
 the imported prefixes and projects repeat chains from the diagnostic

@@ -15,6 +15,9 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
   watch SOURCE    Follow one --format codex|claude-code journal. Emit JSONL on changes.
                   [--interval-ms 100..60000 (default 1000)] [--polls N (default continuous)]
   describe        Show scope, counts, tables, snapshot and limits.
+  focus           Filter a verified binary i2 delivery on stdin. No database.
+                  --scope NAME --snapshot SHA256 --journal PATH --question TEXT
+                  Use tool:NAME, anchor:ID or service:NAME. Check question_coverage.
   investigate     Discover cited failures. --budget 1024..16384 [--limit 1..32]
                   [--journals MANIFEST] Group repeats from pinned sources.
                   [--compact] Use f1 findings or g1 repeat groups.
@@ -51,6 +54,7 @@ fn flags(action: &str) -> std::result::Result<&'static [&'static str], String> {
         "ingest" => &["db", "scope", "format"],
         "watch" => &["db", "scope", "format", "interval-ms", "polls"],
         "describe" => &["db", "scope", "snapshot"],
+        "focus" => &["scope", "snapshot", "journal", "question"],
         "investigate" => &[
             "db",
             "scope",
@@ -341,6 +345,26 @@ fn execute(action: &str, args: &Args) -> Result<Value> {
         return boundary(args);
     }
     let scope = &args["scope"];
+    if action == "focus" {
+        let required = |key: &str| {
+            args.get(key)
+                .ok_or_else(|| Error::invalid(format!("Missing --{key}")))
+        };
+        let (path, pin, question) = (
+            required("journal")?,
+            required("snapshot")?,
+            required("question")?,
+        );
+        let mut journal = Vec::new();
+        let max = 64 << 20;
+        std::fs::File::open(path)?
+            .take(max + 1)
+            .read_to_end(&mut journal)?;
+        if journal.len() as u64 > max {
+            return Err(Error::invalid("Limit the journal to 64 MiB"));
+        }
+        return trace_store::focus_local(&stdin(16384)?, &journal, scope, pin, question);
+    }
     if action == "analyze" {
         let data = trace_store::analyze(Path::new(&args["source"]), scope)?;
         return match args.get("verify") {
