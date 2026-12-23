@@ -1,5 +1,7 @@
 """Conservative chunk pruning must preserve the ordinary SQL filter result."""
+import os
 import sqlite3
+from contextlib import closing
 import struct
 import random
 
@@ -8,8 +10,68 @@ import pytest
 from helpers import _f32
 
 
+def connect(path, extension="dist/vec0"):
+    db = sqlite3.connect(path)
+    db.enable_load_extension(True)
+    db.load_extension(extension)
+    db.enable_load_extension(False)
+    return db
+
+
+@pytest.mark.parametrize("write,expected", [
+    ("insert into t(rowid,v,n) values (3,'[3]',999)", 3),
+    ("update t set n=999 where rowid=2", 2),
+])
+def test_legacy_bounds_after_write(tmp_path, write, expected):
+    path = tmp_path / "legacy.db"
+    with closing(connect(path)) as db:
+        db.execute("create virtual table t using vec0(v float[1], n integer)")
+        db.execute("insert into t(rowid,v,n) values (1,'[1]',10),(2,'[2]',20)")
+        chunk = db.execute("select chunk_id from t_rowids where rowid=1").fetchone()[0]
+        # Recreate the on-disk bounds written by the pre-opt-in fork.
+        db.execute("insert or replace into t_info values (?,?)",
+                   [f"zonemap_00_{chunk}", struct.pack("qq", 10, 20)])
+        db.commit()
+    with closing(connect(path, os.getenv("SQLITE_VEC_UPSTREAM", "dist/vec0"))) as db:
+        db.execute(write)
+        db.commit()
+        assert query(db, "n > 500") == [expected]
+    with closing(connect(path)) as db:
+        assert query(db, "n > 500") == [expected]
+        assert db.execute("select value from t_info where key=?",
+                          [f"zonemap_00_{chunk}"]).fetchone()[0] == struct.pack("qq", 10, 20)
+
+
+def test_default_does_not_create_bounds(db):
+    db.execute("create virtual table t using vec0(v float[1], n integer)")
+    db.execute("insert into t(v,n) values ('[1]',10)")
+    assert not db.execute("select 1 from t_info where key glob 'zonemap_*'").fetchall()
+
+
+@pytest.mark.parametrize("option", ["0", "2", "10", "on", "1, zone_maps=1"])
+def test_invalid_zone_maps_option(db, option):
+    with pytest.raises(sqlite3.Error, match="zone_maps=1"):
+        db.execute(f"create virtual table t using vec0(v float[1], zone_maps={option})")
+
+
+def test_zonemap_upstream_refuses_opt_in(tmp_path):
+    upstream = os.getenv("SQLITE_VEC_UPSTREAM")
+    if not upstream:
+        pytest.skip("set SQLITE_VEC_UPSTREAM to the v0.1.9 loadable extension")
+    path = tmp_path / "opt-in.db"
+    with closing(connect(path)) as db:
+        build(db)
+        db.commit()
+    with closing(connect(path, upstream)) as db:
+        assert db.execute("select vec_version()").fetchone()[0] == "v0.1.9"
+        with pytest.raises(sqlite3.Error, match="Unknown table option: zone_maps"):
+            db.execute("select * from t")
+    with closing(connect(path)) as db:
+        assert query(db, "n < 8") == list(range(1, 9))
+
+
 def build(db):
-    db.execute("create virtual table t using vec0(v float[1], n integer, f float, b boolean, chunk_size=8)")
+    db.execute("create virtual table t using vec0(v float[1], n integer, f float, b boolean, chunk_size=8, zone_maps=1)")
     db.execute("create table truth(id integer primary key, n integer, f real, b integer)")
     for i in range(24):
         n = (i // 8) * 100 + i % 8
@@ -112,17 +174,10 @@ def test_zonemap_i64_extremes_and_failed_statement(db):
 
 
 def test_zonemap_chunk_reuse_and_two_connections(tmp_path):
-    def connect():
-        db = sqlite3.connect(tmp_path / "app.db")
-        db.enable_load_extension(True)
-        db.load_extension("dist/vec0")
-        db.enable_load_extension(False)
-        return db
-
-    a = connect()
+    a = connect(tmp_path / "app.db")
     build(a)
     a.commit()
-    b = connect()
+    b = connect(tmp_path / "app.db")
     assert query(b, "n > 1000") == []
     a.execute("update t set n=5000 where rowid=9")
     a.commit()
@@ -139,7 +194,7 @@ def test_zonemap_chunk_reuse_and_two_connections(tmp_path):
     a.execute("update renamed set n=-200 where rowid=1")
     a.commit()
     a.close()
-    a = connect()
+    a = connect(tmp_path / "app.db")
     assert a.execute("select rowid from renamed where v match '[0]' and k=1 and n=-200").fetchone() == (1,)
     a.close()
 
