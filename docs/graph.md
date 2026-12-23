@@ -61,3 +61,31 @@ serving it because ordinary bulk writes do not enforce graph constraints.
 - Budget errors return no partial result. Reduce the graph for
   `admission_limit`, shorten the query for `request_limit`, or raise the
   relevant budget for `work_limit`, `memory_limit` or `output_limit`.
+
+## Rust library reads
+
+Use [the runnable example](../engine/crates/vecsearch-core/src/graph/read.rs)
+to read two outgoing hops on a trusted SQLite connection. Choose one source.
+
+- `GraphRead::tables(&mut tx, scope)` borrows an active transaction on a
+  database provisioned with `SCHEMA`. Supply one catalog row and select
+  `integer` or `text` keys for the whole graph. Set visibility on nodes and
+  edges before lending the transaction. Drop the reader before writing,
+  committing or rolling back. The reader sees earlier writes in that transaction.
+- `GraphRead::document(&engine, scope)` copies one eligible graph document
+  into private memory. Supply its index and expected `_version` within the
+  same index lifetime. Documents use integer keys and have no node property.
+  A later replacement leaves the reader's copy unchanged.
+
+The host supplies the expected graph, generation, node type, edge type and
+key kind. For tables, advance the catalog generation when the mapping changes.
+Admission checks the strict layout, catalog and complete graph, including
+hidden edges. Keep these checks on trusted hosts. A visibility flag cannot
+restrict a caller with direct file access.
+
+`two_hop` streams the intermediate and destination keys, both edge IDs and
+the nullable destination property. Parallel edges produce distinct rows.
+`reach` collects distinct nodes by minimum depth through two hops, then key.
+Missing or hidden anchors return no rows. An isolated visible anchor appears
+at depth zero. These library methods have no transport work or output limits.
+Consumers can stop the binding stream by returning an error from the callback.

@@ -213,6 +213,15 @@ connection per call. Traversal merges minimum depths from native `graph_bfs`.
 Witness passes remaining work and scratch bytes to `graph_witness`.
 Cancellation interrupts only that call. No application database is attached.
 
+The Rust library also exposes [GraphRead](engine/crates/vecsearch-core/src/graph/read.rs).
+It reads a host-approved graph through an exclusive borrow of a SQLite transaction
+or a private copy of one versioned document. Both use the same fixed strict tables,
+validate scope and endpoints before execution and apply visibility at every hop.
+Indexed joins stream one binding per two-edge walk. A separate recursive query
+returns minimum depths through two hops. The host owns the transaction, catalog
+generation and access policy. These [library reads](docs/graph.md#rust-library-reads)
+do not add transport operations or inherit CLI and MCP budgets.
+
 ### Indexed code citations
 
 The [code search CLI](docs/code-search.md) imports a committed Git subtree.
