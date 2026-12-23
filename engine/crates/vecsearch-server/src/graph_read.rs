@@ -17,11 +17,23 @@ use vecsearch_core::{
 use vecsearch_dsl::DslError;
 
 pub fn schema() -> Value {
+    let request = json!({
+        "type":"object","additionalProperties":false,
+        "required":["generation","node_type","edge_type"],
+        "properties":{
+            "generation":{"type":"integer"},"node_type":{"type":"string"},"edge_type":{"type":"string"},
+            "cypher":{"type":"string"},"params":{"type":"object"},
+            "tool":{"enum":["query","explore","find","neighbors","path","impact","verify","fetch"]},
+            "args":{"type":"object","description":"For query supply op. Use id for find, neighbors and impact, id and to for path, add via for verify, or ref for fetch."}
+        },
+        "oneOf":[{"required":["cypher"],"not":{"anyOf":[{"required":["tool"]},{"required":["args"]}]}},{"required":["tool","args"],"not":{"anyOf":[{"required":["cypher"]},{"required":["params"]}]}}],
+        "examples":[{"generation":1,"node_type":"Function","edge_type":"CALLS","tool":"query","args":{"op":"path","id":1,"to":4}}]
+    });
     json!({"type":"object","required":["index","query"],"additionalProperties":false,
         "properties":{"index":{"type":"string"},"query":{"type":"object",
         "required":["work","bytes","request"],"additionalProperties":false,"properties":{
         "work":{"type":"integer","minimum":1,"maximum":MAX_WORK},
-        "bytes":{"type":"integer","minimum":1,"maximum":MAX_BYTES},"request":{"type":"object"}}}}})
+        "bytes":{"type":"integer","minimum":1,"maximum":MAX_BYTES},"request":request}}}})
 }
 
 #[derive(Deserialize)]
@@ -83,13 +95,121 @@ impl Failure {
     }
 }
 
+#[derive(Deserialize)]
+struct Request {
+    generation: i64,
+    node_type: String,
+    edge_type: String,
+    #[serde(flatten)]
+    operation: Operation,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Operation {
+    Pattern {
+        cypher: String,
+        #[serde(default = "empty_params")]
+        params: Value,
+    },
+    Tool {
+        tool: String,
+        args: Value,
+    },
+}
+
+fn empty_params() -> Value {
+    json!({})
+}
+
+fn pattern(
+    graph: &vecsearch_core::graph::read::GraphRead<'_>,
+    scope: vecsearch_core::graph::read::Scope<'_>,
+    cypher: &str,
+    params: &Value,
+    meter: &Meter,
+) -> Result<Value, DslError> {
+    let read = vecsearch_core::graph::compiler::Read::parse(cypher)?;
+    let checked = graph.bind(read, params)?;
+    let mut rows = vec![];
+    let mut remaining = meter.bytes();
+    checked.execute(|row| {
+        meter.charge(1)?;
+        let size = serde_json::to_vec(&row)
+            .map_err(|_| DslError::GraphLimit("output_limit"))?
+            .len();
+        remaining = remaining
+            .checked_sub(size)
+            .ok_or(DslError::GraphLimit("output_limit"))?;
+        rows.push(row);
+        Ok(())
+    })?;
+    Ok(
+        json!({"generation":scope.generation,"graph":scope.graph,"node_type":scope.node_type,
+        "edge_type":scope.edge_type,"columns":checked.columns(),"rows":rows}),
+    )
+}
+
 pub(crate) fn evaluate(
-    _engine: &Engine,
-    _index: &str,
-    _request: Value,
-    _meter: &Meter,
+    engine: &Engine,
+    index: &str,
+    request: Value,
+    meter: &Meter,
 ) -> Result<Value, Failure> {
-    Err(Failure::Denied)
+    use vecsearch_core::graph::{
+        compiler::Read,
+        intent::Intent,
+        read::{KeyKind, Scope},
+    };
+    let Request {
+        generation,
+        node_type,
+        edge_type,
+        operation,
+    } = serde_json::from_value(request).map_err(|_| Failure::Invalid)?;
+    let scope = Scope {
+        graph: index,
+        generation,
+        node_type: &node_type,
+        edge_type: &edge_type,
+        keys: KeyKind::Integer,
+    };
+
+    meter.document(engine, scope, |graph| match operation {
+        Operation::Pattern { cypher, params } => {
+            pattern(graph, scope, &cypher, &params, meter).map(Ok)
+        }
+        Operation::Tool { tool, args } => {
+            // A type alone identifies an entity only in a singleton scope.
+            let by_type = (tool == "find" && args == json!({"type":node_type}))
+                || (tool == "query" && args == json!({"op":"find","type":node_type}));
+            let intent = if by_type {
+                use vecsearch_core::graph::compiler::Expr;
+                let mut scan = Read::scan("n", &node_type);
+                scan.columns
+                    .push((Expr::Field("n".into(), "id".into()), None));
+                scan.limit = Some(2);
+                let mut matches = vec![];
+                graph.bind(scan, &json!({}))?.execute(|row| {
+                    matches.push(row);
+                    Ok(())
+                })?;
+                match matches.len() {
+                    0 => return Ok(Err(Failure::Empty)),
+                    1 => Intent::resolve("find", json!({"id":matches[0][0]}))?,
+                    _ => return Ok(Err(Failure::Ambiguous)),
+                }
+            } else {
+                Intent::resolve(&tool, args)?
+            };
+            let missing = if matches!(intent, Intent::Fetch { .. }) {
+                Failure::Unavailable
+            } else {
+                Failure::Empty
+            };
+            Ok(graph.answer(&intent, meter)?.ok_or(missing))
+        }
+    })?
 }
 
 enum Wire {

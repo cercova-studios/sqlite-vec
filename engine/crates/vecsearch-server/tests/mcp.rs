@@ -580,3 +580,103 @@ fn graph_read_denials_preserve_document_and_file_state() {
     assert_eq!(common::run(dir.path(), &["get", "demo", "graph"]), before);
     assert!(!path.exists());
 }
+
+#[test]
+fn graph_read_transport_parity_and_recovery() {
+    let dir = graph_fixture();
+    let query = |mut request: Value| {
+        request["generation"] = json!(1);
+        request["node_type"] = json!("Function");
+        request["edge_type"] = json!("CALLS");
+        json!({"work":1000000,"bytes":4096,"request":request})
+    };
+    let fixed = query(json!({"tool":"find","args":{"id":1}}));
+    let mut stale = fixed.clone();
+    stale["request"]["generation"] = json!(2);
+    let mut denied = fixed.clone();
+    denied["request"]["edge_type"] = json!("restricted");
+    let mut limit = query(
+        json!({"cypher":"MATCH p=(a:Function)-[e:CALLS*4..4]->(b:Function) RETURN a.id,b.id,properties(rels(p),'eid')"}),
+    );
+    limit["bytes"] = json!(512);
+    let mut repeated = limit.clone();
+    repeated["request"]["cypher"] = json!("MATCH (a:Function) RETURN a.id LIMIT 1");
+    let cases = [
+        (
+            query(json!({"tool":"query","args":{"op":"find","type":"Function"}})),
+            "ambiguous_entity",
+        ),
+        (
+            query(json!({"tool":"find","args":{"id":99}})),
+            "empty_scope",
+        ),
+        (
+            query(json!({"tool":"fetch","args":{"ref":99}})),
+            "unavailable_evidence",
+        ),
+        (
+            query(json!({"tool":"query","args":{"op":"find","id":1},"extra":true})),
+            "invalid_request",
+        ),
+        (
+            query(json!({"cypher":"MATCH (n:Function) RETURN n.id","args":{}})),
+            "invalid_request",
+        ),
+        (stale, "stale_generation"),
+        (denied, "denied"),
+        (limit, "exhausted_allowance"),
+    ];
+    let pattern = query(
+        json!({"cypher":"MATCH (n:Function) WHERE n.id=$id RETURN n.id AS k","params":{"id":1}}),
+    );
+    let path = query(json!({"tool":"query","args":{"op":"path","id":1,"to":4}}));
+    let mut probes = vec![fixed.clone(), pattern, path, repeated];
+    for (bad, _) in &cases {
+        probes.push(bad.clone())
+    }
+    let cli: Vec<Value> = probes
+        .iter()
+        .map(|q| {
+            let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+            assert!(out.stdout.len() <= q["bytes"].as_u64().unwrap() as usize);
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.success(), value.get("result").is_some());
+            value
+        })
+        .collect();
+    assert_eq!(cli[0]["result"]["evidence"]["id"], 1, "{cli:?}");
+    assert_eq!(cli[1]["result"]["rows"], json!([[1]]));
+    assert_eq!(cli[2]["result"]["evidence"]["route"][1]["dst"], 4);
+    assert_eq!(cli[3]["result"]["rows"].as_array().unwrap().len(), 1);
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        let mut call = |q: &Value| {
+            let res = rpc(
+                "tools/call",
+                json!({"name":"graph_read","arguments":{"index":"demo","query":q}}),
+            );
+            assert!(
+                serde_json::to_vec(&res).unwrap().len() < q["bytes"].as_u64().unwrap() as usize
+            );
+            res["result"]["structuredContent"].clone()
+        };
+        for (i, q) in probes.iter().enumerate() {
+            let value = call(q);
+            assert_eq!(value, cli[i], "{q}");
+            if i >= 4 {
+                let category = cases[i - 4].1;
+                assert_eq!(value["error"]["category"], category, "{q} {value}");
+                assert!(!value.to_string().contains("restricted"));
+                if value["error"].get("action").is_some() {
+                    let retry = if category == "exhausted_allowance" {
+                        3
+                    } else {
+                        0
+                    };
+                    assert_eq!(probes[retry]["bytes"], q["bytes"]);
+                    assert_eq!(probes[retry]["work"], q["work"]);
+                    assert_eq!(call(&probes[retry]), cli[retry]);
+                }
+            }
+        }
+    });
+}

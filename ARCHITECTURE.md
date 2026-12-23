@@ -219,8 +219,18 @@ or a private copy of one versioned document. Both use the same fixed strict tabl
 validate scope and endpoints before execution and apply visibility at every hop.
 Indexed joins stream one binding per two-edge walk. A separate recursive query
 returns minimum depths through two hops. The host owns the transaction, catalog
-generation and access policy. These [library reads](docs/graph.md#rust-library-reads)
-do not add transport operations or inherit CLI and MCP budgets.
+generation and access policy. Direct [library reads](docs/graph.md#rust-library-reads)
+have no automatic transport budget.
+
+[The graph compiler](engine/crates/vecsearch-core/src/graph/compiler.rs) binds
+typed patterns and bounded Cypher against this snapshot. Values remain SQLite
+parameters. Walk joins preserve edge multiplicity. [Agent operations](engine/crates/vecsearch-core/src/graph/intent.rs)
+use indexed probes for reachability and cite visible edge IDs within one generation.
+[The evaluation transport](docs/graph.md#evaluate-a-graph-read) opens only a
+host-selected graph document. Its [request meter](engine/crates/vecsearch-core/src/graph/runtime.rs)
+shares cancellation and work across admission, private SQLite execution, expansion
+and full-frame encoding. The host must isolate data directories across trust domains.
+MCP graph evaluation and write mode are mutually exclusive.
 
 ### Indexed code citations
 

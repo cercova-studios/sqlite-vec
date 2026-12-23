@@ -49,6 +49,7 @@ CREATE TABLE main.graph_edges(
 ) STRICT;
 CREATE UNIQUE INDEX main.graph_edge_id ON graph_edges(id);
 CREATE INDEX main.graph_out ON graph_edges(src,dst,id);
+CREATE INDEX main.graph_in ON graph_edges(dst,src,id);
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +68,8 @@ pub struct Scope<'a> {
     pub keys: KeyKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
 pub enum Key {
     Integer(i64),
     Text(String),
@@ -174,11 +176,15 @@ impl<'a> GraphRead<'a> {
         Ok(Self::snapshot(tx, scope.keys))
     }
 
-    fn connection(&self, key: &Key) -> Result<&Connection, DslError> {
+    pub(super) fn connection(&self, key: &Key) -> Result<&Connection, DslError> {
         match (self.keys, key) {
             (KeyKind::Text, Key::Text(_)) | (KeyKind::Integer, Key::Integer(_)) => {}
             _ => return Err(invalid("wrong graph key type")),
         }
+        self.db()
+    }
+
+    pub(super) fn db(&self) -> Result<&Connection, DslError> {
         match &self.source {
             Source::Tables(db) if db.is_autocommit() => Err(invalid("graph transaction ended")),
             Source::Tables(db) => Ok(db),

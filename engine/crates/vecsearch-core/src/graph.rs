@@ -1,5 +1,7 @@
 //! Scoped graph reads. Never resolve caller-provided SQL identifiers or
 //! join across graph revisions.
+pub mod compiler;
+pub mod intent;
 pub mod read;
 pub mod runtime;
 use crate::Engine;

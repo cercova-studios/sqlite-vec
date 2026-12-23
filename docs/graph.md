@@ -89,3 +89,71 @@ the nullable destination property. Parallel edges produce distinct rows.
 Missing or hidden anchors return no rows. An isolated visible anchor appears
 at depth zero. These library methods have no transport work or output limits.
 Consumers can stop the binding stream by returning an error from the callback.
+
+### Compile a graph pattern
+
+Use `graph.bind(Read::parse(cypher)?, &params)?` or construct a typed
+`Read` in [graph::compiler](../engine/crates/vecsearch-core/src/graph/compiler.rs).
+Pass a JSON object with exactly the named parameters. Inspect `columns()`
+for names, types and nullability. Stream rows with `execute` and discard the
+whole result on error. An alias changes presentation. It does not change
+the bound plan. Specify a unique last sort key for repeatable pages.
+
+The parser accepts an ASCII MATCH with one node type, one relationship
+type and up to four directed hops. Exact walks can reuse edges. A single
+undirected relationship emits both orientations. A one-hop OPTIONAL MATCH
+can start at the initial node. Its predicate filters the optional side.
+Use equality or IN with named parameters. RETURN supports projected fields,
+edge ID lists, counts, DISTINCT, ORDER BY, SKIP and LIMIT. Unsupported
+expressions and trailing statements fail. Node keys are `id` or `k`, edge
+keys are `id` or `eid`. The text property also has the name `labeltext`.
+The `score` view requires canonical signed decimal integers or NULL.
+
+For additional fields, the host can provision [PROPERTIES](../engine/crates/vecsearch-core/src/graph/compiler/properties.rs)
+in the same database and supply allowed fields to `bind_with_properties`.
+Use edge flag 0 for a node and 1 for an edge. The host must validate the
+owner keys, field types and vector dimensions and update properties in the
+same transaction. Omit a row for a missing value. Use 0 or 1 for booleans.
+For `array_cosine_similarity(n.embedding,$v)`, store finite nonzero native
+float32 vectors as blobs and register sqlite-vec once with `enable_cosine`
+on a dedicated connection. This table profile is library-only.
+
+## Evaluate a graph read
+
+With the disposable index above, ask for one shortest directed route.
+
+```sh
+"$vec" --data-dir "$data" graph_read demo '{"work":1000000,"bytes":4096,"request":{"generation":1,"node_type":"Function","edge_type":"CALLS","tool":"query","args":{"op":"path","id":1,"to":4}}}'
+```
+
+For MCP start `mcp --graph-read` and call `graph_read` with `index` and
+the same object in `query`. This mode excludes `--allow-writes`. Use only
+prefiltered document indexes. Supply the expected document version as
+`generation`. Neither transport accepts file paths or SQL for this operation.
+
+| Operation | Arguments | Evidence within the selected snapshot |
+| --- | --- | --- |
+| find | id, or type alone for a singleton | Visible node ID |
+| neighbors | id | Outgoing edges, including parallel edges |
+| path | id, to | Shortest route, [] for self, null if disconnected |
+| impact | id | One discovery edge for each distinct upstream caller |
+| verify | id, to, via | A bypass disproves necessity. Otherwise coverage is unknown. |
+| fetch | ref | Visible node by ID. Document properties are null. |
+
+Direct tool names omit `op`. The `explore` group accepts neighbors, path
+and impact. For a pattern, replace both `tool` and `args` with
+`"cypher":"MATCH (n:Function) WHERE n.id=$k RETURN n.id","params":{"k":1}`.
+Pattern responses contain columns and rows. Entity and edge IDs are local
+to the graph and generation. Time is unknown. Fetch rechecks visibility.
+
+Allow 1–1,000,000,000 work units and 1–65,536 output bytes. Reserve enough
+for the error frame. Work includes request bytes, graph records, private
+SQLite progress ticks, probe work and encoding. SQLite ticks approximate
+instructions and exclude work inside native functions. Document loading,
+JSON decoding, process memory and elapsed time have no physical bound from
+this meter. Complete frames include escapes, MCP framing and the final LF.
+If a result cannot fit, the response contains only an error with a category,
+field and optional action. If the error itself cannot fit, admission fails
+on CLI stderr or with an MCP protocol error outside the result allowance.
+On stale generation, refresh the scope before retrying. On ambiguity,
+supply an authorized ID. Reduce the requested output on exhaustion.
