@@ -1,0 +1,46 @@
+docs/trace-store.md
+  s_7fb5eb5777caed::t_6c4b45130e3597 115-116,119-146
+  s_7fb5eb5777caed::t_eb9c9250ee64b3 147
+engine/crates/trace-mcp/src/main.rs
+  s_7fb5eb5777caed::t_1a0b52fa86620a 34,118-119,433,438
+engine/crates/trace-store/src/lib.rs
+  s_7fb5eb5777caed::t_1a0b52fa86620a 21
+  s_7fb5eb5777caed::t_4e10010af6b8ae 22-23,167
+engine/crates/trace-store/src/cli.rs
+  s_7fb5eb5777caed::t_1a0b52fa86620a 25-26
+engine/crates/trace-store/src/window/investigate/packet.rs
+  s_7fb5eb5777caed::t_6da636be1b3af1 1,7,87-93,95,98-103,126,132-136,202-215,218-219,223,264,308-318,331,338,346-371,374,376,380-386,389-396,398-418,422-427,429-430,432-438,443
+  s_7fb5eb5777caed::t_2c073e03128877 137-142,151-161,186,199-201,339-345,372-373,375,377-379,387-388,397,419-421,428,431
+  s_7fb5eb5777caed::t_3b6b39f7f1223d 439-442,444-449
+tests/test-trace-mcp.py
+  s_7fb5eb5777caed::t_d9b2cb31830e55 714,756
+  s_7fb5eb5777caed::t_f281d2ef6ce6ac 713
+  s_7fb5eb5777caed::t_6c4b45130e3597 660-689
+engine/crates/trace-store/tests/selection.rs
+  s_7fb5eb5777caed::t_f281d2ef6ce6ac 6-50
+  s_7fb5eb5777caed::t_bcdfab325bf217 51-72
+engine/crates/trace-store/src/window/investigate/page.rs
+  s_7fb5eb5777caed::t_2c073e03128877 32
+  s_7fb5eb5777caed::t_1a0b52fa86620a 13,19
+  s_7fb5eb5777caed::t_b14089d9ff5d63 20-22,35
+engine/crates/trace-store/src/window/investigate.rs
+  s_7fb5eb5777caed::t_1a0b52fa86620a 106,155-157
+ARCHITECTURE.md
+  s_7fb5eb5777caed::t_6c4b45130e3597 287-295
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "048763feb3ebcd26502ff794192f702ace15f17c",
+  "prompts": {},
+  "sessions": {
+    "s_7fb5eb5777caed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26c39-38b9-7d92-b29f-93cf8d46fdb9",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
