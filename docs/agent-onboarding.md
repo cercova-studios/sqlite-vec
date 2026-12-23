@@ -198,7 +198,7 @@ what was tested at their recorded revision and platform.
 
 The project started from upstream's small C vector extension and expanded toward
 a reusable local SQLite datastore. The original retrieval roadmap led to ANN,
-filtered/hybrid retrieval, graph traversal and a read-only agent adapter. Later
+filtered/hybrid retrieval and graph traversal. Later
 work added relocatable bundles and an isolated versioned-write prototype. The
 goal is to extend SQLite through ordinary tables, virtual tables and explicit
 host APIs while preserving its transaction and single-writer model.
@@ -246,4 +246,4 @@ noninteractive commands, compact JSON, explicit missing prerequisites and
 recoverable errors. Its stdout contains one JSON result (except human-readable
 `--help`); full build diagnostics live in the reported log. Exit codes are 0 for
 success, 1 for prerequisite/build/check failure and 2 for invalid usage. Existing
-bundle and adapter command contracts remain as documented in their own guides.
+bundle and engine commands follow the [local bundle guide](local-bundle.md).

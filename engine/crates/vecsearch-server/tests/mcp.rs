@@ -386,8 +386,9 @@ fn graph_cli_mcp_scope_and_distances() {
 fn graph_validation_precedes_even_zero_hop_answers() {
     let dir = graph_fixture();
     let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
-    let check =
-        |op, query| vecsearch_core::graph::graph_query(&engine, "demo", op, query, &Default::default());
+    let check = |op, query| {
+        vecsearch_core::graph::graph_query(&engine, "demo", op, query, &Default::default())
+    };
     for q in [
         json!({"ids":[1,1]}),
         json!({"ids":[1],"extra":0}),
@@ -459,4 +460,48 @@ fn strict_requests_reject_duplicate_keys_before_dispatch() {
             );
         }
     });
+}
+
+#[test]
+fn scoped_traversals_match_shared_graph_cases() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/graph-fixtures.json"
+    ))
+    .unwrap();
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    for graph in fixtures["graphs"].as_array().unwrap() {
+        let edges = graph["edges"].as_array().unwrap();
+        let doc = json!({"node_type":graph["node_type"], "edge_type":"CALLS",
+                         "nodes":graph["nodes"], "edges":edges});
+        engine.put_doc("demo", "graph", doc, None, false).unwrap();
+        let run = |op, args| {
+            vecsearch_core::graph::graph_query(&engine, "demo", op, args, &Default::default())
+        };
+        if edges
+            .iter()
+            .any(|edge| edge[1].is_null() || edge[2].is_null())
+        {
+            // Native BFS skips NULLs. Engine admission rejects the entire export.
+            assert!(run("traverse", json!({"ids":[1],"depth":0})).is_err());
+            continue;
+        }
+        for case in graph["cases"].as_array().unwrap() {
+            let start = &case["start"];
+            let depth = case["depth"].as_u64().unwrap_or(8);
+            let t = run("traverse", json!({"ids":[start],"depth":depth})).unwrap();
+            let r = run("reach", json!({"version":"g1/1","node_type":graph["node_type"],
+                "edge_type":"CALLS","direction":"out","anchors":[start],"max_depth":depth,"limit":50})).unwrap();
+            let eligible = graph["nodes"].as_array().unwrap().contains(start);
+            for result in [t, r] {
+                assert_eq!(result["complete"], eligible, "{case}");
+                if eligible {
+                    assert_eq!(result["rows"], case["expected"], "{case}");
+                } else {
+                    assert_eq!(result["rows"], json!([]));
+                    assert_eq!(result["missing_ids"], json!([start]));
+                }
+            }
+        }
+    }
 }

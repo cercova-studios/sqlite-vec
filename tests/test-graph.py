@@ -317,7 +317,7 @@ def test_graph_witness_g0_oracle(db):
     import json
     from pathlib import Path
 
-    root = Path('examples/search-lab')
+    root = Path(__file__).parent / 'fixtures'
     db.execute('create table evidence_edges(id,src,dst)')
     for graph in json.loads((root / 'graph-fixtures.json').read_text())['graphs']:
         edges = graph['edges']

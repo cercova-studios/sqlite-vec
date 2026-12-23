@@ -2,7 +2,7 @@
 
 An isolated library for fresh SQLite fixtures: create/claim/delete tasks, retry
 committed requests, inspect history and undo changes with newer revisions. It has
-no CLI/MCP routing and does not change the read-only search adapter or local bundle.
+no CLI/MCP routing and runs independently of the engine.
 
 ```sh
 python3 scripts/local_bundle.py build --output /tmp/vec-writer-bundle
@@ -118,16 +118,13 @@ canonical evidence and checks logical derived rows in one snapshot. Managed muta
 refuse known missing, extra or mismatched rows for their affected IDs. These checks
 are not a database-wide repair tool or protection against arbitrary external SQL.
 
-## Dependency isolation
+## Why this fixture is separate
 
-The search adapter remains on rusqlite 0.41. Its Session dependency currently
-requires unresolvable `bindgen ^0.73`, confirmed with offline and registry-enabled
-resolution. This prototype pins the installed rusqlite 0.40.2, whose Session support
-uses bindgen 0.72.1. No adapter downgrade, feature addition or dependency shim is
-introduced. The writer implementation owns this temporary version split; unify it
-with the adapter's dependency graph only after the Session requirement resolves and
-both default read-only and writer checks pass. Check the current registry before
-assuming this workstation's resolution failure still applies.
+The engine replays a stored versioned bulk receipt by request ID. This
+writer checks actor and mutation identity before replay. It also tracks
+per-task tombstones and source epochs across selective undo. These tests
+exercise task-specific guarantees outside the engine document API.
+Both use rusqlite 0.40.2 with SQLite Session support.
 
 The tests cover two-connection races, exact replay after reopen, actor/key reuse,
 monotonic undo, delete/restore and undo-of-undo, Unicode/BLOB/NULL values, atomic

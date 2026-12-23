@@ -49,14 +49,7 @@ if printf '%s\n' "$STAGED" | grep -E '^(sqlite-vec.*\.c|sqlite-vec.*\.h(\.tmpl)?
   fi
 fi
 
-# 5. Test examples/search-lab/ if staged
-if printf '%s\n' "$STAGED" | grep -E '^examples/search-lab/' >/dev/null 2>&1; then
-  echo "pre-commit: testing examples/search-lab/..."
-  cargo test --manifest-path examples/search-lab/Cargo.toml --offline
-  RAN=1
-fi
-
-# 6. Test examples/write-prototype/ if staged
+# 5. Test examples/write-prototype/ if staged
 if printf '%s\n' "$STAGED" | grep -E '^examples/write-prototype/' >/dev/null 2>&1; then
   echo "pre-commit: testing examples/write-prototype/..."
   cargo test --manifest-path examples/write-prototype/Cargo.toml --offline

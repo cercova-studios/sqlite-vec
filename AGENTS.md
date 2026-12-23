@@ -28,8 +28,8 @@ Keep the C core dependent only on SQLite. Optional Rust adapters, Lance storage,
 model runners and experiments must not become native-core dependencies. Preserve
 SQLite transactions, savepoint rollback, read-your-writes and explicit error
 propagation. Treat ordinary application data as canonical; derived indexes must
-match it. The existing retrieval CLI/MCP adapter stays read-only unless a separate
-write interface is explicitly authorized and verified.
+match it. Keep `vecsearch mcp` read-only by default. Only a trusted host may
+enable writes with `--allow-writes`. CLI data commands can write directly.
 
 Inspect `git status` before editing and before committing. Other agents may work
 in this checkout. Coordinate overlapping files, preserve unrelated edits and stage
