@@ -1,0 +1,33 @@
+.github/workflows/test.yaml
+  s_b3473f6d0956b6::t_d5937a62eeee38 95-96,109-110
+tests/test-graph.py
+  s_b3473f6d0956b6::t_1769bf7810a484 320
+docs/agent-onboarding.md
+  s_b3473f6d0956b6::t_6af75d73d01401 201,249
+AGENTS.md
+  s_b3473f6d0956b6::t_f6239cb85ce09b 31-32
+engine/scripts/pre-commit
+  s_b3473f6d0956b6::t_b0fd25d6768b0d 52
+examples/write-prototype/README.md
+  s_b3473f6d0956b6::t_61bf9b8443fbea 5,121,123-127
+ARCHITECTURE.md
+  s_b3473f6d0956b6::t_548141f0351c87 87,90,392-396,398,418-419,435-438,821-826
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_b3473f6d0956b6::t_ceafd1de4c9d7d 389-391,464-507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "54271f5f2908a342c9a60043d7034c6780c6d4dd",
+  "prompts": {},
+  "sessions": {
+    "s_b3473f6d0956b6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29bf9-5c8b-7ac1-b6b6-9673b8a83f26",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
