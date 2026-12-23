@@ -1,0 +1,46 @@
+engine/crates/vecsearch-server/src/evidence.rs
+  s_ebe5ef68d37190::t_20c576d60d5fc3 52-66,68-76,78-80,93-94,97,99-104,109-110,116,118-122,127-130,153-157,159,162,171,177
+  s_ebe5ef68d37190::t_4e8ab2fd86c92a 81-92,96,105-108,111,113,175-176,378
+  s_ebe5ef68d37190::t_42de57c1fe4189 7,40-45,51,67,77,95,98,112,114-115,117,139,161,166,168-170,172-174,255
+docs/graph.md
+  s_ebe5ef68d37190::t_4fdbd59ad4a9d3 96-130
+engine/crates/vecsearch-core/src/shard.rs
+  s_ebe5ef68d37190::t_b8bd72d6a86ddd 3039
+engine/crates/vecsearch-core/src/engine.rs
+  s_ebe5ef68d37190::t_b8bd72d6a86ddd 3,308-309,314-326,331,336-345
+  s_ebe5ef68d37190::t_4e8ab2fd86c92a 310-313,327-330,332-335
+engine/crates/vecsearch-server/src/mcp.rs
+  s_ebe5ef68d37190::t_42de57c1fe4189 67,74,294
+  s_ebe5ef68d37190::t_4e8ab2fd86c92a 295-298
+ARCHITECTURE.md
+  s_ebe5ef68d37190::t_4fdbd59ad4a9d3 224-230
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_ebe5ef68d37190::t_93b41011751d89 524-559,577-579,581-585,588-595,598
+  s_ebe5ef68d37190::t_2a2a4e074f4913 514,580,586-587
+  s_ebe5ef68d37190::t_963ff672f48a78 516-518,596-597,599-600,614-622
+engine/crates/vecsearch-core/src/router.rs
+  s_ebe5ef68d37190::t_b8bd72d6a86ddd 760
+engine/crates/vecsearch-core/src/selection.rs
+  s_ebe5ef68d37190::t_20c576d60d5fc3 6,99,105,129-134,136-141,143-148,151-160,163,166-171,188-189,191-201
+  s_ebe5ef68d37190::t_b8bd72d6a86ddd 92-98,100-101,104,106-108,117,128,135,142,149-150,161-162,190
+  s_ebe5ef68d37190::t_636520b8a9b332 164,202,205-206,209,217,219
+engine/crates/vecsearch-server/src/main.rs
+  s_ebe5ef68d37190::t_42de57c1fe4189 315
+  s_ebe5ef68d37190::t_4e8ab2fd86c92a 318-324
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "914f33bffc5f71287bb74f304a7a14d01582cf80",
+  "prompts": {},
+  "sessions": {
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
