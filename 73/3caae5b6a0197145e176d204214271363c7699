@@ -1,0 +1,36 @@
+engine/crates/vecsearch-core/src/graph/runtime.rs
+  s_96c0591bdb7ba2::t_01ed1d34146f1b 51
+  s_96c0591bdb7ba2::t_6ff05597e1626d 19,25,27,37-38,44,46,55,63,66,74,76-87,90,102-105,107,117,120,141-142,147,154-155,160,165,169-241
+  s_96c0591bdb7ba2::t_0b16b134add5ff 29-32,96,122-136
+  s_96c0591bdb7ba2::t_64cc0bfb0a6311 1-18,20-24,26,28,33-36,39-43,45,47-50,52-54,56-62,64-65,67-73,75,88-89,91-95,97-101,106,108-116,118-119,121,137-140,143-146,148-153,156-159,161-164,166-168,242-343
+engine/crates/vecsearch-server/src/main.rs
+  s_96c0591bdb7ba2::t_01ed1d34146f1b 8,27-28,609-611,628,630-633,655-656,702
+engine/crates/vecsearch-core/src/graph.rs
+  s_96c0591bdb7ba2::t_6133ac795d0b2a 4
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_96c0591bdb7ba2::t_0a8edce0ad8aab 18-25,50
+  s_96c0591bdb7ba2::t_d30062cec5eefc 17,517-582
+engine/crates/vecsearch-server/src/mcp.rs
+  s_96c0591bdb7ba2::t_01ed1d34146f1b 55,57-62,195,275-277,430,433
+engine/crates/vecsearch-core/src/graph/read.rs
+  s_96c0591bdb7ba2::t_6133ac795d0b2a 120-134,138,156,161-164
+  s_96c0591bdb7ba2::t_c65378cd41d76b 165-167,174
+engine/crates/vecsearch-server/src/graph_read.rs
+  s_96c0591bdb7ba2::t_eeba45adbecc16 1-270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "733caae5b6a0197145e176d204214271363c7699",
+  "prompts": {},
+  "sessions": {
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
