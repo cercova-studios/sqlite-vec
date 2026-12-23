@@ -270,6 +270,11 @@ The client must already have the source prefix and trust the server for
 scope, link verification and coverage. No selection accepts a cursor.
 
 `packet` uses the linked order and returns whole findings in `p1`.
+`oldest` uses run and event order with the same encoding. `chains` uses
+linked order, skips oversized candidates within the examination limit
+and stops before standalone failures after delivering a verified link.
+Only this mode can emit `satisfied` (partial coverage, header code 3).
+An earlier budget gap takes precedence over a later stop.
 `window/investigate/packet.rs` checks each encoded finding against the
 named projection. Its binary delivery includes scope, snapshot, coverage,
 outcomes, journal hashes and full citation coordinates and hashes.

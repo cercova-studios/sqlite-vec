@@ -31,7 +31,7 @@ fn tools() -> Vec<Tool> {
             json!({"budget":{"type":"integer","minimum":1024,"maximum":16384},
                 "limit":{"type":"integer","minimum":1,"maximum":32,"default":32},
                 "group_repeats":{"type":"boolean","description":"Requires host-selected journals. Check matching requests and intervening diagnostic reads."},
-                "selection":{"type":"string","enum":["linked","index","packet"],"description":"One page without group_repeats or cursor. packet returns self-contained p1. Decode base64url without padding then use trace_store::decode_packet. budget counts binary plan, exchange and one binary delivery. linked and index require total_budget. linked prioritizes verified links in f1. index requires local journals for trace_store::resolve_index. Omit limit for index."},
+                "selection":{"type":"string","enum":["linked","index","packet","oldest","chains"],"description":"One page without group_repeats or cursor. Self-contained p1 modes: packet prioritizes links, oldest uses run and event order, chains skips oversized findings and stops before standalone failures after a link fits. Decode base64url without padding then use trace_store::decode_packet. budget counts binary plan, exchange and one binary delivery. linked and index require total_budget. linked prioritizes verified links in f1. index requires local journals for trace_store::resolve_index. Omit limit for index."},
                 "compact":{"type":"boolean","description":"Each f1 is [run,anchor,harness,exit,parent,tool,records,digests]. Decode in page order. Only the first finding per run per page includes the journal digest. See the trace store guide for codes. With group_repeats, g1 gives counts [sessions,failures,without_verified_repeat,groups]. Each g is [run,harness,journal_sha256,attempts]. Attempts are [request,failure,next,status,target,reads]. Reads are [request,result,comparison,prior,target]. Locations are line or [line,block]."},
                 "total_budget":{"type":"integer","minimum":1024,"maximum":1048576,"description":"Cumulative successful stdio bytes across this cursor chain. Structured output only."},
                 "cursor":{"type":"string","maxLength":114}}),
@@ -427,9 +427,16 @@ impl Server {
             journals,
             selection: match args.remove("selection") {
                 None => trace_store::Selection::default(),
-                Some(Value::String(s)) => trace_store::Selection::parse(Some(&s))
-                    .map_err(|_| invalid("Use selection linked, index or packet"))?,
-                _ => return Err(invalid("Use selection linked, index or packet")),
+                Some(Value::String(s)) => {
+                    trace_store::Selection::parse(Some(&s)).map_err(|_| {
+                        invalid("Use selection linked, index, packet, oldest or chains")
+                    })?
+                }
+                _ => {
+                    return Err(invalid(
+                        "Use selection linked, index, packet, oldest or chains",
+                    ));
+                }
             },
             compact: match args.remove("compact") {
                 None => false,
@@ -439,7 +446,8 @@ impl Server {
             ..Default::default()
         };
         let cap = args.remove("total_budget").or_else(|| {
-            (host.selection == trace_store::Selection::Packet)
+            host.selection
+                .is_packet()
                 .then(|| args.get("budget").cloned().unwrap_or(Value::Null))
         });
         if let Some(cap) = cap {
@@ -512,7 +520,8 @@ fn check_frame(frame: &mut Vec<u8>) -> std::io::Result<()> {
         params["arguments"] = json!({});
     } else if params["name"] == "trace_investigate"
         && (params["arguments"].get("total_budget").is_some()
-            || params["arguments"]["selection"] == "packet")
+            || trace_store::Selection::parse(params["arguments"]["selection"].as_str())
+                .is_ok_and(|s| s.is_packet()))
     {
         if params["arguments"].get("_frame").is_some() {
             params["name"] = json!("");

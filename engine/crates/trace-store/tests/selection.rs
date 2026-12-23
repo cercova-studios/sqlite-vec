@@ -4,6 +4,72 @@ use std::fs;
 use trace_store::{Harness, Investigation, Request, Selection, ingest_agent, read, resolve_index};
 
 #[test]
+fn chain_stop_is_partial_and_skips_charge_the_candidate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let path = dir.path().join("journal");
+    let child = include_str!("../../../../examples/traces/child.ndjson");
+    let (meta, rest) = child.split_once('\n').unwrap();
+    let single = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"s",
+        "turn_id":"t","item":{"type":"CommandExecution","id":"single","status":"failed",
+        "exit_code":1,"aggregated_output":""}}});
+    fs::write(&path, format!("{meta}\n{single}\n{rest}")).unwrap();
+    ingest_agent(&db, &path, "test", Harness::Codex).unwrap();
+    let fetch = |selection, limit, overhead| {
+        let response = read(
+            &db,
+            "test",
+            None,
+            Request::Delivery {
+                host: Investigation {
+                    selection,
+                    overhead,
+                    ..Default::default()
+                },
+                budget: 1024,
+                limit: Some(limit),
+                cursor: None,
+            },
+            || false,
+        )
+        .unwrap();
+        URL_SAFE_NO_PAD
+            .decode(response["p1"].as_str().unwrap())
+            .unwrap()
+    };
+    let decode = |b: &[u8]| trace_store::decode_packet(b).unwrap();
+    let oldest = decode(&fetch(Selection::Oldest, 2, 0));
+    let batch = decode(&fetch(Selection::Packet, 2, 0));
+    assert_eq!(oldest["coverage"], "complete");
+    assert_eq!(oldest["findings"][1], batch["findings"][0]);
+    assert_eq!(oldest["findings"][0], batch["findings"][1]);
+    let linked = decode(&fetch(Selection::Chains, 2, 0));
+    assert_eq!(linked["coverage"], "satisfied");
+    assert_eq!(linked["findings"], json!([batch["findings"][0]]));
+    assert_eq!(decode(&fetch(Selection::Chains, 1, 0))["coverage"], "limit");
+    let room = 1024
+        - decode(&fetch(Selection::Oldest, 1, 0))["spent"]
+            .as_u64()
+            .unwrap() as usize;
+    for policy in [Selection::Chains, Selection::Packet] {
+        let first = decode(&fetch(policy, 1, room));
+        assert_eq!(first["findings"], json!([]));
+        assert_eq!(first["coverage"], "budget");
+    }
+    let mut bytes = fetch(Selection::Chains, 2, room);
+    let fallback = decode(&bytes);
+    assert_eq!(fallback["spent"], 1024);
+    assert_eq!(fallback["coverage"], "budget");
+    assert_eq!(fallback["findings"], json!([oldest["findings"][0]]));
+    assert_eq!(
+        decode(&fetch(Selection::Chains, 2, room + 1))["findings"],
+        json!([])
+    );
+    bytes[4] |= 3;
+    assert!(trace_store::decode_packet(&bytes).is_err());
+}
+
+#[test]
 fn packet_charges_both_copies_and_never_splits_a_chain() {
     use trace_store::{PacketRequest, decode_packet};
     let dir = tempfile::tempdir().unwrap();

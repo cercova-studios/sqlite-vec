@@ -150,9 +150,9 @@ impl Investigation {
         if agent::session_pin(db, agent::VERSION)? != out["source_sha256"] {
             return Err(invalid());
         }
-        if self.selection == Selection::Packet {
+        if self.selection.is_packet() {
             self.check_packet(budget, cursor.as_deref())?;
-            return packet::collect(db, &out, pin, budget, limit, self.overhead);
+            return packet::collect(db, &out, pin, budget, limit, &self);
         }
         if self.selection != Selection::Chronological
             && (self.journals.is_some() || cursor.is_some() || self.total_budget.is_none())

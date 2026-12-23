@@ -18,8 +18,10 @@ const HELP: &str = "trace-store COMMAND --db PATH --scope NAME
   investigate     Discover cited failures. --budget 1024..16384 [--limit 1..32]
                   [--journals MANIFEST] Group repeats from pinned sources.
                   [--compact] Use f1 findings or g1 repeat groups.
-                  [--selection packet] Self-contained p1. --budget includes
-                  the binary plan, exchange and one binary delivery.
+                  [--selection packet|oldest|chains] Self-contained p1.
+                  packet prioritizes links, oldest uses run and event order,
+                  chains stops before standalone failures after a link fits.
+                  --budget includes the plan, exchange and one binary delivery.
                   [--selection linked|index] One page with --total-budget.
                   Prefer linked f1 findings or return i1 event IDs for local
                   journal expansion. Omit --limit for index. No cursor or journals.

@@ -66,6 +66,22 @@ specific store revision. Omit the cursor, compact flag and repeat grouping.
 The finding limit defaults to 32. The budget is 1,024–16,384 bytes.
 If you also supply `total_budget`, use the same value.
 
+Choose the order with `--selection` or the MCP `selection` argument.
+All three modes charge the same plan and include the mode in the request.
+
+* `oldest` visits failures in run and event ID order.
+* `packet` visits linked failures first. Both batch modes stop at the first
+  finding that exceeds the remaining budget.
+* `chains` uses the same linked order. It skips oversized findings while
+  another whole finding could fit. The limit bounds candidates examined,
+  including skips. Once a linked finding fits, the reader stops at the
+  first standalone failure. Otherwise it can return standalone failures.
+
+Use `chains` with an updated decoder. Coverage `satisfied` means the reader
+stopped before standalone failures. Earlier budget gaps take precedence
+and return `budget`. Neither status means the page covers all failures.
+Older decoders reject the new coverage code. Use `packet` with those clients.
+
 The result is `{"p1":"…"}` in CLI JSON or MCP `structuredContent`.
 The string encodes the binary delivery as unpadded base64url.
 `trace_store::decode_packet` takes those decoded bytes. It returns the

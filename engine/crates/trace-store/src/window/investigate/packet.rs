@@ -10,7 +10,7 @@ use evidence_ledger::Ledger;
 use serde::{Deserialize, Serialize};
 
 const SOURCES: &[&str] = &["codex", "claude-code"];
-const COVERAGE: &[&str] = &["complete", "budget", "limit"];
+const COVERAGE: &[&str] = &["complete", "budget", "limit", "satisfied"];
 type Citation = (i64, String, i64, i64, i64, String);
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -178,14 +178,41 @@ impl<'a> PacketRequest<'a> {
     }
 }
 
+fn width(n: usize) -> usize {
+    9 + (n * 8).div_ceil(6) // {"p1":"..."}
+}
+
+// Charge the encoded response and the binary delivery. Skips must leave
+// the previous run unchanged because the next digest depends on it.
+fn append_if_fits(
+    bytes: &mut Vec<u8>,
+    item: &Finding,
+    previous: Option<&Finding>,
+    remaining: usize,
+) -> Result<bool> {
+    let start = bytes.len();
+    item.write(bytes, previous.map_or(0, |p| p.run))?;
+    if bytes.len() + width(bytes.len()) > remaining {
+        bytes.truncate(start);
+        return Ok(false);
+    }
+    let mut check = Reader(&bytes[start..]);
+    if check.finding(previous)? != *item || !check.0.is_empty() {
+        return Err(invalid());
+    }
+    Ok(true)
+}
+
 pub(super) fn collect(
     db: &Connection,
     ctx: &Value,
     pin: Option<&str>,
     cap: usize,
     limit: usize,
-    overhead: usize,
+    host: &super::Investigation,
 ) -> Result<Value> {
+    let overhead = host.overhead;
+    let adaptive = host.selection == super::Selection::Chains;
     let scope = ctx["scope"].as_str().ok_or_else(invalid)?;
     let snapshot = ctx["source_sha256"].as_str().ok_or_else(invalid)?;
     let plan = packet_plan(scope, pin, limit, cap)?.len();
@@ -196,34 +223,42 @@ pub(super) fn collect(
     let mut bytes = b"p1\0\0\0".to_vec();
     string(&mut bytes, scope);
     append_digest(&mut bytes, snapshot)?;
-    let width = |n: usize| 9 + (n * 8).div_ceil(6); // {"p1":"..."}
-    let mut stmt = failures(db, true)?;
+    let mut stmt = failures(db, host.selection != super::Selection::Oldest)?;
     let mut rows = stmt.query([0, 0, limit as i64 + 1])?;
     let mut previous: Option<Finding> = None;
     let mut count = 0;
-    while let Some(row) = rows.next()? {
-        if count == limit {
-            bytes[4] = 2;
+    let mut stop = None;
+    for examined in 0..=limit {
+        let Some(row) = rows.next()? else { break };
+        if examined == limit {
+            stop.get_or_insert(2);
             break;
         }
         let run = row.get(0)?;
         let value = finding(db, row, run, row.get(1)?, &mut Projection::default())?;
         let item: Finding = serde_json::from_value(value).map_err(|_| invalid())?;
-        let start = bytes.len();
-        item.write(&mut bytes, previous.as_ref().map_or(0, |p| p.run))?;
-        if bytes.len() + width(bytes.len()) > remaining {
-            bytes.truncate(start);
-            bytes[4] = 1;
+        // The linked-first query groups all linked failures before singletons.
+        // Only a verified, delivered chain can satisfy this policy.
+        if adaptive
+            && item.citations.len() == 1
+            && previous.as_ref().is_some_and(|p| p.citations.len() > 1)
+        {
+            stop.get_or_insert(3);
             break;
         }
-        let mut check = Reader(&bytes[start..]);
-        if check.finding(previous.as_ref())? != item || !check.0.is_empty() {
-            return Err(invalid());
+        if !append_if_fits(&mut bytes, &item, previous.as_ref(), remaining)? {
+            stop = Some(1);
+            // Flags, three record varints, a digest and an observation tag.
+            let minimum = bytes.len() + 1 + 3 + 32 + 1;
+            if adaptive && minimum + width(minimum) <= remaining {
+                continue;
+            }
+            break;
         }
         previous = Some(item);
         count += 1;
     }
-    bytes[4] |= (count as u8) << 2;
+    bytes[4] = stop.unwrap_or(0) | (count as u8) << 2;
     let delivered = bytes.len();
     let mut ledger =
         Ledger::new(snapshot, &[], false, cap, plan, delivered).map_err(|_| exhausted())?;
@@ -379,7 +414,10 @@ pub fn decode_packet(raw: &[u8]) -> Result<Value> {
         }
         findings.push(reader.finding(findings.last())?);
     }
-    if findings.len() != usize::from(header >> 2) {
+    if findings.len() != usize::from(header >> 2)
+        || (*coverage == "satisfied"
+            && (findings.is_empty() || findings.iter().any(|f| f.citations.len() < 2)))
+    {
         return Err(invalid());
     }
     Ok(

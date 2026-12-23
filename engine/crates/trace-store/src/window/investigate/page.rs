@@ -8,17 +8,27 @@ pub enum Selection {
     Chronological,
     Linked,
     Packet,
+    Oldest,
+    Chains,
     Index,
 }
 
 impl Selection {
+    pub fn is_packet(self) -> bool {
+        matches!(self, Self::Packet | Self::Oldest | Self::Chains)
+    }
+
     pub fn parse(name: Option<&str>) -> Result<Self> {
         match name {
             None => Ok(Self::Chronological),
             Some("linked") => Ok(Self::Linked),
             Some("packet") => Ok(Self::Packet),
+            Some("oldest") => Ok(Self::Oldest),
+            Some("chains") => Ok(Self::Chains),
             Some("index") => Ok(Self::Index),
-            _ => Err(Error::invalid("Use selection linked, index or packet")),
+            _ => Err(Error::invalid(
+                "Use selection linked, index, packet, oldest or chains",
+            )),
         }
     }
 }
