@@ -1,0 +1,51 @@
+ARCHITECTURE.md
+  s_045595cb86839b::t_88e05f3fbb97c6 298-304,331-361
+examples/search-lab/Cargo.lock
+  s_045595cb86839b::t_b677cc436017b9 303-306,1160
+examples/search-lab/Cargo.toml
+  s_045595cb86839b::t_b56b30858c1de0 15,22
+examples/search-lab/README.md
+  s_045595cb86839b::t_111f9572ab722f 41-47,57-58,83,118-241
+examples/search-lab/src/frames.rs
+  s_045595cb86839b::t_d0279477f54f66 1-121
+examples/search-lab/src/investigate.rs
+  s_045595cb86839b::t_7ab727f241b811 1-634
+examples/search-lab/src/investigate/transport.rs
+  s_045595cb86839b::t_a54e8ab5f36ceb 1-166
+examples/search-lab/src/lib.rs
+  s_045595cb86839b::t_495e5a0cc7e3d7 17,20-21,31,35,249-262,602,757-803,816-817,864,882,890,929,1180,1187,1190,1193,1196-1200,1209-1222,1252-1255,1265,1271-1278,1308-1310,1312
+examples/search-lab/src/main.rs
+  s_045595cb86839b::t_03bb38673de48c 1,138,140,144-149
+examples/search-lab/src/query.rs
+  s_045595cb86839b::t_1f101099a98f6d 2,40-43,63-64,86-92,160-161,171,185-198,301-302,313-316,348,445-463,526-529,571,580,583,585,599-604,618,745-786
+examples/search-lab/src/request_json.rs
+  s_045595cb86839b::t_e0517333827508 1-72
+examples/search-lab/src/source_span.rs
+  s_045595cb86839b::t_382854a604b138 36
+examples/search-lab/src/tool-arguments.json
+  s_045595cb86839b::t_b0468cc6556223 4-13
+examples/search-lab/tests/conformance.rs
+  s_045595cb86839b::t_cfb9acf2ef8c13 215-217
+examples/search-lab/tests/conformance/adapter.rs
+  s_045595cb86839b::t_f95274c7182131 626-942
+examples/search-lab/tests/conformance/investigate.rs
+  s_045595cb86839b::t_66179cea1a316a 1-238
+examples/search-lab/tests/conformance/source_spans.rs
+  s_045595cb86839b::t_f37a5d48a7cf81 29-37,39-43,221-241
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "43bbffc797f098747c5855d8e1dea5afd3badb21",
+  "prompts": {},
+  "sessions": {
+    "s_045595cb86839b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29145-6441-70b3-b5f3-3d1c06ff4ca4",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
