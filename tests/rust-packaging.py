@@ -106,8 +106,7 @@ class RustPackaging(unittest.TestCase):
         check(new, "create", path)
         check(new, "write", path)
         check(old, "read", path)
-        # Downgrade writes must invalidate persisted bounds before the old writer runs.
-        check(new, "clear-zonemaps", path)
+        # 0.1.9 does not maintain bounds, so the fork must not trust any here.
         check(old, "legacy-write", path)
         check(new, "verify-legacy-write", path)
         check(new, "features", self.root / "features.db")

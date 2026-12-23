@@ -46,11 +46,10 @@ metadata filters, auxiliary text, exact distances, committed writes, savepoint
 and transaction rollback, and reopening with both versions. Fork-specific HNSW
 tables are outside this interchange contract.
 
-Before allowing 0.1.9 or another older writer to modify a fork-written database,
-remove `zonemap_*` entries from each affected vec0 `_info` table while the fork
-still controls writes. Older writers do not maintain those bounds. Stale bounds
-can cause later fork queries to omit matching rows. Missing bounds use normal
-filtering. Qualify upgrades and downgrade procedures on a disposable database copy
+Release 0.1.9 can write to flat tables created without `zone_maps=1`. It rejects
+tables that use the option. Earlier fork builds may still trust stale
+`zonemap_*` entries and omit matching rows, so upgrade those readers before
+sharing a table with older writers. Qualify upgrades and downgrade procedures on a disposable database copy
 before switching an application's writers; these fixtures do not establish
 compatibility for every schema, vector type or historical release.
 
