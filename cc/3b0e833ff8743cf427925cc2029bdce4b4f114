@@ -1,0 +1,37 @@
+.github/workflows/test.yaml
+  s_4afdf820eb306c::t_a6562746e0f034 110
+docs/code-search.md
+  s_4afdf820eb306c::t_a3dfc60efe758f 81-87,152-153
+engine/crates/vecsearch-core/src/shard.rs
+  s_4afdf820eb306c::t_0ddef1305e1429 18,68-70,1434,1453,1594-1595,1607,1637,1639-1647,1666,1670-1673,1680,1684-1686,3099,3105,3109,3113,3115-3116
+engine/crates/vecsearch-core/tests/totals.rs
+  s_4afdf820eb306c::t_b7ac9bfe4b1232 1-46
+engine/crates/vecsearch-server/src/citation.rs
+  s_4afdf820eb306c::t_c73717e232ac79 37-46
+engine/crates/vecsearch-server/src/evidence.rs
+  s_4afdf820eb306c::t_a055be5c0648b9 1,8
+engine/crates/vecsearch-server/src/identifier.rs
+  s_4afdf820eb306c::t_7f86c4b850990f 235-237,422
+engine/crates/vecsearch-server/src/mcp.rs
+  s_4afdf820eb306c::t_c36bb39781972f 80
+engine/crates/vecsearch-server/src/python_sites.rs
+  s_4afdf820eb306c::t_5442b41f2f2887 35,51,54-65,84,90
+engine/crates/vecsearch-server/tests/code.rs
+  s_4afdf820eb306c::t_cd7ff0514714f4 604,650-700,702
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cc3b0e833ff8743cf427925cc2029bdce4b4f114",
+  "prompts": {},
+  "sessions": {
+    "s_4afdf820eb306c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2b23b527-f023-4e53-9335-3786ce6b25d1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
