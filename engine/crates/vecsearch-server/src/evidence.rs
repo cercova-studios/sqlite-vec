@@ -1,11 +1,11 @@
-use crate::citation::{Citation, checked, stale};
+use crate::citation::{Citation, checked, is_code, stale};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, atomic::AtomicBool};
 use vecsearch_core::Engine;
 use vecsearch_dsl::{
-    DslError, Hit, OutputFormat, Query, RenderOptions, SearchRequest, SearchResponse, TermsQuery,
+    DslError, OutputFormat, Query, RenderOptions, SearchRequest, SearchResponse, TermsQuery,
     render_search,
 };
 
@@ -123,11 +123,6 @@ pub fn search(
     req: &SearchRequest,
     opts: &RenderOptions,
 ) -> Result<(String, Value), DslError> {
-    let is_code = |hit: &Hit| {
-        hit.source
-            .as_ref()
-            .is_some_and(|doc| doc.get("code_span").is_some() && doc.get("code_id").is_some())
-    };
     if let Some(needle) = line_query(req, opts)
         && !resp.hits.hits.is_empty()
         && resp.hits.hits.iter().all(is_code)

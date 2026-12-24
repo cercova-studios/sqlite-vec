@@ -107,7 +107,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine -> target
-      - run: cargo test --locked --manifest-path engine/Cargo.toml -p vecsearch-server
+      - run: cargo test --locked --manifest-path engine/Cargo.toml -p vecsearch-dsl -p vecsearch-core -p vecsearch-server
 
   # The hybrid extension (C core + lance0). Separate job so the C-only jobs
   # stay free of Rust and protoc.

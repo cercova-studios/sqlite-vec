@@ -15,6 +15,7 @@ use rusqlite::{
     types::Value as SqlValue,
 };
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -64,6 +65,9 @@ struct DenseFieldMeta {
 struct QueryContext<'a> {
     live_docs: usize,
     scan_rows: Option<&'a QueryScanRows>,
+    // Set when a text match had more rows than its cap, so the total is a
+    // lower bound.
+    capped: &'a Cell<bool>,
 }
 
 struct ShardSchema {
@@ -1427,7 +1431,7 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap, context.capped)?;
                 let eval = out.len() as u64;
                 let mode = if mq.fuzziness().is_some() {
                     "fts5_symspell_bm25"
@@ -1446,7 +1450,7 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap, context.capped)?;
                 let eval = out.len() as u64;
                 Ok((out, "fts5_multi_match".to_string(), false, eval))
             }
@@ -1587,6 +1591,8 @@ impl LocalShard {
 
                 if !b.must.is_empty() && !b.should.is_empty() {
                     let filter_keys: HashSet<i64> = scores.keys().copied().collect();
+                    // These clauses add to scores, never to the matching set.
+                    let capped = context.capped.get();
                     for sh in &b.should {
                         let (rows, _, a, ev) =
                             self.eval_query(conn, sh, Some(&filter_keys), cap, context)?;
@@ -1598,6 +1604,7 @@ impl LocalShard {
                             }
                         }
                     }
+                    context.capped.set(capped);
                 }
 
                 let mut out: Vec<(i64, f64)> = scores.into_iter().collect();
@@ -1627,7 +1634,17 @@ impl LocalShard {
         fts_expr: &str,
         candidate_filter: Option<&HashSet<i64>>,
         cap: usize,
+        capped: &Cell<bool>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
+        // Probe one extra row to distinguish an exact count from a lower bound.
+        let probe = cap as i64 + 1;
+        let trim = |mut rows: Vec<(i64, f64)>| {
+            if rows.len() > cap {
+                rows.truncate(cap);
+                capped.set(true);
+            }
+            rows
+        };
         if let Some(filter) = candidate_filter {
             if filter.is_empty() {
                 return Ok(Vec::new());
@@ -1646,22 +1663,27 @@ impl LocalShard {
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
-                .query_map(params![fts_expr, json_ids, cap as i64], |r| {
+                .query_map(params![fts_expr, json_ids, probe], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
                 })
                 .map_err(map_sqlite_err)?;
-            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+            return rows
+                .collect::<Result<_, _>>()
+                .map(trim)
+                .map_err(map_sqlite_err);
         }
 
         let mut stmt = conn
             .prepare("SELECT rowid, -bm25(_fts) AS score FROM _fts WHERE _fts MATCH ?1 ORDER BY bm25(_fts), rowid LIMIT ?2")
             .map_err(map_sqlite_err)?;
         let rows = stmt
-            .query_map(params![fts_expr, cap as i64], |r| {
+            .query_map(params![fts_expr, probe], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
             })
             .map_err(map_sqlite_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+        rows.collect::<Result<_, _>>()
+            .map(trim)
+            .map_err(map_sqlite_err)
     }
 
     fn eval_term_indexed(
@@ -3074,28 +3096,26 @@ impl LocalShard {
                     .map_err(map_sqlite_err)?;
                 let rerank_window = req.rescore.as_ref().map(|r| r.window_size).unwrap_or(0);
                 let fetch_limit = (req.from + req.size).max(rerank_window).max(100);
-                // Probe one extra lexical hit to distinguish an exact count from
-                // a lower bound. Keep it out of ranking and aggregations.
+                let capped = Cell::new(false);
                 let lexical = matches!(effective_query, Query::Match(_) | Query::MultiMatch(_));
                 let (mut scored, mode, approximate, candidates_evaluated) = self.eval_query(
                     &tx,
                     &effective_query,
                     None,
-                    fetch_limit.saturating_add(usize::from(lexical)),
+                    fetch_limit,
                     QueryContext {
                         live_docs,
                         scan_rows,
+                        capped: &capped,
                     },
                 )?;
 
-                let capped = lexical && scored.len() > fetch_limit;
+                let capped = capped.get();
                 let total_matches = TotalHits {
-                    value: scored.len() as u64,
+                    // A capped plain text match has at least one more row.
+                    value: (scored.len() + usize::from(lexical && capped)) as u64,
                     relation: if capped { "gte" } else { "eq" }.into(),
                 };
-                if capped {
-                    scored.truncate(fetch_limit);
-                }
                 let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();
                 let all_live = is_match_all && matched_rowids.len() == live_docs;
                 let aggregations =

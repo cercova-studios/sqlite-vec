@@ -32,6 +32,7 @@ impl Kind {
 
 pub struct Sites<'a> {
     pub lines: BTreeMap<&'a str, BTreeMap<usize, usize>>,
+    pub unparsed: usize,
 }
 
 impl<'a> Sites<'a> {
@@ -47,18 +48,21 @@ impl<'a> Sites<'a> {
                 reason: e.to_string(),
             })?;
         let mut lines = BTreeMap::new();
+        let mut unparsed = 0;
         for (path, body) in files.filter(|(p, _)| p.ends_with(".py")) {
-            let invalid = || {
-                DslError::invalid(
-                    format!("cannot parse indexed Python file {path}"),
-                    "fix the source and refresh the index or omit the kind filter",
-                )
-            };
-            let tree = parser.parse(body, None).ok_or_else(invalid)?;
-            if tree.root_node().has_error() {
-                return Err(invalid());
-            }
             let mut counts = BTreeMap::new();
+            // A file without the name has no site to miss, even if it is broken.
+            if !body.contains(name) {
+                lines.insert(path, counts);
+                continue;
+            }
+            let Some(tree) = parser
+                .parse(body, None)
+                .filter(|tree| !tree.root_node().has_error())
+            else {
+                unparsed += 1;
+                continue;
+            };
             let mut cursor = tree.walk();
             'walk: loop {
                 if let Some(id) = kind.target(cursor.node())
@@ -77,12 +81,12 @@ impl<'a> Sites<'a> {
             }
             lines.insert(path, counts);
         }
-        if lines.is_empty() {
+        if lines.is_empty() && unparsed == 0 {
             return Err(DslError::invalid(
                 "no indexed Python files",
                 "index .py files or omit the kind filter",
             ));
         }
-        Ok(Self { lines })
+        Ok(Self { lines, unparsed })
     }
 }

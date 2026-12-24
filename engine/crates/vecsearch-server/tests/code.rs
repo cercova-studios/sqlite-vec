@@ -601,7 +601,7 @@ x = (obj
     );
     assert_eq!(
         defs["scope"],
-        json!({"language":"python","kind":"definition","files":1,"excluded_files":2})
+        json!({"language":"python","kind":"definition","files":1,"excluded_files":2,"unparsed_files":0})
     );
     let calls = find("call");
     assert_eq!(
@@ -647,7 +647,57 @@ x = (obj
     std::fs::write(d.join("src/demo.py"), "def needle(:\n").unwrap();
     git(d, &["commit", "-qam", "incomplete"]);
     refresh();
-    let out = cli(d, &["identifier", "code", "needle", "--kind", "call"]);
+    // A broken file that mentions the name is an explicit gap.
+    let gap = find("call");
+    assert_eq!(gap["files"], json!([]));
+    assert_eq!(gap["coverage"]["complete"], false);
+    assert_eq!(
+        gap["scope"],
+        json!({"language":"python","kind":"call","files":0,"excluded_files":2,"unparsed_files":1})
+    );
+    // It cannot hide a name that it does not contain.
+    std::fs::write(d.join("src/good.py"), "def other(): pass\n").unwrap();
+    git(d, &["add", "src"]);
+    git(d, &["commit", "-qm", "valid neighbor"]);
+    refresh();
+    let other = run(d, &["identifier", "code", "other", "--kind", "definition"]);
+    assert_eq!(other["files"][0]["citation"]["path"], "src/good.py");
+    assert_eq!(other["coverage"]["complete"], true);
+    assert_eq!(other["scope"]["files"], 2);
+    assert_eq!(other["scope"]["unparsed_files"], 0);
+}
+
+#[test]
+fn only_documents_claiming_their_own_span_are_checked_as_code() {
+    let root = fixture();
+    let d = root.path();
+    let engine = vecsearch_core::Engine::open(d.join("data")).unwrap();
+    let mapping = vecsearch_dsl::CreateIndexRequest::parse_json(
+        r#"{"mappings":{"properties":{"body":{"type":"text"}}}}"#,
+    )
+    .unwrap();
+    engine.create_index("notes", &mapping).unwrap();
+    let mut copied = engine.get_doc("code", "src/a.rs:0").unwrap()["_source"].clone();
+    let docs = [
+        (
+            "plain".into(),
+            json!({"body":"needle","code_span":"x","code_id":7}),
+        ),
+        ("copy".into(), copied.clone()),
+    ]
+    .into();
+    engine.replace_documents("notes", &mapping, &docs).unwrap();
+    let query = r#"{"query":{"match":{"body":"needle"}}}"#;
+    let page = run(d, &["search", "notes", query]);
+    assert_eq!(page["hits"]["total"]["value"], 2);
+    assert_eq!(page["citations"], json!([]));
+
+    // A document that claims this exact span must still match its digest.
+    copied["code_span"]["index"] = json!("notes");
+    copied["body"] = json!("needle changed");
+    let docs = [("src/a.rs:0".into(), copied)].into();
+    engine.replace_documents("notes", &mapping, &docs).unwrap();
+    let out = cli(d, &["search", "notes", query]);
     assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Python"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("stale"));
 }

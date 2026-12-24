@@ -78,9 +78,13 @@ It ignores comments and literal text. It does not resolve aliases or
 determine which function runs. A multiline call cites the line containing
 the name, which can differ from the start of the expression.
 
-Check `scope.files` and `scope.excluded_files`. Coverage applies only to
-indexed `.py` files. The request fails if there are none or if Tree-sitter
-reports a parse error. Each filtered page is verified and defaults to
+Check `scope`. `files` counts the indexed `.py` files searched and
+`excluded_files` counts other files. Coverage applies only to `.py` files,
+and the request fails if there are none. `unparsed_files` counts `.py` files
+that contain the name but that Tree-sitter cannot parse. Their matches are
+missing, so `coverage.complete` is false. Omit the kind to find the name in
+those files. A broken file without the name does not affect the result.
+Each filtered page is verified and defaults to
 65,536 bytes. Use a smaller byte budget or a line limit if needed.
 Keep the same kind on every continuation.
 
@@ -145,7 +149,8 @@ skipped files before treating the result as exhaustive for the folder.
   Stop at `has_more: false`. A null `has_more` means the end is unknown.
   If more hits remain but there is no offset, check for a zero page size
   or the 10,000-hit window limit. Keep the ranked index fixed while paging.
-  A total with relation `gte` is a lower bound.
+  A total with relation `gte` is a lower bound. This includes compound
+  queries in which a text clause matched more rows than the search window.
 - Pass 1 to 64 distinct span citations from the same index to `fetch`. It returns
   rows in request order and reports absent IDs in `coverage.missing_ids`.
   A stale citation rejects the whole batch. Search again to obtain current
