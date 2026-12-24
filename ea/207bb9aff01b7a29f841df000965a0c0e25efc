@@ -1,0 +1,25 @@
+ARCHITECTURE.md
+  s_4afdf820eb306c::t_2c52b392196502 255
+docs/immutable-flat.md
+  s_4afdf820eb306c::t_43aa1ef20f2bbb 7-8,19-21,72-74
+engine/crates/vecsearch-core/src/immutable_flat.rs
+  s_4afdf820eb306c::t_bd3fc56a373ff1 288-290,494,512,524-532
+engine/crates/vecsearch-core/src/immutable_flat/tests.rs
+  s_4afdf820eb306c::t_718c113b1f9f56 220-244
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ea207bb9aff01b7a29f841df000965a0c0e25efc",
+  "prompts": {},
+  "sessions": {
+    "s_4afdf820eb306c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2b23b527-f023-4e53-9335-3786ce6b25d1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
