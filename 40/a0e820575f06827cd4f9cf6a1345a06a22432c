@@ -1,0 +1,71 @@
+.github/workflows/test.yaml
+  s_693bb68d305365::t_bd20daffd02894 110
+ARCHITECTURE.md
+  s_693bb68d305365::t_b10530d4275780 405-409,419-434,573-585,606-609
+bindings/rust/README.md
+  s_693bb68d305365::t_7f82feefc0b04c 49-52
+bindings/rust/sqlite-vec.c
+  s_693bb68d305365::t_d6a4a16f2780a0 4606-4607,8112-8113,12917,12990-13031,13063,13839,16003,16008-16009,18991-18993,19582
+docs/code-search.md
+  s_693bb68d305365::t_3765290148a083 81-87,152-153
+docs/trace-store.md
+  s_693bb68d305365::t_ebbf460dd52e4a 69-84,115-116,119-192
+engine/crates/trace-mcp/src/main.rs
+  s_693bb68d305365::t_4ff86c6f506270 34,118-119,431-440,450-451,524-525
+engine/crates/trace-store/src/cli.rs
+  s_693bb68d305365::t_d259e16e840520 18-20,24-29,57,348-367
+engine/crates/trace-store/src/focus.rs
+  s_693bb68d305365::t_c5e1b8d35c3dff 1-169
+engine/crates/trace-store/src/lib.rs
+  s_693bb68d305365::t_39c614b8808b94 21-25,169
+engine/crates/trace-store/src/window/investigate.rs
+  s_693bb68d305365::t_c3e21eaa86214f 106,153,155-158
+engine/crates/trace-store/src/window/investigate/packet.rs
+  s_693bb68d305365::t_3f00f1d9bccd17 1,7,14,87-93,95,98-103,126,132-142,151-161,186,199-215,218-219,223,227-251,258,260-261,264,272,276-280,286-292,295-302,307-318,331,338-449,586-589
+engine/crates/trace-store/src/window/investigate/page.rs
+  s_693bb68d305365::t_16b79505a46772 11-13,18-24,30-32,34-36
+engine/crates/trace-store/tests/selection.rs
+  s_693bb68d305365::t_e8e7744eff2b85 6-138
+engine/crates/vecsearch-core/src/shard.rs
+  s_693bb68d305365::t_f3f2e976277a90 18,68-70,1434,1453,1594-1595,1607,1637,1639-1647,1666,1670-1673,1680,1684-1686,3099,3105,3109,3113,3115-3116
+engine/crates/vecsearch-core/tests/totals.rs
+  s_693bb68d305365::t_11ae5104b79c42 1-46
+engine/crates/vecsearch-server/src/citation.rs
+  s_693bb68d305365::t_bbc01d188a5f07 45-54
+engine/crates/vecsearch-server/src/evidence.rs
+  s_693bb68d305365::t_540ab40b5a3dfc 1,8
+engine/crates/vecsearch-server/src/identifier.rs
+  s_693bb68d305365::t_88368d03e72894 235-237,422
+engine/crates/vecsearch-server/src/mcp.rs
+  s_693bb68d305365::t_45173367cfd8eb 86
+engine/crates/vecsearch-server/src/python_sites.rs
+  s_693bb68d305365::t_69e12f6646cc32 35,51,54-65,84,90
+engine/crates/vecsearch-server/tests/code.rs
+  s_693bb68d305365::t_2a150e56875bde 604,650-700,702
+sqlite-vec.c
+  s_693bb68d305365::t_26e89e939f809e 4176-4177,5704-5705,5864,5937-5978,6010,6786,8764,8769-8770,11046-11048,11637
+tests/rust-packaging.py
+  s_693bb68d305365::t_49990361f610da 109
+tests/test-trace-mcp.py
+  s_693bb68d305365::t_90fbd2085f5a6c 660-689,713-714,725-732,756-772,817
+tests/test-trace-store.py
+  s_693bb68d305365::t_c14232936155a3 3,29-84
+tests/test-zonemap.py
+  s_693bb68d305365::t_3ba1a47717a886 2,4,13-72,74,177,180,197
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "40a0e820575f06827cd4f9cf6a1345a06a22432c",
+  "prompts": {},
+  "sessions": {
+    "s_693bb68d305365": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
