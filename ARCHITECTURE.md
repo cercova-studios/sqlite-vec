@@ -213,6 +213,42 @@ connection per call. Traversal merges minimum depths from native `graph_bfs`.
 Witness passes remaining work and scratch bytes to `graph_witness`.
 Cancellation interrupts only that call. No application database is attached.
 
+The Rust library also exposes [GraphRead](engine/crates/vecsearch-core/src/graph/read.rs).
+It reads a host-approved graph through an exclusive borrow of a SQLite transaction
+or a private copy of one versioned document. Both use the same fixed strict tables,
+validate scope and endpoints before execution and apply visibility at every hop.
+Indexed joins stream one binding per two-edge walk. A separate recursive query
+returns minimum depths through two hops. The host owns the transaction, catalog
+generation and access policy. Direct [library reads](docs/graph.md#rust-library-reads)
+have no automatic transport budget.
+
+[The graph compiler](engine/crates/vecsearch-core/src/graph/compiler.rs) binds
+typed patterns and bounded Cypher against this snapshot. Values remain SQLite
+parameters. Walk joins preserve edge multiplicity. [Agent operations](engine/crates/vecsearch-core/src/graph/intent.rs)
+use indexed probes for reachability and cite visible edge IDs within one generation.
+[The evaluation transport](docs/graph.md#evaluate-a-graph-read) opens only a
+host-selected graph document. Its [request meter](engine/crates/vecsearch-core/src/graph/runtime.rs)
+shares cancellation and work across admission, private SQLite execution, expansion
+and full-frame encoding. The host must isolate data directories across trust domains.
+MCP graph evaluation and write mode are mutually exclusive.
+
+[Evidence checks](engine/crates/vecsearch-server/src/graph_read/evidence.rs)
+bind an operation and its answer to the authorized document. The graph and
+code readers share UTF-8 span validation. Coverage comes from the host.
+Missing lineage prevents a positive universal claim. A fresh fetch recomputes
+the answer. [Host continuations](engine/crates/vecsearch-core/src/graph/evidence.rs)
+hold pending pages privately until the host rechecks permission, expiry,
+query, order, scope, schema, generation and an independent restore identity.
+One shared meter permits one restart.
+
+The [application session](engine/crates/vecsearch-core/src/graph/application.rs)
+owns a separate SQLite connection. Strict `app_*` tables store the catalog,
+typed records and generation. Connection-local views project a selected label
+pair into the same pattern compiler. SQLite maintains both adjacency indexes
+inside the transaction. Only Rust application code can register CSV bytes,
+prepare mutations or commit. The server has no application-session dispatch.
+See [application transactions](docs/graph.md#application-transactions).
+
 ### Indexed code citations
 
 The [code search CLI](docs/code-search.md) imports a committed Git subtree.

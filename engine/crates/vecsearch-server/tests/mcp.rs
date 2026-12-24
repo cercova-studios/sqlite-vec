@@ -15,6 +15,15 @@ fn with_data(
     flags: &[&str],
     check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
 ) {
+    with_encoder(dir, flags, Value::to_string, check);
+}
+
+fn with_encoder(
+    dir: &std::path::Path,
+    flags: &[&str],
+    encode: impl Fn(&Value) -> String,
+    check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
+) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
         .arg("--data-dir")
         .arg(dir)
@@ -38,7 +47,7 @@ fn with_data(
     let mut rpc = |method: &str, params: Value| {
         id += 1;
         let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        writeln!(input, "{msg}").unwrap();
+        writeln!(input, "{}", encode(&msg)).unwrap();
         let line = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["id"], id, "{response}");
@@ -503,5 +512,402 @@ fn scoped_traversals_match_shared_graph_cases() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn graph_read_denials_preserve_document_and_file_state() {
+    let dir = graph_fixture();
+    let path = dir.path().join("denied.db");
+    let before = common::run(dir.path(), &["get", "demo", "graph"]);
+    let query = |text: &str| {
+        json!({"work":1000000,"bytes":4096,"request":{
+        "generation":1,"node_type":"Function","edge_type":"CALLS","cypher":text}})
+    };
+    let call = |q: &Value| json!({"name":"graph_read","arguments":{"index":"demo","query":q}});
+    let attach = format!("ATTACH DATABASE '{}' AS extra", path.display());
+    let mut unknown = query("MATCH (n:Function) RETURN n.id");
+    unknown["unexpected"] = json!("restricted");
+    let bad = [
+        unknown,
+        query("MATCH (n:Function) RETURN n.id; DELETE n"),
+        query(&attach),
+        query("MATCH (n:Function) DELETE n"),
+        query("CALL readfile('restricted')"),
+    ];
+    let denied = |response: &Value| {
+        assert!(response["error"]["category"].is_string(), "{response}");
+        assert!(response.get("result").is_none());
+        assert!(!response.to_string().contains("restricted"));
+    };
+    session(&[], |rpc| {
+        assert_eq!(rpc("tools/call", call(&bad[0]))["error"]["code"], -32602)
+    });
+    let data = dir.path().join("data");
+    for q in &bad {
+        let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+        assert!(!out.status.success());
+        denied(&serde_json::from_slice(&out.stdout).unwrap());
+    }
+    let mut tiny = bad[1].clone();
+    tiny["bytes"] = json!(1);
+    let out = common::cli(dir.path(), &["graph_read", "demo", &tiny.to_string()]);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("output_limit"));
+    with_data(&data, &["--graph-read"], |rpc| {
+        for q in &bad {
+            let response = rpc("tools/call", call(q));
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            denied(&response["result"]["structuredContent"]);
+        }
+        assert_eq!(rpc("tools/call", call(&tiny))["error"]["code"], -32602);
+        assert_eq!(
+            rpc("tools/call", json!({"name":"bulk","arguments":{}}))["error"]["code"],
+            -32602
+        );
+    });
+    let duplicate = |value: &Value| {
+        value
+            .to_string()
+            .replace(r#""work":1000000"#, r#""work":1,"\u0077ork":1000000"#)
+    };
+    let out = common::cli(dir.path(), &["graph_read", "demo", &duplicate(&bad[1])]);
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("duplicate"));
+    with_encoder(&data, &["--graph-read"], duplicate, |rpc| {
+        let response = rpc("tools/call", call(&bad[1]));
+        assert_eq!(response["error"]["code"], -32600, "{response}");
+    });
+    assert_eq!(common::run(dir.path(), &["get", "demo", "graph"]), before);
+    assert!(!path.exists());
+}
+
+#[test]
+fn graph_read_transport_parity_and_recovery() {
+    let dir = graph_fixture();
+    let query = |mut request: Value| {
+        request["generation"] = json!(1);
+        request["node_type"] = json!("Function");
+        request["edge_type"] = json!("CALLS");
+        json!({"work":1000000,"bytes":4096,"request":request})
+    };
+    let fixed = query(json!({"tool":"find","args":{"id":1}}));
+    let mut stale = fixed.clone();
+    stale["request"]["generation"] = json!(2);
+    let mut denied = fixed.clone();
+    denied["request"]["edge_type"] = json!("restricted");
+    let mut limit = query(
+        json!({"cypher":"MATCH p=(a:Function)-[e:CALLS*4..4]->(b:Function) RETURN a.id,b.id,properties(rels(p),'eid')"}),
+    );
+    limit["bytes"] = json!(512);
+    let mut repeated = limit.clone();
+    repeated["request"]["cypher"] = json!("MATCH (a:Function) RETURN a.id LIMIT 1");
+    let cases = [
+        (
+            query(json!({"tool":"query","args":{"op":"find","type":"Function"}})),
+            "ambiguous_entity",
+        ),
+        (
+            query(json!({"tool":"find","args":{"id":99}})),
+            "empty_scope",
+        ),
+        (
+            query(json!({"tool":"fetch","args":{"ref":99}})),
+            "unavailable_evidence",
+        ),
+        (
+            query(json!({"tool":"query","args":{"op":"find","id":1},"extra":true})),
+            "invalid_request",
+        ),
+        (
+            query(json!({"cypher":"MATCH (n:Function) RETURN n.id","args":{}})),
+            "invalid_request",
+        ),
+        (stale, "stale_generation"),
+        (denied, "denied"),
+        (limit, "exhausted_allowance"),
+    ];
+    let pattern = query(
+        json!({"cypher":"MATCH (n:Function) WHERE n.id=$id RETURN n.id AS k","params":{"id":1}}),
+    );
+    let path = query(json!({"tool":"query","args":{"op":"path","id":1,"to":4}}));
+    let mut probes = vec![fixed.clone(), pattern, path, repeated];
+    for (bad, _) in &cases {
+        probes.push(bad.clone())
+    }
+    let cli: Vec<Value> = probes
+        .iter()
+        .map(|q| {
+            let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+            assert!(out.stdout.len() <= q["bytes"].as_u64().unwrap() as usize);
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(out.status.success(), value.get("result").is_some());
+            value
+        })
+        .collect();
+    assert_eq!(cli[0]["result"]["evidence"]["id"], 1, "{cli:?}");
+    assert_eq!(cli[1]["result"]["rows"], json!([[1]]));
+    assert_eq!(cli[2]["result"]["evidence"]["route"][1]["dst"], 4);
+    assert_eq!(cli[3]["result"]["rows"].as_array().unwrap().len(), 1);
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        let mut call = |q: &Value| {
+            let res = rpc(
+                "tools/call",
+                json!({"name":"graph_read","arguments":{"index":"demo","query":q}}),
+            );
+            assert!(
+                serde_json::to_vec(&res).unwrap().len() < q["bytes"].as_u64().unwrap() as usize
+            );
+            res["result"]["structuredContent"].clone()
+        };
+        for (i, q) in probes.iter().enumerate() {
+            let value = call(q);
+            assert_eq!(value, cli[i], "{q}");
+            if i >= 4 {
+                let category = cases[i - 4].1;
+                assert_eq!(value["error"]["category"], category, "{q} {value}");
+                assert!(!value.to_string().contains("restricted"));
+                if value["error"].get("action").is_some() {
+                    let retry = if category == "exhausted_allowance" {
+                        3
+                    } else {
+                        0
+                    };
+                    assert_eq!(probes[retry]["bytes"], q["bytes"]);
+                    assert_eq!(probes[retry]["work"], q["work"]);
+                    assert_eq!(call(&probes[retry]), cli[retry]);
+                }
+            }
+        }
+    });
+}
+
+fn evidence_fixture(coverage: &str, revision: &str, extra: bool, gap: bool) -> tempfile::TempDir {
+    use sha2::{Digest, Sha256};
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mut edges = vec![[10, 5, 6], [11, 6, 7]];
+    if extra {
+        edges.extend([[12, 5, 7], [13, 5, 7]])
+    }
+    let mut start = 0;
+    let spans:Vec<_>=edges.iter().map(|[edge,a,b]|{
+        let body=format!("{edge} {a} CALLS {b}\n");
+        let end=start+body.len();
+        let sha256=if *edge==12{"bad".to_string()}else{format!("{:x}",Sha256::digest(body.as_bytes()))};
+        let span=json!({"edge":edge,"revision":revision,"start":start,"end":end,"body":body,"sha256":sha256});
+        start=end;span
+    }).collect();
+    let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[5,6,7,8,9],"edges":edges,
+        "evidence":{"revision":revision,"coverage":coverage,"gap":gap,"spans":spans,
+            "labels":[{"id":8,"name":"Sync","zone":"east"},{"id":9,"name":"Sync","zone":"west"}]}});
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    dir
+}
+
+fn evidence_query(tool: &str, args: Value) -> Value {
+    json!({"work":1000000,"bytes":4096,"request":{"generation":2,"node_type":"Function","edge_type":"CALLS","tool":tool,"args":args}})
+}
+
+fn evidence_cli(dir: &tempfile::TempDir, q: &Value) -> Value {
+    let out = common::cli(dir.path(), &["graph_read", "demo", &q.to_string()]);
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.success(), value.get("result").is_some());
+    value
+}
+
+#[test]
+fn graph_claim_holds_across_views_and_requires_its_own_citation() {
+    let dir = evidence_fixture("partial", "r1", false, false);
+    let discover = json!({"work":1000000,"bytes":4096,"request":{"tool":"describe","args":{}}});
+    assert_eq!(evidence_cli(&dir, &discover)["result"]["generation"], 2);
+    let verify = evidence_query("query", json!({"op":"verify","id":5,"to":7,"via":6}));
+    let path = evidence_query("path", json!({"id":5,"to":7}));
+    let mut expanded = path.clone();
+    expanded["request"]["view"] = json!("expanded");
+    expanded["request"]["context"] = json!(true);
+    let existence = evidence_cli(&dir, &path);
+    let detail = evidence_cli(&dir, &expanded);
+    let claim = evidence_cli(&dir, &verify);
+    assert_eq!(claim["result"]["evidence"]["verdict"], "unknown");
+    assert_eq!(claim["result"]["time"], Value::Null);
+    assert_ne!(claim["result"]["citation"], existence["result"]["citation"]);
+    assert_eq!(
+        existence["result"]["citation"],
+        detail["result"]["citation"]
+    );
+    assert_eq!(existence["result"]["sources"][0]["start"], 0);
+    assert_eq!(detail["result"]["sources"][0]["body"], "10 5 CALLS 6\n");
+    assert_eq!(detail["result"]["context"]["edges"][0]["edge"], 10);
+    let fetch = evidence_query("fetch", json!({"ref":existence["result"]["citation"]}));
+    let fetched = evidence_cli(&dir, &fetch);
+    assert_eq!(fetched["result"]["sources"], detail["result"]["sources"]);
+    assert_eq!(fetched["result"]["checked"], true);
+    let mut forged = fetch.clone();
+    forged["request"]["args"]["ref"]["request"] = claim["result"]["request"].clone();
+    assert_eq!(
+        evidence_cli(&dir, &forged)["error"]["category"],
+        "stale_generation"
+    );
+    let restored = evidence_fixture("partial", "r2", false, false);
+    assert_eq!(
+        evidence_cli(&restored, &fetch)["error"]["category"],
+        "stale_generation"
+    );
+    let fresh = evidence_cli(&restored, &path);
+    assert_ne!(fresh["result"]["citation"], existence["result"]["citation"]);
+    let ambiguous = evidence_query("find", json!({"name":"Sync"}));
+    let exact = evidence_query("find", json!({"name":"Sync","zone":"west"}));
+    assert_eq!(
+        evidence_cli(&dir, &ambiguous)["error"]["candidates"][1]["zone"],
+        "west"
+    );
+    assert_eq!(evidence_cli(&dir, &exact)["result"]["evidence"]["id"], 9);
+    let bad = evidence_query("find", json!({"idd":8}));
+    assert_eq!(
+        evidence_cli(&dir, &bad)["error"]["category"],
+        "invalid_request"
+    );
+    let requests = [
+        discover, path, verify, expanded, fetch, forged, ambiguous, exact, bad,
+    ];
+    let outputs: Vec<_> = requests.iter().map(|q| evidence_cli(&dir, q)).collect();
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        for (q, want) in requests.iter().zip(outputs) {
+            let r = rpc(
+                "tools/call",
+                json!({"name":"graph_read","arguments":{"index":"demo","query":q}}),
+            );
+            assert_eq!(r["result"]["structuredContent"], want, "{q}");
+        }
+    });
+}
+
+#[test]
+fn graph_absence_requires_independent_coverage_and_a_valid_route() {
+    let verify = evidence_query("verify", json!({"id":5,"to":7,"via":6}));
+    for (coverage, extra, gap, want) in [
+        ("complete", false, false, "true"),
+        ("complete", false, true, "unknown"),
+        ("unknown", true, false, "false"),
+        ("complete", true, true, "false"),
+    ] {
+        let dir = evidence_fixture(coverage, "r1", extra, gap);
+        let output = evidence_cli(&dir, &verify);
+        let result = &output["result"];
+        assert_eq!(result["evidence"]["verdict"], want);
+        if want == "true" {
+            assert_eq!(result["evidence"]["route"][1]["dst"], 7);
+            assert_eq!(result["sources"].as_array().unwrap().len(), 2);
+            let empty = evidence_query("verify", json!({"id":5,"to":8,"via":6}));
+            assert_eq!(
+                evidence_cli(&dir, &empty)["result"]["evidence"]["verdict"],
+                "not_applicable"
+            );
+        }
+        if want == "false" {
+            assert_eq!(result["sources"][0]["edge"], 13);
+            assert_eq!(result["evidence"]["bypass"][0]["edge"], 13);
+        }
+        let mut tiny = verify.clone();
+        tiny["work"] = json!(500);
+        let error = evidence_cli(&dir, &tiny);
+        assert!(error.get("result").is_none());
+        assert_eq!(error["error"]["category"], "exhausted_allowance");
+    }
+}
+
+#[test]
+fn graph_clips_optional_context_without_changing_the_claim() {
+    let dir = graph_fixture();
+    {
+        let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+        let edges: Vec<_> = (0..200).map(|i| [i, 1, 2]).collect();
+        let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1,2],"edges":edges});
+        engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    }
+    let query = evidence_query("path", json!({"id":1,"to":2}));
+    let direct = evidence_cli(&dir, &query);
+    let mut context = query.clone();
+    context["request"]["context"] = json!(true);
+    let clipped = evidence_cli(&dir, &context);
+    assert_eq!(clipped["result"]["clipped"], true, "{clipped}");
+    assert_eq!(clipped["result"]["omitted"], json!(["context"]));
+    assert_eq!(clipped["result"]["evidence"], direct["result"]["evidence"]);
+    assert_eq!(clipped["result"]["citation"], direct["result"]["citation"]);
+    assert_eq!(clipped["result"]["checked"], true);
+    assert_eq!(clipped["result"]["citation"].get("checked"), None);
+    let mut full = context.clone();
+    full["bytes"] = json!(65536);
+    let expanded = evidence_cli(&dir, &full);
+    assert_eq!(
+        expanded["result"]["context"]["edges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        200
+    );
+    let mut tight = full.clone();
+    tight["bytes"] = json!(serde_json::to_vec(&expanded).unwrap().len());
+    assert_eq!(evidence_cli(&dir, &tight), clipped);
+    with_data(&dir.path().join("data"), &["--graph-read"], |rpc| {
+        let r = rpc(
+            "tools/call",
+            json!({"name":"graph_read","arguments":{"index":"demo","query":context}}),
+        );
+        assert_eq!(r["result"]["structuredContent"], clipped);
+    });
+}
+
+#[test]
+fn labels_without_spans_keep_routes_and_gaps_explain_empty_answers() {
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mut graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1,2,3],"edges":[[10,1,2],[11,2,3]],
+        "evidence":{"revision":"r1","coverage":"complete","labels":[{"id":1,"name":"a","zone":"z"}]}});
+    engine
+        .put_doc("demo", "graph", graph.clone(), None, false)
+        .unwrap();
+    let path = evidence_query("path", json!({"id":1,"to":3}));
+    let found = &evidence_cli(&dir, &path)["result"];
+    assert_eq!(found["evidence"]["route"][1]["dst"], 3, "{found}");
+    assert_eq!(found["gap"], true);
+    let verify = evidence_query("verify", json!({"id":1,"to":3,"via":2}));
+    let claim = &evidence_cli(&dir, &verify)["result"];
+    assert_eq!(claim["evidence"]["verdict"], "unknown");
+
+    // One rejected record hides both edges, so absence proves nothing.
+    graph["evidence"]["spans"] =
+        json!([{"edge":10,"revision":"r1","start":0,"end":1,"body":"x","sha256":"bad"}]);
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    for (tool, args) in [
+        ("path", json!({"id":1,"to":3})),
+        ("neighbors", json!({"id":1})),
+        ("impact", json!({"id":3})),
+    ] {
+        let mut q = evidence_query(tool, args);
+        q["request"]["generation"] = json!(3);
+        let result = &evidence_cli(&dir, &q)["result"];
+        assert_eq!(result["reason"], "insufficient_coverage", "{result}");
+    }
+}
+
+#[test]
+fn broken_stored_graphs_do_not_blame_the_request() {
+    for (nodes, edges) in [
+        (json!([1, 2]), json!([[10, 1, 99]])),
+        (json!([1, 2]), json!([[10, 1, 2], [10, 2, 1]])),
+        (json!([1, 1]), json!([])),
+        (json!("bad"), json!([])),
+    ] {
+        let dir = graph_fixture();
+        let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+        let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":nodes,"edges":edges});
+        engine.put_doc("demo", "graph", graph, None, false).unwrap();
+        let error = evidence_cli(&dir, &evidence_query("find", json!({"id":1})));
+        assert_eq!(
+            error["error"]["category"], "unavailable_evidence",
+            "{edges}"
+        );
+        assert!(error["error"].get("action").is_none());
     }
 }
