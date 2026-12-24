@@ -4173,6 +4173,8 @@ struct vec0_vtab {
   // True if the hidden command column (named after the table) exists.
   // Tables created before v0.1.10 or without _info table don't have it.
   int hasCommandColumn;
+  // Only trust bounds when the schema excludes unaware writers.
+  bool zoneMaps;
   int exact_columns;
 
   // number of defined vector columns.
@@ -5396,7 +5398,6 @@ static int vec0_ensure_stmt(vec0_vtab *p, sqlite3_stmt **pStmt, const char *fmt,
 static int vec0_zonemap_read(vec0_vtab *p, int column, i64 chunk,
                             Vec0ZoneMap *bounds, int *state) {
   *state = 0;
-  if (!p->hasCommandColumn) return SQLITE_OK;
   int rc = vec0_ensure_stmt(p, &p->stmtZoneMapRead,
                            "SELECT value FROM " VEC0_SHADOW_INFO_NAME " WHERE key=?1", 0);
   if (rc != SQLITE_OK) return rc;
@@ -5429,7 +5430,6 @@ done:
 
 static int vec0_zonemap_store(vec0_vtab *p, int column, i64 chunk,
                              const Vec0ZoneMap *bounds) {
-  if (!p->hasCommandColumn) return SQLITE_OK;
   int rc = vec0_ensure_stmt(p, &p->stmtZoneMapWrite,
                            "INSERT OR REPLACE INTO " VEC0_SHADOW_INFO_NAME
                            "(key,value) VALUES (?1,?2)", 0);
@@ -5701,7 +5701,8 @@ int vec0_new_chunk(vec0_vtab *p, sqlite3_value ** partitionKeyValues, i64 *chunk
     if (rc != SQLITE_DONE) {
       return rc;
     }
-    if (p->metadata_columns[metadata_column_idx].kind != VEC0_METADATA_COLUMN_KIND_TEXT) {
+    if (p->zoneMaps &&
+        p->metadata_columns[metadata_column_idx].kind != VEC0_METADATA_COLUMN_KIND_TEXT) {
       rc = vec0_zonemap_store(p, metadata_column_idx, rowid, NULL);
       if (rc != SQLITE_OK) return rc;
     }
@@ -5860,6 +5861,7 @@ static int vec0_exec_rowid(vec0_vtab *p, const char *fmt, int col_idx, i64 rowid
 
 struct Vec0InitOptions {
   int chunk_size;
+  bool zoneMaps;
   int user_column_idx;
   char *storageName;
   char *storageUri;
@@ -5932,6 +5934,48 @@ static int vec0_init_add_vector_column(vec0_vtab *pNew,
   return SQLITE_OK;
 }
 
+static int vec0_init_apply_table_option(struct Vec0InitOptions *opt,
+                                        const char *key, int keyLength,
+                                        const char *value, int valueLength,
+                                        char **pzErr) {
+  if (keyLength == 7 && sqlite3_strnicmp(key, "storage", 7) == 0) {
+    sqlite3_free(opt->storageName);
+    opt->storageName = sqlite3_mprintf("%.*s", valueLength, value);
+    return opt->storageName ? SQLITE_OK : SQLITE_NOMEM;
+  }
+  if (keyLength == 9 && sqlite3_strnicmp(key, "zone_maps", 9) == 0) {
+    if (valueLength != 1 || *value != '1' || opt->zoneMaps) {
+      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR
+                               "specify zone_maps=1 only once");
+      return SQLITE_ERROR;
+    }
+    opt->zoneMaps = true;
+    return SQLITE_OK;
+  }
+  if (sqlite3_strnicmp(key, "chunk_size", keyLength) == 0) {
+    int chunk_size = atoi(value);
+    if (chunk_size <= 0) {
+      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR
+                               "chunk_size must be a non-zero positive integer");
+      return SQLITE_ERROR;
+    }
+    if ((chunk_size % 8) != 0) {
+      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR
+                               "chunk_size must be divisible by 8");
+      return SQLITE_ERROR;
+    }
+    if (chunk_size > SQLITE_VEC_CHUNK_SIZE_MAX) {
+      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR "chunk_size too large");
+      return SQLITE_ERROR;
+    }
+    opt->chunk_size = chunk_size;
+    return SQLITE_OK;
+  }
+  *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR "Unknown table option: %.*s",
+                           keyLength, key);
+  return SQLITE_ERROR;
+}
+
 static int vec0_init_parse_table_option(struct Vec0InitOptions *opt,
                                         const char *arg, int argLen,
                                         char **pzErr) {
@@ -5963,33 +6007,7 @@ static int vec0_init_parse_table_option(struct Vec0InitOptions *opt,
     return SQLITE_EMPTY;
   }
 
-  if (keyLength == 7 && sqlite3_strnicmp(key, "storage", 7) == 0) {
-    sqlite3_free(opt->storageName);
-    opt->storageName = sqlite3_mprintf("%.*s", valueLength, value);
-    return opt->storageName ? SQLITE_OK : SQLITE_NOMEM;
-  }
-  if (sqlite3_strnicmp(key, "chunk_size", keyLength) == 0) {
-    int chunk_size = atoi(value);
-    if (chunk_size <= 0) {
-      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR
-                               "chunk_size must be a non-zero positive integer");
-      return SQLITE_ERROR;
-    }
-    if ((chunk_size % 8) != 0) {
-      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR
-                               "chunk_size must be divisible by 8");
-      return SQLITE_ERROR;
-    }
-    if (chunk_size > SQLITE_VEC_CHUNK_SIZE_MAX) {
-      *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR "chunk_size too large");
-      return SQLITE_ERROR;
-    }
-    opt->chunk_size = chunk_size;
-    return SQLITE_OK;
-  }
-  *pzErr = sqlite3_mprintf(VEC_CONSTRUCTOR_ERROR "Unknown table option: %.*s",
-                           keyLength, key);
-  return SQLITE_ERROR;
+  return vec0_init_apply_table_option(opt, key, keyLength, value, valueLength, pzErr);
 }
 
 static int vec0_init_try_aux_or_meta_column(vec0_vtab *pNew,
@@ -6765,6 +6783,7 @@ static int vec0_init(sqlite3 *db, void *pAux, int argc, const char *const *argv,
     goto error;
   }
   pNew->chunk_size = opt.chunk_size;
+  pNew->zoneMaps = opt.zoneMaps;
 
   if (isCreate &&
       vec0_init_create_shadow_tables(db, pNew, pzErr) != SQLITE_OK) {
@@ -8742,11 +8761,13 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       bitmap_and_inplace(b, bmRowids, p->chunk_size);
     }
 
-    if(hasMetadataFilters) {
+    if (hasMetadataFilters && p->zoneMaps) {
       int excluded;
       rc = vec0_zonemap_excludes(p, chunk_id, idxStr, argc, argv, aMetadataIn, &excluded);
       if (rc != SQLITE_OK) goto cleanup;
       if (excluded) continue;
+    }
+    if(hasMetadataFilters) {
       for(int i = 0; i < argc; i++) {
         int idx = 1 + (i * 4);
         char kind = idxStr[idx + 0];
@@ -11022,7 +11043,9 @@ int vec0_write_metadata_value(vec0_vtab *p, int metadata_column_idx, i64 rowid, 
     goto done;
   }
 
-  rc = vec0_zonemap_widen(p, metadata_column_idx, chunk_id, v);
+  if (p->zoneMaps) {
+    rc = vec0_zonemap_widen(p, metadata_column_idx, chunk_id, v);
+  }
 
   done:
     return rc;
@@ -11611,7 +11634,7 @@ int vec0Update_Delete_DeleteChunk(vec0_vtab *p, i64 chunk_id) {
   }
 
   // Remove bounds before this chunk id can be reused.
-  if (p->hasCommandColumn && p->numMetadataColumns) {
+  if (p->zoneMaps && p->numMetadataColumns) {
     zSql = sqlite3_mprintf("DELETE FROM " VEC0_SHADOW_INFO_NAME
                           " WHERE key=?1", p->schemaName, p->tableName);
     if (!zSql) return SQLITE_NOMEM;

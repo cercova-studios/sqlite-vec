@@ -232,6 +232,9 @@ impl Page {
         let mut data = json!({"occurrences":self.occurrences,"coverage":{"complete":offset==0 && !more,
             "truncated":more,"has_more":more,"next_cursor":next}});
         if let Some(scope) = scope {
+            if scope["unparsed_files"] != 0 {
+                data["coverage"]["complete"] = json!(false);
+            }
             data["scope"] = scope.clone();
         }
         data
@@ -416,7 +419,7 @@ pub fn search(engine: &Engine, request: Request, cancel: Cancel) -> Result<Value
         .transpose()?;
     let scope = sites.as_ref().map(|s| {
         json!({"language":"python","kind":kind,"files":s.lines.len(),
-            "excluded_files":source.len()-s.lines.len()})
+            "excluded_files":source.len()-s.lines.len()-s.unparsed,"unparsed_files":s.unparsed})
     });
     let max_bytes = max_bytes.or(kind.map(|_| MAX_BYTES));
     let limit = limit.or_else(|| (cursor.is_some() && max_bytes.is_none()).then_some(MAX_LINES));

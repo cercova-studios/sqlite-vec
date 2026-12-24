@@ -83,7 +83,7 @@ fn build_tools(allow_writes: bool, graph_read: bool) -> Vec<Tool> {
         ),
         (
             "identifier",
-            "Find an exact identifier in all text. Optional kind restricts to Python function definitions or calls in .py files, verified within 65536 bytes. Follow coverage.next_cursor until has_more is false.",
+            "Find an exact identifier in all text. Optional kind restricts to Python function definitions or calls in .py files, verified within 65536 bytes. scope.unparsed_files counts broken files left out. Follow coverage.next_cursor until has_more is false.",
             json!({"type":"object","properties":{"index":{"type":"string"},"name":{"type":"string"},
                 "kind":{"type":"string","enum":["definition","call"]},
                 "limit":{"type":"integer","minimum":1,"maximum":256},"max_bytes":{"type":"integer","minimum":1024,"maximum":65536},"cursor":{"type":"string"}},

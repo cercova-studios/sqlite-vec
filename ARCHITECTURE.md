@@ -402,6 +402,11 @@ The client must already have the source prefix and trust the server for
 scope, link verification and coverage. No selection accepts a cursor.
 
 `packet` uses the linked order and returns whole findings in `p1`.
+`oldest` uses run and event order with the same encoding. `chains` uses
+linked order, skips oversized candidates within the examination limit
+and stops before standalone failures after delivering a verified link.
+Only this mode can emit `satisfied` (partial coverage, header code 3).
+An earlier budget gap takes precedence over a later stop.
 `window/investigate/packet.rs` checks each encoded finding against the
 named projection. Its binary delivery includes scope, snapshot, coverage,
 outcomes, journal hashes and full citation coordinates and hashes.
@@ -410,6 +415,22 @@ The trusted client uses `PacketRequest` to reserve error space before I/O
 and verify the transfer before forwarding bytes. `decode_packet` needs
 no source files. It assumes a trusted producer and cannot authenticate
 the cited records. A budget stop can leave zero findings.
+
+For a pinned single-run store, `local` carries the existing failure index
+inside an `i2` packet. It shares the packet ledger and charges the plan,
+both frames and one binary delivery. The reader checks up to 128 failures
+in event order. `PacketRequest::admit_local` and `finish` bind the exchange
+to its scope, snapshot and spend. `resolve_local` requires the exact local
+journal prefix and reuses `resolve_index` to check the expanded findings.
+Journal reads and downstream actions are separate costs. The server
+remains read-only and responsible for link checks and coverage.
+
+`trace-store focus` and `trace_store::focus_local` are recipient operations.
+They resolve a trusted `i2` delivery before selecting by event anchor,
+tool name or explicit command service. `focus.rs` checks every delivered
+match for repeated service names before reporting question coverage.
+The original coverage and spend describe retrieval. The filtered view
+retains citations and cannot establish task success or recovery.
 
 For `Request::Delivery`, the trusted host can supply a journal manifest
 and a cumulative exchange budget. `window/investigate/groups.rs` verifies
@@ -549,8 +570,19 @@ edges with unknown endpoints before traversal.
 
 ### Numeric metadata zone maps
 
-For tables with the modern hidden command column, the existing
-`xyz_info(key TEXT PRIMARY KEY, value ANY)` table also holds
+Add `zone_maps=1` when creating a table to prune chunks during filtered flat KNN.
+
+```sql
+CREATE VIRTUAL TABLE items USING vec0(v float[2], n integer, zone_maps=1);
+```
+
+Upstream v0.1.9 rejects this table option on open, so it cannot write metadata
+without updating the bounds. Omit the option for tables shared with upstream.
+Without the option, the fork scans metadata normally and ignores any existing
+`zonemap_*` entries. No repair is required. To enable pruning on an existing
+dataset, copy its rows into a new table created with the option.
+
+For opted-in tables, `xyz_info(key TEXT PRIMARY KEY, value ANY)` holds
 `zonemap_<metadata-index:02d>_<chunk-id>` entries for INTEGER, FLOAT and BOOLEAN
 metadata in new chunks. Each populated entry is a 16-byte native-format BLOB:
 minimum and maximum as two int64 values, or two doubles for FLOAT. A NULL entry
@@ -571,10 +603,10 @@ bounds use normal filtering. Existing chunks without stats are not backfilled,
 and writes never initialize missing stats from a single row of an existing chunk.
 This pruning applies to the flat chunk scan; index-specific ANN paths are unchanged.
 
-Before writing a database with an older extension that does not maintain zone
-maps, remove its `zonemap_*` entries from each vec0 `_info` table. Otherwise a
-later reader could trust bounds made stale by those writes. Direct shadow-table
-metadata writes likewise bypass maintenance and are unsupported.
+Older fork builds that automatically trust `zonemap_*` entries can still miss
+rows after writes to a legacy table. Upgrade those readers before sharing the
+table across writers. Direct shadow-table metadata writes bypass maintenance
+and are unsupported.
 
 #### `xyz_hnsw_nodesNN`
 

@@ -42,6 +42,16 @@ impl Citation {
     }
 }
 
+// Ordinary documents may use the same field names. Only a citation that names
+// this exact hit marks it as code, and then every other check must pass.
+pub(crate) fn is_code(hit: &Hit) -> bool {
+    hit.source.as_ref().is_some_and(|doc| {
+        doc["code_id"] == hit.id
+            && serde_json::from_value::<Citation>(doc["code_span"].clone())
+                .is_ok_and(|span| span.index == hit.index && span.id == hit.id)
+    })
+}
+
 pub(crate) fn checked(hit: &Hit) -> Result<(Citation, &str), DslError> {
     let doc = hit.source.as_ref().ok_or_else(stale)?;
     let span: Citation = serde_json::from_value(doc["code_span"].clone()).map_err(|_| stale())?;

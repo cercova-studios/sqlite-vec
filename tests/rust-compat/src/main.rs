@@ -74,13 +74,6 @@ fn main() -> Result<()> {
             )?;
             verify(&db)?;
         }
-        "clear-zonemaps" => {
-            let removed = db.execute("DELETE FROM t_info WHERE key GLOB 'zonemap_*'", [])?;
-            assert!(
-                removed > 0,
-                "downgrade fixture must exercise persisted bounds"
-            );
-        }
         "mixed-chunks" => {
             db.execute_batch("BEGIN")?;
             for id in 5..=12 {
