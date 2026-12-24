@@ -1,0 +1,27 @@
+experiments/graphir/native.py
+  s_96c0591bdb7ba2::t_463fa18967d166 23,95-96,99,131-132,139-144,148-149,265,267-270,272,274-276,278-279,282-289,291-292,302-305,308-312,314-317,350,358-359
+  s_96c0591bdb7ba2::t_d00f898651d391 133-134,296,320
+  s_96c0591bdb7ba2::t_493c309c2e1b04 307,313
+experiments/graphir/native_check.py
+  s_96c0591bdb7ba2::t_d00f898651d391 123,128-156,225
+experiments/graphir/README.md
+  s_96c0591bdb7ba2::t_5dddd4dc5471ad 53-56,80-86,90,107
+experiments/graphir/native_grade.py
+  s_96c0591bdb7ba2::t_d00f898651d391 176-178,190-194,210-211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "860a767eb5cff9f7d65560c8752708b1c8c51085",
+  "prompts": {},
+  "sessions": {
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
