@@ -1,0 +1,42 @@
+bindings/ladybug/tests/test_driver.py
+  s_96c0591bdb7ba2::t_7d59fdfd9c2dc3 7,45-67,70-79,86,88-101
+  s_96c0591bdb7ba2::t_6a4eb7bd17e0e9 68-69,80-85,87
+  s_96c0591bdb7ba2::t_9628499be9c55b 102-103
+experiments/graphir/apps194/observe.py
+  s_96c0591bdb7ba2::t_01f8a20934eb62 59-74,77-78,128-129
+  s_96c0591bdb7ba2::t_6a4eb7bd17e0e9 75-76
+bindings/ladybug/python/ladybug/_host_files.py
+  s_96c0591bdb7ba2::t_7d59fdfd9c2dc3 65
+  s_96c0591bdb7ba2::t_15b4098f410bba 1-64,66-114
+ARCHITECTURE.md
+  s_96c0591bdb7ba2::t_d020e025890492 264-267
+bindings/ladybug/python/ladybug/__init__.py
+  s_96c0591bdb7ba2::t_54905833368881 275-277
+  s_96c0591bdb7ba2::t_15b4098f410bba 12,14,18,62,175,178,233-234,289-290
+  s_96c0591bdb7ba2::t_7d59fdfd9c2dc3 176-177
+bindings/ladybug/README.md
+  s_96c0591bdb7ba2::t_d020e025890492 66-90
+experiments/graphir/apps194/README.md
+  s_96c0591bdb7ba2::t_d020e025890492 42-57
+experiments/graphir/apps194/run.py
+  s_96c0591bdb7ba2::t_3994315e766cc3 96,105-113,167-180,204
+  s_96c0591bdb7ba2::t_6a4eb7bd17e0e9 26,45-47,57-68
+  s_96c0591bdb7ba2::t_01f8a20934eb62 25,43-44,48-56,69-70,102-104,185-189,208-209,211-213,215-216,223-224,226,228-229
+  s_96c0591bdb7ba2::t_fb7cda0eb56578 181-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "67e7c842b1ef629c54a2128859c97419415e78be",
+  "prompts": {},
+  "sessions": {
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
