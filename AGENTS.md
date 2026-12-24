@@ -35,6 +35,22 @@ For a small fix, limit the check to the affected area.
 2. Reuse tests and experiment harnesses. Reuse results only when the revision,
    workload and acceptance criteria still apply.
 
+## Use existing LM Studio models only
+
+For all project work, including tests, benchmarks, experiments and replays,
+use only models already downloaded through LM Studio. Before inference,
+verify that the local model matches the required ID, revision, quantization
+and any pinned hashes. Record the model identity in the run receipt.
+
+Use LM Studio’s local endpoint or read its files in place with an offline
+loader. Disable automatic downloads in scripts, libraries and delegated jobs.
+Never fetch or resume model downloads, even through LM Studio. Do not copy
+weights into worktrees, scratch directories or separate caches.
+
+If the required model is missing or cannot be verified, pause the affected
+run, preserve its inputs and report the missing model or mismatch. Do not
+substitute another model or fall back to a remote service.
+
 ## Keep the architecture cohesive
 
 Choose the simplest design that preserves correctness and existing guarantees.
