@@ -1,6 +1,6 @@
 use rmcp::{
-    ErrorData, RoleServer,
-    model::RequestId,
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{Implementation, RequestId, ServerCapabilities, ServerConfig},
     service::{RxJsonRpcMessage, TxJsonRpcMessage},
     transport::{
         Transport,
@@ -114,4 +114,22 @@ async fn forward(mut output: DuplexStream, errors: mpsc::Sender<Reply>) -> io::R
             Err(_) => continue, // rmcp ignores malformed JSON.
         }
     }
+}
+
+pub async fn serve(server: impl ServerHandler) -> Result<(), String> {
+    let (transport, forward) = stdio();
+    let service = server.serve(transport).await.map_err(|e| e.to_string())?;
+    service.waiting().await.map_err(|e| e.to_string())?;
+    if forward.is_finished() {
+        forward
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn server_info(name: &'static str) -> ServerConfig {
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(Implementation::new(name, env!("CARGO_PKG_VERSION")))
 }

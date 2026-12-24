@@ -1,4 +1,4 @@
-use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, model::*, service::RequestContext};
+use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -249,8 +249,7 @@ impl McpServer {
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("vecsearch", env!("CARGO_PKG_VERSION")))
+        crate::frames::server_info("vecsearch")
     }
 
     async fn list_tools(
@@ -433,14 +432,5 @@ pub async fn serve_mcp(engine: Arc<Engine>, allow_writes: bool, graph_read: bool
         engine,
         tools: build_tools(allow_writes, graph_read),
     };
-    let (transport, forward) = crate::frames::stdio();
-    let service = server.serve(transport).await.map_err(|e| e.to_string())?;
-    service.waiting().await.map_err(|e| e.to_string())?;
-    if forward.is_finished() {
-        forward
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    crate::frames::serve(server).await
 }

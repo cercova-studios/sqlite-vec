@@ -3,6 +3,8 @@ mod config;
 mod evidence;
 mod identifier;
 mod ingest;
+#[cfg(feature = "immutable-flat")]
+mod immutable_flat;
 mod http_api;
 mod frames;
 mod graph_read;
@@ -42,6 +44,12 @@ commands:
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
   export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
 
+fn print_usage() {
+    println!("{USAGE}");
+    #[cfg(feature = "immutable-flat")]
+    println!("  immutable_publish AUTHORITY IMAGES JSON|-   Publish verified flat rows as the trusted operator\n  immutable_search AUTHORITY IMAGES JSON|-    Search one approved immutable generation\n  mcp --immutable-flat AUTHORITY IMAGES      Serve only immutable_search");
+}
+
 fn read_arg_or_stdin(arg: Option<String>) -> Result<String, DslError> {
     match arg.as_deref() {
         Some("-") | None => {
@@ -71,7 +79,7 @@ fn parse_global_flags(
     while let Some(peek) = args.peek() {
         match peek.as_str() {
             "-h" | "--help" => {
-                println!("{USAGE}");
+                print_usage();
                 return Ok(None);
             }
             "--data-dir" => {
@@ -662,11 +670,25 @@ async fn run() -> Result<i32, DslError> {
     let data_dir = ambient.resolve_data_dir(flags.data_dir_override);
 
     let Some(cmd) = args.next() else {
-        println!("{USAGE}");
+        print_usage();
         return Ok(2);
     };
 
+    if matches!(cmd.as_str(), "immutable_publish" | "immutable_search") {
+        #[cfg(feature = "immutable-flat")]
+        return Ok(immutable_flat::cli(&cmd, args));
+        #[cfg(not(feature = "immutable-flat"))]
+        return Err(DslError::invalid("immutable flat commands require the opt-in build",
+                                     "build vecsearch with --features immutable-flat"));
+    }
     if cmd == "mcp" {
+        #[cfg(feature = "immutable-flat")]
+        if args.peek().is_some_and(|arg| arg == "--immutable-flat") {
+            args.next();
+            immutable_flat::serve(args).await?;
+            return Ok(0);
+        }
+
         let (allow_writes, graph_read) = mcp_mode(args)?;
         mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes, graph_read)
             .await

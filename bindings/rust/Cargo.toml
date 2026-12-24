@@ -10,7 +10,11 @@ keywords = ["sqlite", "sqlite-extension"]
 license = "MIT OR Apache-2.0"
 include = ["src/**", "build.rs", "sqlite-vec.c", "sqlite-vec.h", "sqlite3.h", "sqlite3ext.h", "LICENSE-*", "README.md"]
 
+[features]
+exact-flat = ["dep:sha2"]
+
 [build-dependencies]
+sha2 = { version = "0.10", optional = true }
 cc = "1.0"
 
 [dev-dependencies]

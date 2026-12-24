@@ -249,6 +249,22 @@ inside the transaction. Only Rust application code can register CSV bytes,
 prepare mutations or commit. The server has no application-session dispatch.
 See [application transactions](docs/graph.md#application-transactions).
 
+### Verified immutable flat retrieval
+
+The optional `immutable-flat` feature enables the native exact-flat route in
+`vecsearch-core/src/immutable_flat.rs` on macOS arm64. Other hosts are refused. A trusted CLI publisher supplies an
+independently approved source digest and canonical row digest. The core builds
+a fresh image or appends verified rows to an unchanged, increasing prefix.
+It syncs the content-addressed image before compare-and-set publication in a
+separate SQLite authority. The expected generation is supplied explicitly.
+
+Readers copy and hash the image, check the SQLite source, static build and
+SQL route, and validate stored rows before exact ranking. A fresh authority
+read after ranking is the validation point. A change refuses the whole answer.
+The opt-in MCP mode opens only the host-selected authority and image location.
+It has one read tool and does not open an ordinary engine index or accept
+publication. See [verified immutable flat retrieval](docs/immutable-flat.md).
+
 ### Indexed code citations
 
 The [code search CLI](docs/code-search.md) imports a committed Git subtree.
