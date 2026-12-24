@@ -172,6 +172,30 @@ enum VectorElementType {
   // clang-format on
 };
 
+static double l2_float_wide(const f32 *a, const f32 *b, size_t dims) {
+  double sum = 0.0;
+  for (size_t i = 0; i < dims; i++) {
+    double diff = (double)a[i] - (double)b[i];
+    sum += diff * diff;
+  }
+  return sqrt(sum);
+}
+
+static f32 l2_float_rank_distance(double distance) {
+  return distance > FLT_MAX ? INFINITY : (f32)distance;
+}
+
+#if defined(SQLITE_VEC_ENABLE_NEON) || defined(SQLITE_VEC_ENABLE_AVX)
+static f32 l2_float_finish(f32 sum, const void *a, const void *b, size_t dims) {
+  // A small sum can have lost precision in the squared differences. A large
+  // sum can overflow even when its root fits in float32. Retry both in double.
+  if (sum >= FLT_MIN * (f32)dims && sum <= FLT_MAX) {
+    return sqrt(sum);
+  }
+  return l2_float_rank_distance(l2_float_wide(a, b, dims));
+}
+#endif
+
 #ifdef SQLITE_VEC_ENABLE_AVX
 #include <immintrin.h>
 #define PORTABLE_ALIGN32 __attribute__((aligned(32)))
@@ -207,8 +231,9 @@ static f32 l2_sqr_float_avx(const void *pVect1v, const void *pVect2v,
   }
 
   _mm256_store_ps(TmpRes, sum);
-  return sqrt(TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3] + TmpRes[4] +
-              TmpRes[5] + TmpRes[6] + TmpRes[7]);
+  f32 sum_scalar = TmpRes[0] + TmpRes[1] + TmpRes[2] + TmpRes[3] +
+                   TmpRes[4] + TmpRes[5] + TmpRes[6] + TmpRes[7];
+  return l2_float_finish(sum_scalar, pVect1v, pVect2v, qty);
 }
 #endif
 
@@ -273,7 +298,7 @@ static f32 l2_sqr_float_neon(const void *pVect1v, const void *pVect2v,
     pVect2++;
   }
 
-  return sqrt(sum_scalar);
+  return l2_float_finish(sum_scalar, pVect1v, pVect2v, qty);
 }
 
 #ifdef SQLITE_VEC_TEST
@@ -321,6 +346,9 @@ static f32 l2_sqr_float_neon_cutoff(const void *pVect1v, const void *pVect2v,
       f32 partial =
           vaddvq_f32(vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3)));
       if (partial > cutoff_sqr) {
+        if (!isfinite(partial)) {
+          return l2_float_rank_distance(l2_float_wide(pVect1v, pVect2v, qty));
+        }
         *pSkipped = 1;
 #ifdef SQLITE_VEC_TEST
         g_l2_cutoff_vectors_skipped++;
@@ -337,7 +365,7 @@ static f32 l2_sqr_float_neon_cutoff(const void *pVect1v, const void *pVect2v,
     f32 diff = pVect1[i] - pVect2[i];
     sum_scalar += diff * diff;
   }
-  return sqrt(sum_scalar);
+  return l2_float_finish(sum_scalar, pVect1v, pVect2v, qty);
 }
 
 // Sums are kept in double, as distance_cosine_float() keeps them: each
@@ -568,22 +596,6 @@ static double l1_f32_neon(const void *pVect1v, const void *pVect2v,
 }
 #endif
 
-static f32 l2_sqr_float(const void *pVect1v, const void *pVect2v,
-                        const void *qty_ptr) {
-  f32 *pVect1 = (f32 *)pVect1v;
-  f32 *pVect2 = (f32 *)pVect2v;
-  size_t qty = *((size_t *)qty_ptr);
-
-  f32 res = 0;
-  for (size_t i = 0; i < qty; i++) {
-    f32 t = *pVect1 - *pVect2;
-    pVect1++;
-    pVect2++;
-    res += t * t;
-  }
-  return sqrt(res);
-}
-
 static f32 l2_sqr_int8(const void *pA, const void *pB, const void *pD) {
   i8 *a = (i8 *)pA;
   i8 *b = (i8 *)pB;
@@ -610,7 +622,7 @@ static f32 distance_l2_sqr_float(const void *a, const void *b, const void *d) {
     return l2_sqr_float_avx(a, b, d);
   }
 #endif
-  return l2_sqr_float(a, b, d);
+  return l2_float_rank_distance(l2_float_wide(a, b, *(const size_t *)d));
 }
 
 static f32 distance_l2_sqr_int8(const void *a, const void *b, const void *d) {
@@ -1801,9 +1813,18 @@ static void vec_distance_cosine(sqlite3_context *context, int argc,
 
 static void vec_distance_l2(sqlite3_context *context, int argc,
                             sqlite3_value **argv) {
-  vec_distance_float_or_int8(
-      context, argc, argv, distance_l2_sqr_float, distance_l2_sqr_int8,
-      "Cannot calculate L2 distance between two bitvectors.");
+  VecMatchedPair p;
+  if (vec_match_pair_or_error(context, argc, argv, &p) != SQLITE_OK) {
+    return;
+  }
+  if (p.elementType == SQLITE_VEC_ELEMENT_TYPE_FLOAT32) {
+    sqlite3_result_double(context, l2_float_wide(p.a, p.b, p.dimensions));
+  } else if (p.elementType == SQLITE_VEC_ELEMENT_TYPE_INT8) {
+    sqlite3_result_double(context, distance_l2_sqr_int8(p.a, p.b, &p.dimensions));
+  } else {
+    sqlite3_result_error(context, "Cannot calculate L2 distance between two bitvectors.", -1);
+  }
+  vec_matched_pair_free(&p);
 }
 
 static void vec_distance_l1(sqlite3_context *context, int argc,

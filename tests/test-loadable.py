@@ -619,6 +619,16 @@ def test_vec_distance_l2():
           [127, -128, 127, -128, 127, -128, 127, -128], dtype=np.int8)
 
 
+@pytest.mark.parametrize("width", [2, 32])
+@pytest.mark.parametrize("a, b", [(1e-25, 0), (1e20, 0), (3e38, -3e38)])
+def test_vec_distance_l2_extreme_magnitudes(width, a, b):
+    left = _f32([a] + [0] * (width - 1))
+    right = _f32([b] + [0] * (width - 1))
+    expected = abs(struct.unpack_from("f", left)[0] - struct.unpack_from("f", right)[0])
+    actual = db.execute("select vec_distance_l2(?, ?)", (left, right)).fetchone()[0]
+    assert isclose(actual, expected, rel_tol=1e-6, abs_tol=0)
+
+
 def test_vec_length():
     def test_f32():
         vec_length = lambda *args: db.execute("select vec_length(?)", args).fetchone()[

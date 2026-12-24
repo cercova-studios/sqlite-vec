@@ -732,6 +732,23 @@ is retained. No new cache, rowid mapping or persisted state is introduced.
 savepoints and rollback continue through the existing SQLite transaction path.
 BLOB length checks and read failures retain the whole-chunk error path.
 
+### Dense vector distances
+
+For finite float32 vectors, `vec_distance_l2` subtracts, squares, and sums
+in float64 and returns a SQLite REAL. Full-precision `vec0` and
+`vec_knn_batch` ranking use float32 distances. The SIMD kernels keep their
+ordinary float32 path and recompute in float64 when the squared sum is too
+small or too large for reliable float32 arithmetic. A distance greater than
+the maximum float32 value ranks as positive infinity on those paths.
+
+Cosine distance is undefined if either vector has zero norm. The scalar
+function returns SQL `NULL`. Flat `vec0` and `vec_knn_batch` rank undefined
+distances after all numeric distances. An undefined distance cannot satisfy
+a numeric distance bound. For nonzero finite float32 vectors, cosine and
+normalization use float64 accumulation when the float32 norm would underflow
+or overflow. Approximate index candidate selection has its own precision and
+recall limits.
+
 ### Adaptive exact flat retrieval
 
 Build on macOS arm64 with SQLite 3.38 or later using

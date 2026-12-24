@@ -308,15 +308,20 @@ static int batchBestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *info) {
   return SQLITE_OK;
 }
 
+static int batch_candidate_before(f32 a, i64 a_id, f32 b, i64 b_id) {
+  // Undefined cosine distances are SQL NULL and rank after every number.
+  if (isnan(a)) return isnan(b) && a_id < b_id;
+  return isnan(b) || a < b || (a == b && a_id < b_id);
+}
+
 static void batch_topk_insert(i64 *rowids, f32 *dists, i64 *used, i64 k,
                               i64 rowid, f32 d) {
   i64 n = *used;
-  if (n == k && (d > dists[n - 1] || (d == dists[n - 1] && rowid >= rowids[n - 1]))) {
+  if (n == k && !batch_candidate_before(d, rowid, dists[n - 1], rowids[n - 1])) {
     return;
   }
   i64 pos = n < k ? (*used)++ : n - 1;
-  while (pos > 0 &&
-         (dists[pos - 1] > d || (dists[pos - 1] == d && rowids[pos - 1] > rowid))) {
+  while (pos > 0 && batch_candidate_before(d, rowid, dists[pos - 1], rowids[pos - 1])) {
     rowids[pos] = rowids[pos - 1];
     dists[pos] = dists[pos - 1];
     pos--;
