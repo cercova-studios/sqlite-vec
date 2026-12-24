@@ -1,0 +1,86 @@
+engine/crates/vecsearch-core/src/graph/application/output.rs
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 22-24
+bindings/ladybug/tests/test_driver.py
+  s_96c0591bdb7ba2::t_42220c9532e798 4,44-65
+  s_96c0591bdb7ba2::t_76c6143ae7db43 66-67
+bindings/ladybug/README.md
+  s_96c0591bdb7ba2::t_2acabd84bd1577 43-45
+tools/ladybug/tests/inject.py
+  s_96c0591bdb7ba2::t_119e909c2ddc17 3-67
+  s_96c0591bdb7ba2::t_8c41669a43faf6 1-2,68-72
+tools/ladybug/tests/test_conversion.py
+  s_96c0591bdb7ba2::t_119e909c2ddc17 168-170
+  s_96c0591bdb7ba2::t_5753e9e58f5f8c 1-167,171-199
+tools/ladybug/load_target.py
+  s_96c0591bdb7ba2::t_2fb0c3501ff59a 152,162,179,199-247
+  s_96c0591bdb7ba2::t_8dc9af61d55b69 149-151
+  s_96c0591bdb7ba2::t_5a766c37221ec4 153-155,159-161
+  s_96c0591bdb7ba2::t_f109263c8f3088 163-165,176-178
+  s_96c0591bdb7ba2::t_323c6ad77eb96e 180-182,196-198
+  s_96c0591bdb7ba2::t_5729c6d9020925 248-250
+  s_1054cbf1a232cf::t_616b25a279845a 1-148,156-158,166-175,183-195,251-252
+engine/crates/vecsearch-core/src/graph/application/store.rs
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 51-53,75-78,112-114
+  s_96c0591bdb7ba2::t_dc64a882a6bb7c 59-64,66-74,140-151,154-155,206-207
+ARCHITECTURE.md
+  s_96c0591bdb7ba2::t_2acabd84bd1577 266-271
+bindings/ladybug/python/ladybug/__init__.py
+  s_96c0591bdb7ba2::t_70eaf797a766c0 4,18-30,37,219-225,278-281
+engine/crates/vecsearch-core/src/graph/compiler/properties.rs
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 20-22
+docs/graph.md
+  s_96c0591bdb7ba2::t_2acabd84bd1577 240-242,247-251
+  s_99e223ed516d15::t_1fe5f7a28d6453 252
+engine/crates/vecsearch-core/src/graph/compiler/bind.rs
+  s_96c0591bdb7ba2::t_dc64a882a6bb7c 15-29,166
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 232
+engine/crates/vecsearch-core/src/graph/application/parse.rs
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 169-174
+engine/crates/vecsearch-core/src/graph/compiler.rs
+  s_96c0591bdb7ba2::t_d4e6672e0358ec 102-104,142-146
+tools/ladybug/tests/fixture.py
+  s_96c0591bdb7ba2::t_2fb0c3501ff59a 11-30
+  s_96c0591bdb7ba2::t_1b00803c88d65c 8-10
+  s_96c0591bdb7ba2::t_91cd015d8b8e1b 31-33
+  s_1054cbf1a232cf::t_98998b16e9f867 1-7,34-62
+tools/ladybug/README.md
+  s_96c0591bdb7ba2::t_fa31ce9d99a626 1-86
+tools/ladybug/convert.py
+  s_96c0591bdb7ba2::t_87e42f17579a2b 1-192
+tools/ladybug/exchange.py
+  s_96c0591bdb7ba2::t_598aee458ebb26 1-59
+tools/ladybug/read_source.py
+  s_96c0591bdb7ba2::t_9c33a4122020d6 1-126
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a893048ed466be6091dbe1d498e579bebf4494ef",
+  "prompts": {},
+  "sessions": {
+    "s_1054cbf1a232cf": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a93f-41c4-7e63-8617-0f5b2e8347f4",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_99e223ed516d15": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2805b-cc12-70d1-9f4c-6c6ab55a58f8",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
