@@ -15,6 +15,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import sqlite_vec
+from sqlite_vec.immutable_flat import ImmutableFlat
 
 assert Path(sqlite_vec.__file__).is_relative_to(Path(sys.prefix))
 with sqlite3.connect(":memory:") as db:
@@ -49,6 +50,7 @@ class PythonPackaging(unittest.TestCase):
                 "LICENSE-APACHE",
                 "bindings/python/__init__.py",
                 "bindings/python/extra_init.py",
+                "bindings/python/immutable_flat.py",
                 "bindings/python/README.md",
                 "bindings/rust/sqlite-vec.c",
                 "bindings/rust/sqlite-vec.h",

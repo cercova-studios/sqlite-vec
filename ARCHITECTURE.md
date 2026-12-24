@@ -707,6 +707,25 @@ separated from the cutoff by a conservative margin. Other candidates use
 integer arithmetic in units of 2^-298. Unsupported floating-point modes
 disable pruning. No persisted index or migration is required.
 
+### Verified immutable flat reuse from Python
+
+`sqlite_vec.immutable_flat` uses an explicit exact-flat loadable extension.
+The publisher receives a generation with a source digest and a canonical-row
+digest from an independently administered authority. It verifies ordered
+signed rowids and finite float32 payloads. It can build a new image or append
+to an unchanged prefix of the last approved image. The publisher syncs the
+content-addressed image before advancing the separate SQLite authority by
+compare-and-set. Application code provisions separate authority and image
+storage and grants readers read access.
+
+The caller supplies the expected scope, serial, cutoff, source, model and row
+digest. A reader copies bounded image bytes, verifies the digest and runtime,
+deserializes the same bytes and checks the logical rows. It runs the fixed
+`exact_k` route with an optional rowid mask. A fresh authority read after
+ranking is the validation point. A changed authority or an unavailable image
+refuses the entire response. No core schema, live writer or approximate route
+is involved. See [the Python binding guide](bindings/python/README.md#verified-immutable-flat-reuse).
+
 ### IVF cell write batching
 
 The experimental IVF build stores up to 64 vectors per packed cell in

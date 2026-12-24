@@ -42,6 +42,68 @@ by a pool or asynchronous wrapper. The caller controls loading permissions and
 transactions. The package uses the application's SQLite runtime and adds no
 runtime Python dependencies.
 
+## Verified immutable flat reuse
+
+Use this opt-in API on a little-endian POSIX host with Python 3.11+, SQLite 3.38+
+with serialization and extension loading, and a trusted exact-flat extension.
+Build the extension from this fork with
+
+```sh
+CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just prefix=exact loadable
+```
+
+Pass the platform's built library path explicitly. The regular wheel's bundled
+library does not enable this route.
+
+```python
+from hashlib import sha256
+from pathlib import Path
+from sqlite_vec import serialize_float32
+from sqlite_vec.immutable_flat import Generation, ImmutableFlat, canonical_rows_sha256
+
+# The application provisions existing directories with separate ownership.
+authority = Path("/srv/generation-authority/catalog.db")
+images = Path("/srv/vector-images")
+index = ImmutableFlat(authority, images, "/opt/sqlite-vec/vec0.dylib")
+
+# Verify observation coverage and row content independently before issuing a
+# generation. These local literals illustrate the independently verified input.
+canonical = [(1, serialize_float32([0.0])), (2, serialize_float32([1.0]))]
+generation = Generation(
+    scope="observations", serial=1, cutoff=20260101,
+    source_sha256=sha256(b"example-verified-inventory").hexdigest(),
+    model="observation-f32-v1", dimension=1,
+    rows_sha256=canonical_rows_sha256(canonical, 1),
+)
+
+# The authority operator runs publication. Querying processes use read access.
+index.publish(generation, canonical)
+print(index.search(generation, serialize_float32([0.2]), k=1))
+```
+
+Appends use `publish(next_generation, rows, previous=generation, reuse=True)`.
+Supply the full ordered canonical rows for the next generation. Rebuild with
+`reuse=False` for revised history. The expected prior generation protects
+concurrent publishers. A restart can retry a publication that left only an
+unreferenced image. If a failure happened after the authority committed,
+confirm the requested generation through a read before retrying. The reader
+raises `AdmissionError` when it cannot verify the current generation. An empty
+list is a successful query with no matches.
+
+Only the independent publisher should control the authority, the images and
+the inputs used to approve a generation. Keep authority backups outside the
+image restore set. Distribute the expected generation through a trusted channel.
+The API checks digests, generation order and exact identity. The application
+owns provenance, authentication and its filesystem permissions. Rolling back
+both the authority and the caller's expectation can reauthorize an older image.
+
+Images are limited to 64 MiB, dimensions and `k` to 4096, and explicit rowid
+masks to 100,000 entries. The route validates and copies the image per query.
+Provision resources accordingly. Keep the extension and SQLite runtime pinned
+for a generation. To change either, publish a verified full rebuild. This API
+uses local POSIX filesystem and SQLite commit behavior. The caller controls
+image retention.
+
 ## Declare an application dependency
 
 For sibling checkouts such as `obsidian-agent` and `sqlite-vec`, run this from the
