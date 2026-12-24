@@ -3,6 +3,8 @@ pub mod fuzzy;
 pub mod graph;
 #[cfg(feature = "grpc")]
 pub mod grpc;
+#[cfg(feature = "immutable-flat")]
+pub mod immutable_flat;
 pub mod models;
 pub mod router;
 pub mod shard;

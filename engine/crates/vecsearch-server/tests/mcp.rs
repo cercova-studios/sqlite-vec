@@ -911,3 +911,89 @@ fn broken_stored_graphs_do_not_blame_the_request() {
         assert!(error["error"].get("action").is_none());
     }
 }
+
+#[cfg(feature = "immutable-flat")]
+#[test]
+fn immutable_mode_limits_tools_and_refuses_wrong_generation() {
+    use vecsearch_core::immutable_flat::{Generation, Row, Store, canonical_rows_sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let authority = dir.path().join("authority.db");
+    let images = dir.path().join("images");
+    std::fs::create_dir(&images).unwrap();
+    let rows = vec![Row {
+        rowid: -1,
+        vector: vec![3.0],
+    }];
+    let generation = Generation {
+        scope: "mcp-test".into(),
+        serial: 1,
+        cutoff: 1,
+        source_sha256: "a".repeat(64),
+        model: "f32".into(),
+        dimension: 1,
+        rows_sha256: canonical_rows_sha256(&rows, 1).unwrap(),
+    };
+    Store::new(&authority, &images)
+        .unwrap()
+        .publish(generation.clone(), &rows, None, false)
+        .unwrap();
+
+    session(&[], |rpc| {
+        let response = rpc(
+            "tools/call",
+            json!({"name":"immutable_search","arguments":{"generation":generation,"vector":[3]}}),
+        );
+        assert_eq!(response["error"]["code"], -32602);
+    });
+    with_data(
+        &dir.path().join("unused-engine-directory"),
+        &[
+            "--immutable-flat",
+            authority.to_str().unwrap(),
+            images.to_str().unwrap(),
+        ],
+        |rpc| {
+            let response = rpc("tools/list", json!({}));
+            let tools = response["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["name"], "immutable_search");
+            assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+            for name in ["search", "bulk", "immutable_publish"] {
+                let response = rpc("tools/call", json!({"name":name,"arguments":{}}));
+                assert_eq!(response["error"]["code"], -32602);
+            }
+            let response = rpc(
+                "tools/call",
+                json!({"name":"immutable_search","arguments":{
+                    "generation":generation,"vector":[3],"authority":"override.db"
+                }}),
+            );
+            assert_eq!(response["error"]["code"], -32602);
+            let response = rpc(
+                "tools/call",
+                json!({"name":"immutable_search","arguments":{
+                    "generation":generation,"vector":[3],"rowids":[-1]
+                }}),
+            );
+            assert_eq!(
+                response["result"]["structuredContent"]["hits"][0]["rowid"],
+                -1
+            );
+            let mut stale = generation.clone();
+            stale.serial = 2;
+            let response = rpc(
+                "tools/call",
+                json!({"name":"immutable_search","arguments":{
+                    "generation":stale,"vector":[3]
+                }}),
+            );
+            assert_eq!(response["result"]["isError"], true);
+            assert_eq!(
+                response["result"]["structuredContent"]["error"]["code"],
+                "generation_refused"
+            );
+        },
+    );
+    assert!(!dir.path().join("unused-engine-directory").exists());
+}
