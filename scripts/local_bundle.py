@@ -102,12 +102,12 @@ def build(output, profile):
             SOURCE=revision, DATE=capture(['git', 'show', '-s', '--format=%cI', revision]),
         )
         (source / 'sqlite-vec.h').write_text(header)
-        adapter = source / 'examples/search-lab'
+        adapter = source / 'engine'
         env['CARGO_TARGET_DIR'] = str(work / 'cargo-target')
         commands = [
             ['just', 'all', 'amalgamation'],
             ['cargo', 'build', '--offline', '--locked', '--release', '--bin',
-             'sqlite-vec-search-lab', '--manifest-path', str(adapter / 'Cargo.toml')],
+             'vecsearch', '-p', 'vecsearch-server', '--manifest-path', str(adapter / 'Cargo.toml')],
         ]
         with (output / 'build.log').open('w') as log:
             for command in commands:
@@ -136,12 +136,18 @@ def build(output, profile):
         inputs = [source / 'justfile', source / 'scripts/build_native.py', source / 'VERSION', source / 'sqlite-vec.h.tmpl',
                   source / 'scripts/amalgamate.py', source / 'examples/sqlite3-cli/core_init.c']
         inputs += list(source.glob('sqlite-vec*.c')) + list((source / 'vendor').iterdir())
-        inputs += [adapter / 'Cargo.toml', adapter / 'Cargo.lock'] + list((adapter / 'src').rglob('*.rs'))
+        inputs += [adapter / 'Cargo.toml', adapter / 'Cargo.lock']
+        inputs += list(adapter.glob('crates/*/Cargo.toml')) + list(adapter.glob('crates/*/build.rs'))
+        inputs += list(adapter.glob('crates/*/src/**/*.rs'))
+        binding = source / 'bindings/rust'
+        inputs += [binding / name for name in ('Cargo.toml', 'build.rs', 'sqlite-vec.c', 'sqlite-vec.h',
+                                               'sqlite3.h', 'sqlite3ext.h')]
+        inputs += list((binding / 'src').rglob('*.rs'))
         input_hashes = {str(p.relative_to(source)): digest(p) for p in sorted(inputs)}
         suffix = 'dylib' if sys.platform == 'darwin' else 'so'
         copies = {
             'bin/sqlite3': dist / 'sqlite3',
-            'bin/sqlite-vec-search-lab': work / 'cargo-target/release/sqlite-vec-search-lab',
+            'bin/vecsearch': work / 'cargo-target/release/vecsearch',
             f'lib/vec0.{suffix}': dist / f'vec0.{suffix}',
             'lib/libsqlite_vec0.a': dist / 'libsqlite_vec0.a',
             'include/sqlite-vec.h': source / 'sqlite-vec.h',
@@ -153,8 +159,8 @@ def build(output, profile):
             'LICENSE-APACHE': source / 'LICENSE-APACHE',
             'tools/local_bundle.py': Path(__file__).resolve(),
             'README.md': REPO / 'docs/local-bundle.md',
-            'docs/search-adapter.md': adapter / 'README.md',
-            'docs/graph-semantics.md': adapter / 'graph-semantics.md',
+            'docs/code-search.md': source / 'docs/code-search.md',
+            'docs/graph.md': source / 'docs/graph.md',
             'examples/app.py': REPO / 'examples/bundle-consumer/app.py',
         }
         for name, original in copies.items():

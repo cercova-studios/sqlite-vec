@@ -15,6 +15,7 @@ use rusqlite::{
     types::Value as SqlValue,
 };
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -64,6 +65,9 @@ struct DenseFieldMeta {
 struct QueryContext<'a> {
     live_docs: usize,
     scan_rows: Option<&'a QueryScanRows>,
+    // Set when a text match had more rows than its cap, so the total is a
+    // lower bound.
+    capped: &'a Cell<bool>,
 }
 
 struct ShardSchema {
@@ -190,7 +194,7 @@ pub struct LocalShard {
     lexicon: Mutex<FuzzyLexicon>,
 }
 
-fn register_sqlite_vec(conn: &Connection) -> Result<(), DslError> {
+pub(crate) fn register_sqlite_vec(conn: &Connection) -> Result<(), DslError> {
     let rc = unsafe {
         sqlite_vec::sqlite3_vec_init(conn.handle().cast(), std::ptr::null_mut(), std::ptr::null())
     };
@@ -1427,7 +1431,7 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap, context.capped)?;
                 let eval = out.len() as u64;
                 let mode = if mq.fuzziness().is_some() {
                     "fts5_symspell_bm25"
@@ -1446,7 +1450,7 @@ impl LocalShard {
                 if fts_expr.is_empty() {
                     return Ok((Vec::new(), "fts5_bm25".to_string(), false, 0));
                 }
-                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap)?;
+                let out = self.run_fts(conn, &fts_expr, candidate_filter, cap, context.capped)?;
                 let eval = out.len() as u64;
                 Ok((out, "fts5_multi_match".to_string(), false, eval))
             }
@@ -1587,6 +1591,8 @@ impl LocalShard {
 
                 if !b.must.is_empty() && !b.should.is_empty() {
                     let filter_keys: HashSet<i64> = scores.keys().copied().collect();
+                    // These clauses add to scores, never to the matching set.
+                    let capped = context.capped.get();
                     for sh in &b.should {
                         let (rows, _, a, ev) =
                             self.eval_query(conn, sh, Some(&filter_keys), cap, context)?;
@@ -1598,6 +1604,7 @@ impl LocalShard {
                             }
                         }
                     }
+                    context.capped.set(capped);
                 }
 
                 let mut out: Vec<(i64, f64)> = scores.into_iter().collect();
@@ -1627,7 +1634,17 @@ impl LocalShard {
         fts_expr: &str,
         candidate_filter: Option<&HashSet<i64>>,
         cap: usize,
+        capped: &Cell<bool>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
+        // Probe one extra row to distinguish an exact count from a lower bound.
+        let probe = cap as i64 + 1;
+        let trim = |mut rows: Vec<(i64, f64)>| {
+            if rows.len() > cap {
+                rows.truncate(cap);
+                capped.set(true);
+            }
+            rows
+        };
         if let Some(filter) = candidate_filter {
             if filter.is_empty() {
                 return Ok(Vec::new());
@@ -1646,22 +1663,27 @@ impl LocalShard {
                 )
                 .map_err(map_sqlite_err)?;
             let rows = stmt
-                .query_map(params![fts_expr, json_ids, cap as i64], |r| {
+                .query_map(params![fts_expr, json_ids, probe], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
                 })
                 .map_err(map_sqlite_err)?;
-            return rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err);
+            return rows
+                .collect::<Result<_, _>>()
+                .map(trim)
+                .map_err(map_sqlite_err);
         }
 
         let mut stmt = conn
             .prepare("SELECT rowid, -bm25(_fts) AS score FROM _fts WHERE _fts MATCH ?1 ORDER BY bm25(_fts), rowid LIMIT ?2")
             .map_err(map_sqlite_err)?;
         let rows = stmt
-            .query_map(params![fts_expr, cap as i64], |r| {
+            .query_map(params![fts_expr, probe], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?.max(0.0001)))
             })
             .map_err(map_sqlite_err)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite_err)
+        rows.collect::<Result<_, _>>()
+            .map(trim)
+            .map_err(map_sqlite_err)
     }
 
     fn eval_term_indexed(
@@ -2596,7 +2618,7 @@ impl ShardTransport for LocalShard {
             };
             prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
         }
-        self.commit_prepared(prepared, request_id, dry_run)
+        self.commit_prepared(prepared, request_id, dry_run, None)
     }
 
     fn bulk_binary(
@@ -2650,7 +2672,7 @@ impl ShardTransport for LocalShard {
             };
             prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
         }
-        self.commit_prepared(prepared, request_id, dry_run)
+        self.commit_prepared(prepared, request_id, dry_run, None)
     }
 
     fn search(
@@ -2672,11 +2694,70 @@ impl ShardTransport for LocalShard {
 }
 
 impl LocalShard {
+    pub(crate) fn visit_sources(
+        &self,
+        mut visitor: impl FnMut(String, String) -> Result<(), DslError>,
+    ) -> Result<(), DslError> {
+        let conn = self.reader.lock().expect("reader lock");
+        let mut stmt = conn
+            .prepare("SELECT doc_id, json(_source) FROM _docs WHERE deleted=0")
+            .map_err(map_sqlite_err)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(map_sqlite_err)?;
+        for row in rows {
+            let (id, source) = row.map_err(map_sqlite_err)?;
+            visitor(id, source)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn replace_documents(
+        &self,
+        expected: &CreateIndexRequest,
+        documents: &BTreeMap<String, Value>,
+    ) -> Result<BulkResponse, DslError> {
+        if documents.is_empty() || self.schema.settings != expected.settings
+            || self.schema.mappings != expected.mappings
+            || expected.settings.storage != vecsearch_dsl::StorageMode::Sqlite
+        {
+            return Err(DslError::invalid(
+                "replacement requires a nonempty snapshot and matching SQLite index",
+                "choose a new index and verify the input",
+            ));
+        }
+        let mut prepared = Vec::with_capacity(documents.len());
+        for (id, source) in documents {
+            prepared.push((BulkAction::Index, id.as_str(), Some(source), self.prepare_doc(source)?));
+        }
+        self.commit_prepared(prepared, None, false, Some(documents))
+    }
+
+    fn removed_ids(
+        tx: &Connection,
+        replacement: Option<&BTreeMap<String, Value>>,
+    ) -> Result<Vec<String>, DslError> {
+        let mut removed = Vec::new();
+        let Some(documents) = replacement else { return Ok(removed) };
+        let mut stmt = tx
+            .prepare("SELECT doc_id FROM _docs WHERE deleted=0")
+            .map_err(map_sqlite_err)?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(map_sqlite_err)?;
+        for id in ids {
+            let id = id.map_err(map_sqlite_err)?;
+            if !documents.contains_key(&id) {
+                removed.push(id);
+            }
+        }
+        Ok(removed)
+    }
+
     fn commit_prepared(
         &self,
         prepared: Vec<(BulkAction, &str, Option<&Value>, Vec<(String, Option<String>, Vec<u8>)>)>,
         request_id: Option<&str>,
         dry_run: bool,
+        replacement: Option<&BTreeMap<String, Value>>,
     ) -> Result<BulkResponse, DslError> {
         let start = Instant::now();
         let mut conn = self.writer.lock().expect("writer lock");
@@ -2727,7 +2808,11 @@ impl LocalShard {
                 None
             };
 
-            for (action, doc_id, source, vectors) in prepared {
+            // Compute removals under the same writer lock, transaction and undo
+            // session as the upserts. Reuse the ordinary derived-index cleanup.
+            let removed = Self::removed_ids(&tx, replacement)?;
+            let deletes = removed.iter().map(|id| (BulkAction::Delete, id.as_str(), None, Vec::new()));
+            for (action, doc_id, source, vectors) in prepared.into_iter().chain(deletes) {
                 let existing: Option<(i64, i64)> = tx
                     .query_row(
                         "SELECT rowid, deleted FROM _docs WHERE doc_id=?1",
@@ -3011,6 +3096,8 @@ impl LocalShard {
                     .map_err(map_sqlite_err)?;
                 let rerank_window = req.rescore.as_ref().map(|r| r.window_size).unwrap_or(0);
                 let fetch_limit = (req.from + req.size).max(rerank_window).max(100);
+                let capped = Cell::new(false);
+                let lexical = matches!(effective_query, Query::Match(_) | Query::MultiMatch(_));
                 let (mut scored, mode, approximate, candidates_evaluated) = self.eval_query(
                     &tx,
                     &effective_query,
@@ -3019,10 +3106,16 @@ impl LocalShard {
                     QueryContext {
                         live_docs,
                         scan_rows,
+                        capped: &capped,
                     },
                 )?;
 
-                let total_matches = scored.len() as u64;
+                let capped = capped.get();
+                let total_matches = TotalHits {
+                    // A capped plain text match has at least one more row.
+                    value: (scored.len() + usize::from(lexical && capped)) as u64,
+                    relation: if capped { "gte" } else { "eq" }.into(),
+                };
                 let matched_rowids: Vec<i64> = scored.iter().map(|(r, _)| *r).collect();
                 let all_live = is_match_all && matched_rowids.len() == live_docs;
                 let aggregations =
@@ -3207,10 +3300,7 @@ impl LocalShard {
                 failed: 0,
             },
             hits: HitsMeta {
-                total: TotalHits {
-                    value: total_matches,
-                    relation: "eq".to_string(),
-                },
+                total: total_matches,
                 max_score,
                 hits: final_hits,
             },

@@ -16,7 +16,7 @@ python3 /tmp/my-project/.sqlite-vec/tools/local_bundle.py verify /tmp/my-project
 Build prerequisites are Python 3.12+, Git, just, a C compiler, Rust/Cargo and the
 repository's `vendor/{sqlite3.c,sqlite3.h,sqlite3ext.h,shell.c}` files. Cargo builds
 offline with the adapter's committed lockfile. Populate its dependency cache once
-with `cargo fetch --locked --manifest-path examples/search-lab/Cargo.toml` if needed.
+with `cargo fetch --locked --manifest-path engine/Cargo.toml` if needed.
 Running the installed CLI/MCP binaries does not require Python, Cargo or the checkout.
 
 The builder compiles committed HEAD in a fresh temporary tree; uncommitted source
@@ -31,11 +31,9 @@ IVF; choose a different output directory for each profile. Every build uses fres
 native and Cargo target directories, so profiles cannot reuse stale artifacts.
 
 On macOS arm64, `--profile exact-flat` adds adaptive exact L2 retrieval to
-the default profile. Check `features.exact_flat` in the manifest. Set
-`"exact_flat": true` in the top-level search adapter config to opt in.
-Ordinary MATCH and default adapter requests retain their existing behavior.
-Use a new output directory and the default profile to roll back after removing
-the setting.
+the default profile. Check `features.exact_flat` in the manifest.
+These profiles affect native artifacts. The engine uses its own statically
+linked Rust binding and SQLite build.
 
 Build flags are controlled by the builder. Native SIMD flags target the build host;
 use the bundle on a compatible OS/architecture/CPU. Cross-compilation is not supported.
@@ -93,27 +91,30 @@ The examples are initial setup, not migrations or an idempotent ingestion API.
 Choose fresh database/backup names; `.backup` and `.restore` can replace existing
 destination data. For existing project data, review the intended destination first.
 
-## Configure the read-only search adapter
+## Use vecsearch
 
-The installed adapter preserves its existing CLI and stdio MCP contracts:
+The bundle ships `bin/vecsearch`. Keep engine indexes outside the installation.
+Start with an empty data directory and a trusted local Git repository.
 
 ```sh
-/tmp/my-project/.sqlite-vec/bin/sqlite-vec-search-lab --config /tmp/my-project/config.json cli
-/tmp/my-project/.sqlite-vec/bin/sqlite-vec-search-lab --config /tmp/my-project/config.json mcp
+vec=/tmp/my-project/.sqlite-vec/bin/vecsearch
+data=/tmp/my-project/search-data
+"$vec" --data-dir "$data" ingest-code code /path/to/repo/src
+"$vec" --data-dir "$data" identifier code main
+"$vec" --data-dir "$data" mcp
 ```
 
-Set the trusted config's `extension` to `.sqlite-vec/lib/vec0.dylib` on macOS or
-`.sqlite-vec/lib/vec0.so` on Linux. Paths resolve against the config directory.
-Keep the config and databases outside the bundle so the bundle can be replaced
-independently. Use the corpus schema and requests in `docs/search-adapter.md`
-inside this bundle. The adapter remains read-only; the bundled SQLite CLI is the
-explicit write interface. No generic agent write tools or versioned history are added.
+MCP exposes read tools by default. Only use `mcp --allow-writes` with
+trusted clients. CLI import and bulk commands write directly. Use separate
+data directories for clients with different access rights.
 
-The native CLI uses the supplied vendor SQLite; the adapter uses rusqlite's bundled
-SQLite. Both versions are recorded separately. Never share raw connection handles
-between those runtimes. Other hosts must support SQLite 3.41+ for graph witnesses;
-Apple's system SQLite also disables dynamic loading, so use the bundled CLI/adapter
-or static per-connection Rust registration on that host.
+To migrate, reindex committed files or export a scoped graph into a new
+index. Existing SQLite corpus files and adapter configs cannot be opened
+as engine indexes. Keep the old installation and data for rollback. See
+`docs/code-search.md` and `docs/graph.md` in the bundle for examples.
+
+The SQLite CLI uses vendor SQLite. The engine uses rusqlite's bundled SQLite.
+The manifest records both versions. Never share connection handles between them.
 
 ## C consumers and rollback
 

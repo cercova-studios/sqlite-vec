@@ -21,7 +21,11 @@ hyper-util = { workspace = true }
 rmcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 tokio = { workspace = true }
+tree-sitter = "0.25.10"
+tree-sitter-python = "0.25.0"
+unicode-ident = "1"
 vecsearch-core = { path = "../vecsearch-core" }
 vecsearch-dsl = { path = "../vecsearch-dsl" }
 

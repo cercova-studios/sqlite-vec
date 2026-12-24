@@ -3,6 +3,8 @@ pub mod error;
 pub mod mapping;
 pub mod query;
 pub mod render;
+mod request_json;
+pub use request_json::{strict_json, validate_request_json};
 
 pub use bulk::{BulkAction, BulkItemResult, BulkOp, BulkResponse, parse_bulk_ndjson};
 pub use error::{DslError, ErrorBody, ErrorEnvelope};

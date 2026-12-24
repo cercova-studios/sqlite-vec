@@ -80,6 +80,16 @@ fn effective_bucket_secs(req: &CreateIndexRequest) -> i64 {
 }
 
 impl ShardRouter {
+    pub(crate) fn single(&self) -> Result<&LocalShard, DslError> {
+        match &self.backend {
+            ShardBackend::Single(shard) => Ok(shard),
+            ShardBackend::Sharded { .. } => Err(DslError::invalid(
+                "snapshot replacement requires a single local shard",
+                "choose a new index",
+            )),
+        }
+    }
+
     pub fn create(
         index: &str,
         data_dir: &Path,
@@ -1001,6 +1011,7 @@ fn merge_search_responses(
 ) -> SearchResponse {
     let successful = shard_resps.len() as u32;
     let mut total_hits = 0u64;
+    let mut relation = "eq";
     let mut all_hits: Vec<Hit> = Vec::new();
     let mut approx = false;
     let mut candidates = 0u64;
@@ -1008,6 +1019,9 @@ fn merge_search_responses(
 
     for r in &shard_resps {
         total_hits += r.hits.total.value;
+        if r.hits.total.relation != "eq" {
+            relation = "gte";
+        }
         approx |= r.strategy.approximate;
         candidates += r.strategy.candidates_evaluated;
         if base_mode == "scatter_gather" && !r.strategy.mode.is_empty() {
@@ -1056,7 +1070,7 @@ fn merge_search_responses(
         hits: HitsMeta {
             total: TotalHits {
                 value: total_hits,
-                relation: "eq".to_string(),
+                relation: relation.into(),
             },
             max_score,
             hits: paged,

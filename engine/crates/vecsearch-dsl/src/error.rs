@@ -23,6 +23,8 @@ pub enum DslError {
     Conflict { reason: String, hint: String },
     #[error("embedding space mismatch: {reason}")]
     SpaceMismatch { reason: String, hint: String },
+    #[error("graph budget exhausted: {0}")]
+    GraphLimit(&'static str),
     #[error("request cancelled")]
     Cancelled,
     #[error("storage error: {reason}")]
@@ -71,6 +73,7 @@ impl DslError {
             Self::IndexAlreadyExists { .. }
             | Self::Conflict { .. }
             | Self::SpaceMismatch { .. } => 409,
+            Self::GraphLimit(_) => 413,
             Self::Cancelled => 499,
             Self::Storage { .. } => 500,
         }
@@ -129,6 +132,11 @@ impl DslError {
                 "vector_space_mismatch".to_string(),
                 reason.clone(),
                 Some(hint.clone()),
+            ),
+            Self::GraphLimit(code) => (
+                code.to_string(),
+                "graph budget exhausted".to_string(),
+                Some("reduce the graph or increase the request budget within the allowed range".to_string()),
             ),
             Self::Cancelled => (
                 "request_cancelled".to_string(),

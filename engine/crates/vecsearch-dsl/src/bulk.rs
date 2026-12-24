@@ -47,7 +47,7 @@ pub fn parse_bulk_ndjson(body: &str, default_index: Option<&str>) -> Result<Vec<
     let mut ops = Vec::new();
 
     while let Some((line_no, raw_action)) = lines.next() {
-        let action: ActionLine = serde_json::from_str(raw_action).map_err(|e| {
+        let action: ActionLine = crate::request_json::strict_json(raw_action).map_err(|e| {
             let msg = e.to_string();
             if msg.contains("unknown variant") || msg.contains("unknown field") {
                 DslError::unsupported(
@@ -85,7 +85,7 @@ pub fn parse_bulk_ndjson(body: &str, default_index: Option<&str>) -> Result<Vec<
                         .to_string(),
                 }
             })?;
-            let val: Value = serde_json::from_str(raw_doc).map_err(|e| DslError::Parse {
+            let val: Value = crate::request_json::strict_json(raw_doc).map_err(|e| DslError::Parse {
                 reason: format!("_bulk line {}: {e}", doc_line_no + 1),
                 hint: "document payload must be a valid JSON object".to_string(),
             })?;

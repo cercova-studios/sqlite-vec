@@ -84,10 +84,10 @@ in a disposable Python environment. Shared-source freshness remains covered by
 
 `scripts/local_bundle.py` builds a project-local bundle from committed HEAD in a
 temporary source tree and fresh Cargo target directory. It stages the native
-SQLite CLI (vendor SQLite with FTS5), the existing read-only Rust CLI/MCP adapter,
+SQLite CLI (vendor SQLite with FTS5), the Rust `vecsearch` CLI and MCP server,
 loadable/static libraries, C amalgamations/headers, licenses and usage documents.
 The default and experimental IVF profiles use isolated builds. Core dependencies
-remain SQLite-only; the adapter continues to bundle its own SQLite version.
+remain SQLite-only; the engine links its own SQLite version.
 The manifest records both SQLite versions, native flags/capabilities, compiler
 versions, exact source/vendor input hashes and installed artifact hashes/sizes.
 The builder, guide and `examples/bundle-consumer/app.py` starter are copied from
@@ -182,6 +182,102 @@ Experiment reports, protocols, and receipts are tracked on
 with attachments managed via `gh issue artifact`, and indexed in the wiki's
 [Reproducing-Experiments](https://github.com/cercova-studios/sqlite-vec/wiki/Reproducing-Experiments)
 page. Active experiments keep their scratch inputs outside tracked source directories.
+
+## Engine MCP tools
+
+`vecsearch mcp` exposes `indices`, `search`, `identifier`, `fetch`, `get`,
+`traverse`, `reach` and `witness` by default. For a trusted client,
+start `vecsearch mcp --allow-writes` to also enable `create_index`, `bulk`,
+`undo` and `optimize`. The flag applies to the whole server process.
+`engine/crates/vecsearch-server/src/mcp.rs` checks each call against the same
+catalog it lists, before starting a worker. Disabled and unknown tools return
+JSON-RPC error `-32602`.
+
+This controls tool access. The engine still opens its storage normally and
+can create its data directory. CLI data commands and HTTP routes retain their
+own behavior.
+
+The [local bundle](docs/local-bundle.md) ships the engine as `bin/vecsearch`.
+The DSL checks decoded JSON keys before building request maps. The stdio
+transport checks raw MCP frames before SDK dispatch. Duplicate keys fail
+even when the second spelling uses a Unicode escape.
+
+### Scoped graph queries
+
+The CLI and MCP use `vecsearch-core/src/graph.rs` for
+[graph queries](docs/graph.md). The host imports one eligible node catalog
+and edge relation as document `graph` per index. A single document read pins
+both lists and their version. The engine validates all endpoints, charges
+admission work and registers the static extension on a private in-memory
+connection per call. Traversal merges minimum depths from native `graph_bfs`.
+Witness passes remaining work and scratch bytes to `graph_witness`.
+Cancellation interrupts only that call. No application database is attached.
+
+### Indexed code citations
+
+The [code search CLI](docs/code-search.md) imports a committed Git subtree.
+`engine/crates/vecsearch-server/src/ingest.rs` pins HEAD once, reads regular
+blobs by object ID and stores UTF-8 spans as ordinary versioned documents.
+Each ID combines the repository-relative path and starting byte offset.
+The server stores the revision, file and span SHA-256 digests, byte range and
+line numbers with the text. Only the local CLI selects a folder.
+
+`Engine::replace_documents` requires a nonempty snapshot and an exact schema
+match on one local SQLite shard. In `vecsearch-core/src/shard.rs`, replacement
+finds absent IDs inside the immediate write transaction. Upserts and deletes
+use the same derived-index maintenance, Session capture and receipt as bulk.
+Index creation is separate. A failed initial load can leave an empty index.
+
+`vecsearch-server/src/citation.rs` checks each citation against the indexed
+document and recomputes the span digest. One terms query reads a span batch in
+one snapshot. A changed citation fails the batch before delivery. Missing
+documents produce incomplete coverage. The host trusts the importer and index
+writers for file identity. Fetch never opens paths supplied by the client.
+
+For a simple single-term `body` match over code, the CLI and MCP server
+select literal matching lines from the checked spans after ranking. Compact
+citations bind the index and document ID to the SHA-256 digest of the full
+serialized citation. Fetch recomputes the digest from the current span and
+returns the full citation with its bytes. The digest detects changes and
+does not authenticate writers. Detailed searches still return full citations.
+
+`vecsearch-server/src/identifier.rs` uses `Engine::visit_sources` to read
+all live documents in one local SQLite statement. The visitor holds the
+reader lock. It collects the bounded code snapshot, then releases the lock
+before file assembly and matching. The server checks span continuity, a
+common revision and each file digest. Exact identifier search and file
+fetch both use this path. The file check is SHA-256 over the compact JSON
+array of index, path, revision and file SHA-256. Missing or changed files
+reject the entire file batch.
+
+For bounded identifier pages the cursor binds the line offset to the query
+and the ordered file checks. A refreshed snapshot invalidates the cursor.
+Each request still scans the bounded index. Before returning a bounded page,
+`identifier` checks each file citation and numbered line against the same
+assembled snapshot and reports verified counts. Passing the files and lines
+to `fetch` runs the same check against a new snapshot.
+Line pages limit cited text, line count and file count. Byte pages instead
+count serialized rows and file citations, then trim trailing rows until
+the full compact JSON response plus a newline fits. The server checks
+the final encoded size before delivery. The byte budget excludes MCP
+framing and its duplicate text representation. Neither mode bounds scan work.
+
+For a Python `kind` filter, `vecsearch-server/src/python_sites.rs` parses
+each indexed `.py` file with Tree-sitter in the Rust server. The parser
+walks one tree at a time and counts matching identifier tokens per line.
+The server includes the filter in cursor identity and scope in page sizing.
+It rejects a syntax error before returning evidence. Lexical requests
+skip parsing. The native SQLite extension has no parser dependency.
+
+`vecsearch-server/src/evidence.rs` reports ranked pagination separately
+from answer completeness. Known remaining hits set `has_more` to true.
+Only a reliable exact end sets it to false. Offset pagination across
+separate ranked calls does not pin a snapshot.
+
+Single-shard top-level lexical queries probe one extra candidate. When it
+exists, `hits.total.relation` is `gte` and the count is a lower bound. The
+probe stays out of the ranked page and aggregates. Scatter/gather preserves
+the lower bound when any contributing shard reports one.
 
 ## Native cold-search counters
 
@@ -348,90 +444,15 @@ on every requested anchor can stop the plan early. The checkpoint derives
 satisfaction from the committed prefix. Skipped context keeps coverage
 incomplete and recovery stays unknown. Ordered plans remain the default.
 
-## Optional search adapter
-
-`examples/search-lab/src/lib.rs` exposes one host-side `Adapter::call` boundary
-through JSON/JSONL CLI records and local stdio MCP tools in `src/main.rs`.
-The optional Rust binary uses `rusqlite` with bundled SQLite and the official
-`rmcp` SDK. Its dependencies are isolated from the C and hybrid builds.
-Plain retrieval runs without a model runtime. Trusted host configuration
-selects the database, native extension, corpus tables and fixed tenant/time scope.
-The adapter loads the extension once per process, disables further loading and
-enforces read-only access with SQLite read-only open flags, `query_only` and an
-authorizer. A scoped extension-loading guard disables further loading even when
-loading fails. One serialized connection serves both transports. MCP executes handlers on a blocking worker so the protocol loop can receive cancellation.
-
-Each operation uses one explicit read transaction. Separate calls may observe
-different commits. By default, search ranks eligible flat float/L2 vectors with scalar distance
-SQL for deterministic cutoff ties. The optional top-level `exact_flat` setting
-requires the [exact flat path](#adaptive-exact-flat-retrieval) on all configured
-vector tables. The adapter validates the schema in one snapshot and rechecks its
-generation in the query transaction. Reopen the adapter whenever SQLite changes
-`schema_version`, including after `VACUUM` or the first `ANALYZE` that creates
-statistics tables. Dense and hybrid requests use the native ordinals as vector branch
-ranks. Callers cannot override the strategy. Keyword eligibility uses correlated `EXISTS`
-inside the FTS branch before its candidate limit; vector eligibility retains
-`IN`. The adapter combines branch ranks with RRF and fetches
-evidence by stable corpus/document IDs. Traversal reuses distinct-node native BFS
-over a configured edge source after checking its size and endpoint eligibility in
-the same snapshot. Admission limits restrict supported workloads; they do not
-provide hard native memory or work budgets for BFS. The typed `witness` operation uses the bounded native evidence helper with per-call budgets and MCP cancellation. See the adapter
-[contract and runnable example](examples/search-lab/README.md).
-
-A corpus can configure a trusted external command for the opt-in `cascade15`
-search preset. The adapter bounds each hybrid branch and the fused shortlist
-to 25 candidates. It copies scoped candidate text in the search snapshot and
-ends the read transaction before spawning the command. The optional Rust
-`minilm-cascade` executable uses the WANDS-fitted linear weights and runs pinned MiniLM on at most 15
-candidates. The adapter validates the returned IDs and scores, and limits
-command time and response size. MCP cancellation terminates the helper process.
-Only the helper loads ONNX Runtime. The adapter, receipt replay and fixture
-creator build without the `minilm` feature or model files.
-With `persistent: true`, each corpus keeps one JSONL helper process and reuses its
-loaded model across requests. It starts on the first nonempty cascade and is
-reaped on adapter shutdown, cancellation, or helper error. The next use restarts
-it without replaying the failed request.
-The adapter still serializes operations on its connection. Plain RRF remains
-available for every corpus. See the [preset contract](examples/search-lab/README.md#opt-in-to-cascade15).
-
-`search-lab-receipt` measures retrieval, optional cascade scoring and revision
-repair over the adapter's public JSONL CLI. It records cold and warm runs
-separately and evaluates reranking thresholds offline. Receipt replay cannot
-activate a live reranking gate.
-
-Code corpora can opt into revision-aware source spans. The host indexes file
-bytes and their revision in ordinary SQLite tables. Search and traversal attach
-the repository, path, revision, full-file SHA-256 and byte/line coordinates to
-each returned document. Fetch checks the complete span and current eligibility
-in its own read transaction. It returns the cited bytes or rejects the batch.
-The adapter reads source bytes only from the index.
-
-Corpora with source spans can configure the opt-in `revision_repair` search
-preset. It packs the first four hybrid document hits in rank order (up to four
-spans and 128 tokens) before consulting a separately configured edge corpus
-with the same scope and embedding space; edge hits never reserve packet slots.
-Callers must set explicit `revision_intent` (`current` or `compare`), with
-optional `evictable_span_ids` (up to four) in `compare` mode. A top-six edge
-qualifies only when registered, its subject or configured `subject_aliases`
-matches a contiguous sequence of whole query tokens, and its verified anchor
-matches repository, path, revision, full-file SHA-256 and byte containment.
-In `current` mode, the adapter replaces matched obsolete spans in place with
-the full approved passage or registered anchor excerpt (or drops obsolete spans
-on overflow). In `compare` mode, it preserves both sides or returns the base
-packet with `comparison_incomplete` after trying allowed evictions from lowest
-to highest base rank. Supplemental counterpart reads use the same source
-validation, eligibility, per-transaction digest cache and SQLite snapshot as
-search, and return `stale_span` with no partial packet on mismatch.
-The request can opt into a registered approved signature after a successful
-repair. It is a range in the same validated approved file. The adapter adds it
-only if the existing evidence plus the signature fits the packet budget.
-See the [preset contract](examples/search-lab/README.md#opt-in-to-revision-repair).
-
 ## Experimental task writer
 
+The engine replays a versioned bulk receipt by request ID and rejects undo
+after a conflicting later change. The task writer also binds retries to the
+actor and mutation, and preserves task revisions across deletion and undo.
+Its separate fixture tests cover these guarantees and derived index consistency.
+
 `examples/write-prototype` is a separate Rust library over fresh ordinary SQLite
-task fixtures. `Writer` owns one write connection; it does not share or weaken the
-read-only adapter connection. `BEGIN IMMEDIATE` serializes revision checks, task
+task fixtures. `Writer` owns one write connection. `BEGIN IMMEDIATE` serializes revision checks, task
 mutations, monotonic sidecar versions/tombstones, Session capture, changed-row
 indexes and immutable retry receipts. Undo inverts canonical ordinary values only and
 allocates a new revision. Uncertain commit/rollback outcomes discard the connection.
@@ -451,10 +472,8 @@ claim/undo-claim changes only task revision and never rewrites indexes. Derived
 state has no foreign key into transient Session application; canonical foreign keys
 remain checked. There is no existing-data migration or model runner.
 
-The prototype pins rusqlite 0.40.2 because the adapter's 0.41 Session feature currently
-cannot resolve bindgen 0.73. The adapter's dependencies and default tools remain
-unchanged. See [prototype scope and checks](examples/write-prototype/README.md) for
-the version-split removal condition, failure behavior and resource limits.
+See [prototype scope and checks](examples/write-prototype/README.md) for
+failure behavior and resource limits.
 
 ## Graph traversal
 
@@ -470,15 +489,10 @@ Each connection caches up to eight CSR graphs with at most 16 MiB of resident ad
 than reuse cached adjacency so own writes and savepoint rollback remain visible.
 The `graph_bfs` cursor emits rows as it visits nodes, so SQLite can stop
 traversal early for queries such as an unordered `LIMIT` or `EXISTS`.
-This can save traversal work after the graph is loaded. The search-lab
-[graph contract and fixtures](examples/search-lab/graph-semantics.md) distinguish
-these native semantics from catalog admission, typed fixture identities, scoped
-subgraphs and SQL bag/optional-binding behavior. Its independent all-pairs oracle
-is test-only. Optional corpus graph mappings enable the `g1/1` typed `reach`
-operation, which binds one node and edge type to the configured tables, checks
-their schema in the operation's read transaction, and lowers to scoped native BFS.
-It supports outgoing minimum-hop reachability only; it is not a general GraphIR
-compiler and adds no dependency to the C core.
+This can save traversal work after the graph is loaded. The
+[shared fixtures](tests/fixtures/graph-fixtures.json) cover native reachability
+and engine catalog admission. The engine excludes missing anchors and rejects
+edges with unknown endpoints before traversal.
 
 ## `vec0`
 
@@ -872,23 +886,12 @@ adversarial hash collisions still consume the explicit work budget. Index scratc
 uses additional payload bytes, so a graph may require a larger byte budget than
 the former scan-based implementation. The payload ceiling and error codes remain
 unchanged; no state is retained between calls.
-The existing BFS/path helpers retain their traversal contracts. Their resident cache is byte-bounded separately; query work and temporary allocations remain outside that cache bound. The Rust adapter exposes this helper through typed `witness` requests. Existing `reach` and `traverse` operations keep their admission limits and output behavior.
-
-
-The adapter `witness` operation requires a trusted `graph.edge_id` column mapping,
-`g2/1`, the configured node/edge types, outgoing direction, source/target integers,
-and explicit work/byte budgets. It reuses typed schema and scope admission in the
-same read transaction. Missing or ineligible endpoints produce `missing_ids` and
-an empty path. The native work/byte budgets apply to witness execution after SQL
-admission; they do not bound SQLite admission work or process RSS.
-
-MCP cancellation uses SQLite interruption during native witness execution and a
-per-request progress hook for SQLite VM execution. A cancellation gate protects
-queued and later requests from a stale interrupt. Cancelled operations remove the
-hook and roll back any surviving read transaction before releasing the serialized
-connection. CLI remains sequential JSONL with the same result/error envelopes;
-its process can be stopped by the host. Legacy BFS native loops do not poll for
-cancellation and may delay a cancelled legacy traversal until they return.
+The existing BFS/path helpers retain their traversal contracts. Their resident cache is byte-bounded separately; query work and temporary allocations remain outside that cache bound. The engine's
+[scoped graph queries](#scoped-graph-queries) validate imported edge IDs and
+return an empty path with `missing_ids` for missing endpoints. Native work and
+byte limits apply after admission. They do not bound process memory.
+MCP cancellation interrupts the private SQLite connection. Native BFS can
+delay cancellation until it returns.
 
 ## Optional pair reduction
 

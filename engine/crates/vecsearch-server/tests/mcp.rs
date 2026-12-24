@@ -1,0 +1,507 @@
+mod common;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+fn session(flags: &[&str], check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value)) {
+    let dir = tempfile::tempdir().unwrap();
+    with_data(dir.path(), flags, check);
+}
+
+fn with_data(
+    dir: &std::path::Path,
+    flags: &[&str],
+    check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value),
+) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
+        .arg("--data-dir")
+        .arg(dir)
+        .arg("mcp")
+        .args(flags)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in output.lines() {
+            if tx.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut id = 0;
+    let mut rpc = |method: &str, params: Value| {
+        id += 1;
+        let msg = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(input, "{msg}").unwrap();
+        let line = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], id, "{response}");
+        if method == "initialize" {
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+        }
+        response
+    };
+    let init = rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},
+        "clientInfo":{"name":"test","version":"1"}}),
+    );
+    assert!(init["result"].is_object(), "{init}");
+    check(&mut rpc);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+fn create() -> Value {
+    json!({"index":"docs","body":{"mappings":{"properties":{"title":{"type":"text"}}}}})
+}
+
+#[test]
+fn default_denies_direct_writes_and_lists_only_reads() {
+    session(&[], |rpc| {
+        for name in ["create_index", "bulk", "undo", "optimize"] {
+            let response = rpc("tools/call", json!({"name":name,"arguments":create()}));
+            assert_eq!(response["error"]["code"], -32602, "{response}");
+        }
+        let list = rpc("tools/list", json!({}));
+        let names: Vec<_> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "indices",
+                "search",
+                "identifier",
+                "fetch",
+                "get",
+                "traverse",
+                "reach",
+                "witness"
+            ]
+        );
+        let result = rpc("tools/call", json!({"name":"indices","arguments":{}}));
+        assert_eq!(result["result"]["structuredContent"]["indices"], json!([]));
+    });
+}
+
+#[test]
+fn host_can_enable_writes() {
+    session(&["--allow-writes"], |rpc| {
+        let result = rpc(
+            "tools/call",
+            json!({"name":"create_index","arguments":create()}),
+        );
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        let result = rpc("tools/call", json!({"name":"indices","arguments":{}}));
+        assert_eq!(
+            result["result"]["structuredContent"]["indices"][0]["index"], "docs",
+            "{result}"
+        );
+    });
+}
+
+#[test]
+fn bad_flags_fail_before_opening_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data");
+    for flags in [
+        vec!["--allow-write"],
+        vec!["--allow-writes", "--allow-writes"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
+            .arg("--data-dir")
+            .arg(&path)
+            .arg("mcp")
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn default_mcp_verifies_cli_citations_and_recovers_after_rejection() {
+    let fixture = common::fixture();
+    let dir = fixture.path();
+    let cli = common::run(dir, &["search", "code", "{}"]);
+    with_data(&dir.join("data"), &[], |rpc| {
+        let exact = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle"}}),
+        );
+        let answer = &exact["result"]["structuredContent"];
+        assert_eq!(*answer, common::run(dir, &["identifier", "code", "needle"]));
+        let files = &answer["files"];
+        let bytes = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle","max_bytes":1024}}),
+        );
+        assert_eq!(
+            bytes["result"]["structuredContent"],
+            common::run(
+                dir,
+                &["identifier", "code", "needle", "--max-bytes", "1024"]
+            )
+        );
+        assert_eq!(
+            bytes["result"]["structuredContent"]["verification"]["verified_files"],
+            2
+        );
+        let first = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle","limit":1}}),
+        );
+        let page = &first["result"]["structuredContent"];
+        assert_eq!(
+            *page,
+            common::run(dir, &["identifier", "code", "needle", "--limit", "1"])
+        );
+        let verified = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":page["files"]}}),
+        );
+        assert_eq!(
+            page["verification"],
+            verified["result"]["structuredContent"]
+        );
+        assert_eq!(
+            verified["result"]["structuredContent"],
+            json!({"verified_files":1,"verified_lines":1})
+        );
+        let last = rpc(
+            "tools/call",
+            json!({"name":"identifier","arguments":{"index":"code","name":"needle","cursor":page["coverage"]["next_cursor"]}}),
+        );
+        assert_eq!(
+            last["result"]["structuredContent"]["coverage"]["has_more"],
+            false
+        );
+        let citations = json!([files[1]["citation"], files[0]["citation"]]);
+        let read = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":citations}}),
+        );
+        assert_eq!(
+            read["result"]["structuredContent"]["rows"][0]["body"],
+            "fn needle() {}\n"
+        );
+        let found = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":{}}}),
+        );
+        let content = &found["result"]["structuredContent"];
+        assert_eq!(content["citations"], cli["citations"]);
+        assert_eq!(content["coverage"], cli["coverage"]);
+        let query = json!({"query":{"match":{"body":"needle"}}});
+        let compact = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":query}}),
+        );
+        let page = &compact["result"]["structuredContent"];
+        assert_eq!(
+            *page,
+            common::run(dir, &["search", "code", &query.to_string()])
+        );
+        assert_eq!(compact["result"]["content"][0]["text"], page.to_string());
+        let context = rpc(
+            "tools/call",
+            json!({"name":"fetch","arguments":{"index":"code","citations":page["citations"]}}),
+        );
+        assert_eq!(
+            context["result"]["structuredContent"]["rows"][0]["citation"],
+            cli["citations"][0]
+        );
+        let full = rpc(
+            "tools/call",
+            json!({"name":"search","arguments":{"index":"code","query":query,"full":true}}),
+        );
+        assert_eq!(
+            full["result"]["structuredContent"]["citations"],
+            cli["citations"]
+        );
+        let mut citations = cli["citations"].clone();
+        citations[1]["byte_end"] = json!(1);
+        let fetch = |citations: &Value| json!({"name":"fetch","arguments":{"index":"code","citations":citations}});
+        let error = rpc("tools/call", fetch(&citations));
+        assert_eq!(error["result"]["isError"], true);
+        assert_eq!(error["result"]["structuredContent"]["status"], 409);
+        assert!(error["result"]["structuredContent"].get("rows").is_none());
+        let good = rpc("tools/call", fetch(&cli["citations"]));
+        assert_eq!(
+            good["result"]["structuredContent"],
+            common::run(dir, &["fetch", "code", &cli["citations"].to_string()])
+        );
+        assert_eq!(
+            rpc("tools/call", json!({"name":"ingest-code","arguments":{}}))["error"]["code"],
+            -32602
+        );
+    });
+}
+
+#[test]
+fn python_call_pages_match_cli_with_scope_inside_the_budget() {
+    let fixture = common::fixture();
+    let d = fixture.path();
+    std::fs::write(
+        d.join("src/calls.py"),
+        "def needle(): pass\n".to_owned() + &"obj.needle() # needle()\n".repeat(3000),
+    )
+    .unwrap();
+    common::git(d, &["add", "src"]);
+    common::git(d, &["commit", "-qm", "calls"]);
+    common::run(
+        d,
+        &[
+            "ingest-code",
+            "code",
+            d.join("src").to_str().unwrap(),
+            "--replace",
+        ],
+    );
+    with_data(&d.join("data"), &[], |rpc| {
+        let mut args = json!({"index":"code","name":"needle","kind":"call"});
+        let mut total = 0;
+        for _ in 0..3 {
+            let response = rpc("tools/call", json!({"name":"identifier","arguments":args}));
+            let page = &response["result"]["structuredContent"];
+            assert!(page.to_string().len() < 65536);
+            if total == 0 {
+                assert_eq!(
+                    *page,
+                    common::run(d, &["identifier", "code", "needle", "--kind", "call"])
+                );
+                assert_eq!(page["coverage"]["has_more"], true);
+            }
+            total += page["verification"]["verified_lines"].as_u64().unwrap();
+            if page["coverage"]["has_more"] == false {
+                break;
+            }
+            args["cursor"] = page["coverage"]["next_cursor"].clone();
+        }
+        assert_eq!(total, 3000);
+    });
+}
+
+fn graph_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mapping = vecsearch_dsl::CreateIndexRequest::parse_json(
+        r#"{"mappings":{"properties":{"node_type":{"type":"keyword"}}}}"#,
+    )
+    .unwrap();
+    engine.create_index("demo", &mapping).unwrap();
+    let graph = json!({"node_type":"Function","edge_type":"CALLS",
+        "nodes":[1,2,3,4,5,i64::MIN,i64::MAX],
+        "edges":[[10,1,3],[11,1,2],[12,1,2],[13,2,4],[14,3,4],[15,4,1],[16,2,2],[17,i64::MIN,i64::MAX]]});
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    dir
+}
+
+fn witness() -> Value {
+    json!({"version":"g2/1","node_type":"Function","edge_type":"CALLS","direction":"out",
+        "source":1,"target":4,"work":1000000,"bytes":65536})
+}
+
+#[test]
+fn graph_cli_mcp_scope_and_distances() {
+    let dir = graph_fixture();
+    let reach = json!({"version":"g1/1","node_type":"Function","edge_type":"CALLS",
+        "direction":"out","anchors":[1,3,5,9],"max_depth":2,"limit":4});
+    let out = common::run(dir.path(), &["reach", "demo", &reach.to_string()]);
+    assert_eq!(out["rows"], json!([[1, 0], [3, 0], [5, 0], [2, 1]]));
+    assert_eq!(out["missing_ids"], json!([9]));
+    assert_eq!(out["total"], 5);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["complete"], false);
+    assert_eq!(out["_version"], 1);
+    let t = common::run(
+        dir.path(),
+        &["traverse", "demo", &json!({"ids":[i64::MIN]}).to_string()],
+    );
+    assert_eq!(t["rows"], json!([[i64::MIN, 0], [i64::MAX, 1]]));
+    with_data(&dir.path().join("data"), &[], |rpc| {
+        let mut call = |name: &str, query: Value| {
+            let r = rpc(
+                "tools/call",
+                json!({"name":name,"arguments":{"index":"demo","query":query}}),
+            );
+            r["result"]["structuredContent"].clone()
+        };
+        assert_eq!(call("reach", reach), out);
+        assert_eq!(
+            call("traverse", json!({"ids":[1],"depth":8}))["rows"],
+            json!([[1, 0], [2, 1], [3, 1], [4, 2]])
+        );
+        let path = call("witness", witness())["path"].clone();
+        assert!(
+            [
+                json!([[1, null], [2, 11], [4, 13]]),
+                json!([[1, null], [2, 12], [4, 13]]),
+                json!([[1, null], [3, 10], [4, 14]])
+            ]
+            .contains(&path),
+            "{path}"
+        );
+        for (key, val, code) in [
+            ("work", 1, "work_limit"),
+            ("work", 16, "work_limit"),
+            ("bytes", 128, "memory_limit"),
+        ] {
+            let mut w = witness();
+            w[key] = json!(val);
+            let r = call("witness", w);
+            assert_eq!(r["error"]["type"], code, "{r}");
+            assert!(r.get("path").is_none());
+        }
+        let mut w = witness();
+        w["target"] = json!(5);
+        assert_eq!(call("witness", w.clone())["path"], json!([]));
+        w["source"] = json!(5);
+        assert_eq!(call("witness", w.clone())["path"], json!([[5, null]]));
+        w["source"] = json!(9);
+        w["target"] = json!(9);
+        let missing = call("witness", w);
+        assert_eq!(missing["path"], json!([]));
+        assert_eq!(missing["missing_ids"], json!([9]));
+    });
+}
+
+#[test]
+fn graph_validation_precedes_even_zero_hop_answers() {
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let check = |op, query| {
+        vecsearch_core::graph::graph_query(&engine, "demo", op, query, &Default::default())
+    };
+    for q in [
+        json!({"ids":[1,1]}),
+        json!({"ids":[1],"extra":0}),
+        json!({"ids":[1.0]}),
+        json!({"ids":[1],"depth":9}),
+        json!({"ids":[1],"limit":0}),
+        json!({"ids":[1],"work":0}),
+        json!({"ids":[1],"bytes":null}),
+        json!([[1], 1, 1, 100, 65536]),
+    ] {
+        assert!(check("traverse", q).is_err());
+    }
+    for key in ["node_type", "edge_type", "direction", "version", "unknown"] {
+        let mut w = witness();
+        w[key] = json!("other");
+        assert!(check("witness", w).is_err());
+    }
+    let cancelled = vecsearch_core::graph::Control::default();
+    cancelled.cancel();
+    assert!(matches!(
+        vecsearch_core::graph::graph_query(&engine, "demo", "witness", witness(), &cancelled),
+        Err(vecsearch_dsl::DslError::Cancelled)
+    ));
+    for edges in [
+        json!([[1, 1, 9]]),
+        json!([[1, 1, 1], [1, 1, 1]]),
+        json!([[1, null, 1]]),
+    ] {
+        let doc = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1],"edges":edges});
+        engine.put_doc("demo", "graph", doc, None, false).unwrap();
+        assert!(check("traverse", json!({"ids":[1],"depth":0})).is_err());
+        let mut w = witness();
+        w["target"] = json!(1);
+        assert!(check("witness", w).is_err());
+    }
+}
+
+#[test]
+fn strict_requests_reject_duplicate_keys_before_dispatch() {
+    let dir = graph_fixture();
+    for (op, q) in [
+        ("traverse", r#"{"ids":[1],"\u0069ds":[2]}"#),
+        (
+            "search",
+            r#"{"query":{"term":{"node_type":"bad","node_type":"Function"}}}"#,
+        ),
+    ] {
+        let out = common::cli(dir.path(), &[op, "demo", q]);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("duplicate"),
+            "{out:?}"
+        );
+    }
+    for raw in [
+        "{\"index\":{\"_id\":\"a\",\"_id\":\"b\"}}\n{}\n",
+        "{\"index\":{\"_id\":\"a\"}}\n{\"x\":1,\"x\":2}\n",
+    ] {
+        assert!(vecsearch_dsl::parse_bulk_ndjson(raw, Some("demo")).is_err());
+    }
+    session(&[], |rpc| {
+        for args in [
+            json!({"index":"demo","query":{},"full":"false"}),
+            json!({"index":"demo","query":{},"foo":0}),
+        ] {
+            assert_eq!(
+                rpc("tools/call", json!({"name":"search","arguments":args}))["error"]["code"],
+                -32602
+            );
+        }
+    });
+}
+
+#[test]
+fn scoped_traversals_match_shared_graph_cases() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/graph-fixtures.json"
+    ))
+    .unwrap();
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    for graph in fixtures["graphs"].as_array().unwrap() {
+        let edges = graph["edges"].as_array().unwrap();
+        let doc = json!({"node_type":graph["node_type"], "edge_type":"CALLS",
+                         "nodes":graph["nodes"], "edges":edges});
+        engine.put_doc("demo", "graph", doc, None, false).unwrap();
+        let run = |op, args| {
+            vecsearch_core::graph::graph_query(&engine, "demo", op, args, &Default::default())
+        };
+        if edges
+            .iter()
+            .any(|edge| edge[1].is_null() || edge[2].is_null())
+        {
+            // Native BFS skips NULLs. Engine admission rejects the entire export.
+            assert!(run("traverse", json!({"ids":[1],"depth":0})).is_err());
+            continue;
+        }
+        for case in graph["cases"].as_array().unwrap() {
+            let start = &case["start"];
+            let depth = case["depth"].as_u64().unwrap_or(8);
+            let t = run("traverse", json!({"ids":[start],"depth":depth})).unwrap();
+            let r = run("reach", json!({"version":"g1/1","node_type":graph["node_type"],
+                "edge_type":"CALLS","direction":"out","anchors":[start],"max_depth":depth,"limit":50})).unwrap();
+            let eligible = graph["nodes"].as_array().unwrap().contains(start);
+            for result in [t, r] {
+                assert_eq!(result["complete"], eligible, "{case}");
+                if eligible {
+                    assert_eq!(result["rows"], case["expected"], "{case}");
+                } else {
+                    assert_eq!(result["rows"], json!([]));
+                    assert_eq!(result["missing_ids"], json!([start]));
+                }
+            }
+        }
+    }
+}

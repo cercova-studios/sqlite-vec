@@ -1,6 +1,12 @@
+mod citation;
 mod config;
+mod evidence;
+mod identifier;
+mod ingest;
 mod http_api;
+mod frames;
 mod mcp;
+mod python_sites;
 
 use config::AmbientConfig;
 use std::io::Read;
@@ -10,20 +16,26 @@ use std::sync::Arc;
 use vecsearch_core::Engine;
 use vecsearch_dsl::{
     CreateIndexRequest, DslError, OutputFormat, RenderOptions, SearchRequest, parse_bulk_ndjson,
-    render_bulk, render_error, render_indices, render_search,
+    render_bulk, render_error, render_indices,
 };
 
 const USAGE: &str = "\
 usage: vecsearch [--data-dir PATH] [--format toon|json] <command> [args]
 commands:
   serve [--bind 127.0.0.1:9200]       Start HTTP ES/OS REST server (VECSEARCH_COLD_SEARCH_COUNTERS=1 adds counters to /_health)
-  mcp                                  Start stdio MCP server (TOON/AXI outputs)
+  mcp [--allow-writes]                 Start stdio MCP with read tools only unless writes are enabled
   indices                              List indices
   create <index> [mapping-json|-]      Create typed index
   delete <index> [--execute]           Preview or delete index (dry-run by default)
   bulk <index> [--request-id ID] [--dry-run]   Ingest NDJSON from stdin
+  traverse <index> <json|->           Find nodes by minimum distance
+  reach <index> <json|->              Traverse typed outgoing edges (g1/1)
+  witness <index> <json|->            Return a shortest path with edge IDs (g2/1)
   get <index> <id>                     Fetch full document by _id
-  search <index> [query-json|-] [--full] [--fields a,b]
+  search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
+  ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
+  identifier <index> <name> [--kind definition|call] [--limit N | --max-bytes N] [--cursor TOKEN]  Filter Python sites or search all text
+  fetch <index> [citations-json|-]      Verify and read 1 to 64 span or file citations
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
   export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
@@ -302,19 +314,15 @@ fn cmd_search(
         SearchRequest::parse_json(&raw)?
     };
     let resp = engine.search(&index, &req, None)?;
-    print!(
-        "{}",
-        render_search(
-            &resp,
-            &RenderOptions {
-                format,
-                fields,
-                full,
-                index_hint: Some(index),
-                ..Default::default()
-            },
-        )
-    );
+    let options = RenderOptions {
+        format,
+        fields,
+        full,
+        index_hint: Some(index),
+        ..Default::default()
+    };
+    let (text, _) = evidence::search(&resp, &req, &options)?;
+    println!("{text}");
     Ok(0)
 }
 
@@ -576,6 +584,50 @@ fn cmd_export_snapshot(
     Ok(0)
 }
 
+fn cmd_graph(engine: &Engine, op: &str, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
+    let usage = || DslError::invalid("invalid graph arguments", "pass INDEX JSON or INDEX -");
+    let index = args.next().ok_or_else(usage)?;
+    let raw = match args.next() {
+        Some(s) if s != "-" => s,
+        _ => {
+            let mut input = String::new();
+            std::io::stdin().take(vecsearch_core::graph::REQUEST_BYTES as u64 + 1)
+                .read_to_string(&mut input).map_err(|_| usage())?;
+            input
+        }
+    };
+    if raw.len() > vecsearch_core::graph::REQUEST_BYTES {
+        return Err(DslError::GraphLimit("request_limit"));
+    }
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let query = vecsearch_dsl::strict_json(&raw)
+        .map_err(|e| DslError::invalid(e.to_string(), "pass one graph query object"))?;
+    println!("{}", vecsearch_core::graph::graph_query(engine, &index, op, query, &Default::default())?);
+    Ok(0)
+}
+
+fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
+    let usage = || DslError::invalid("invalid fetch arguments", "use fetch INDEX CITATIONS_JSON or pipe a citation array");
+    let index = args.next().ok_or_else(usage)?;
+    let raw = args.next();
+    if args.next().is_some() {
+        return Err(usage());
+    }
+    let citations = vecsearch_dsl::strict_json(&read_arg_or_stdin(raw)?).map_err(|_| usage())?;
+    println!("{}", evidence::fetch(engine, evidence::Fetch { index, citations }, None)?);
+    Ok(0)
+}
+
+fn mcp_writes(mut args: impl Iterator<Item = String>) -> Result<bool, DslError> {
+    match (args.next().as_deref(), args.next()) {
+        (None, None) => Ok(false),
+        (Some("--allow-writes"), None) => Ok(true),
+        _ => Err(DslError::invalid("invalid MCP arguments", "use mcp [--allow-writes]")),
+    }
+}
+
 async fn run() -> Result<i32, DslError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ambient = AmbientConfig::discover(&cwd);
@@ -592,6 +644,14 @@ async fn run() -> Result<i32, DslError> {
         println!("{USAGE}");
         return Ok(2);
     };
+
+    if cmd == "mcp" {
+        let allow_writes = mcp_writes(args)?;
+        mcp::serve_mcp(Arc::new(Engine::open(&data_dir)?), allow_writes)
+            .await
+            .map_err(|reason| DslError::Storage { reason })?;
+        return Ok(0);
+    }
 
     let mut engine = Engine::open(&data_dir)?;
     if cmd == "serve" && std::env::var("VECSEARCH_COLD_SEARCH_COUNTERS").as_deref() == Ok("1") {
@@ -615,12 +675,6 @@ async fn run() -> Result<i32, DslError> {
                 .map_err(|reason| DslError::Storage { reason })?;
             Ok(0)
         }
-        "mcp" => {
-            mcp::serve_mcp(engine)
-                .await
-                .map_err(|reason| DslError::Storage { reason })?;
-            Ok(0)
-        }
         "indices" => {
             let list = engine.list_indices()?;
             print!("{}", render_indices(&list, format));
@@ -630,6 +684,17 @@ async fn run() -> Result<i32, DslError> {
         "delete" => cmd_delete(&engine, args, format),
         "bulk" => cmd_bulk(&engine, &ambient, args, format),
         "get" => cmd_get(&engine, args),
+        "ingest-code" => {
+            println!("{}", ingest::ingest(&engine, &args.collect::<Vec<_>>())?);
+            Ok(0)
+        }
+        "identifier" => {
+            let request = identifier::Request::parse(args)?;
+            println!("{}", identifier::search(&engine, request, None)?);
+            Ok(0)
+        }
+        op @ ("traverse" | "reach" | "witness") => cmd_graph(&engine, op, args),
+        "fetch" => cmd_fetch(&engine, args),
         "search" => cmd_search(&engine, &ambient, args, format),
         "undo" => cmd_undo(&engine, args, format),
         "optimize" => cmd_optimize(&engine, args, format),

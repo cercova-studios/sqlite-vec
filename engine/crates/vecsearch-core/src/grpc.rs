@@ -113,6 +113,7 @@ fn dsl_to_status(err: DslError) -> Status {
         DslError::Conflict { .. } | DslError::SpaceMismatch { .. } => {
             Status::failed_precondition(err.to_string())
         }
+        DslError::GraphLimit(_) => Status::resource_exhausted(err.to_string()),
         DslError::Cancelled => Status::cancelled(err.to_string()),
         DslError::Storage { .. } => Status::internal(err.to_string()),
     }

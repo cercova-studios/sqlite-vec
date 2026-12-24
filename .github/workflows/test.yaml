@@ -92,8 +92,8 @@ jobs:
       - run: CFLAGS=-DSQLITE_VEC_ENABLE_REDUCE=1 SQLITE_VEC_TEST_REDUCE=1 just test-loadable
       - run: uv run --managed-python --project tests python tests/reduce_pairs.py dist/vec0.so default/vec0.so zero/vec0.so
 
-  search-lab:
-    name: search-lab (${{ matrix.runner }})
+  engine:
+    name: vecsearch (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -104,22 +104,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: extractions/setup-just@v4
-        with:
-          just-version: '1.59.0'
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: examples/search-lab -> target
-      - run: ./scripts/vendor.sh
-      - run: just loadable
-      - run: cargo test --release --locked --features minilm --manifest-path examples/search-lab/Cargo.toml
-
-      - if: runner.os == 'macOS'
-        name: Verify exact flat CLI and MCP on the opt-in build
-        run: |
-          CFLAGS=-DSQLITE_VEC_ENABLE_EXACT_FLAT=1 just prefix=exact loadable
-          cp exact/vec0.dylib dist/
-          cargo test --release --locked --features minilm --manifest-path examples/search-lab/Cargo.toml exact_flat_requires_host_opt_in
+          workspaces: engine -> target
+      - run: cargo test --locked --manifest-path engine/Cargo.toml -p vecsearch-dsl -p vecsearch-core -p vecsearch-server
 
   # The hybrid extension (C core + lance0). Separate job so the C-only jobs
   # stay free of Rust and protoc.

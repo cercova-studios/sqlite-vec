@@ -259,6 +259,26 @@ impl Engine {
         self.router(index)?.bulk(ops, request_id, dry_run)
     }
 
+    /// Visit live document IDs and JSON sources from one local read snapshot.
+    /// The visitor holds the reader lock and must not reenter the engine.
+    pub fn visit_sources(
+        &self,
+        index: &str,
+        visitor: impl FnMut(String, String) -> Result<(), DslError>,
+    ) -> Result<(), DslError> {
+        self.router(index)?.single()?.visit_sources(visitor)
+    }
+
+    /// Replace a single local index atomically, only if its schema still matches.
+    pub fn replace_documents(
+        &self,
+        index: &str,
+        expected: &CreateIndexRequest,
+        documents: &BTreeMap<String, Value>,
+    ) -> Result<BulkResponse, DslError> {
+        self.router(index)?.single()?.replace_documents(expected, documents)
+    }
+
     pub fn bulk_binary(
         &self,
         index: &str,

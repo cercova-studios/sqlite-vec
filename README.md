@@ -7,6 +7,9 @@ Extends the dependency-free C vector extension into a **SQLite-first local datas
 
 ## Components
 
+[Search committed code with vecsearch](docs/code-search.md) and fetch the
+indexed text behind a citation. The CLI and MCP server report incomplete results.
+
 Use the [native Rust trace store](docs/trace-store.md) to investigate Codex and
 Claude Code sessions together through read-only SQL or the
 [local MCP server](docs/trace-store.md#connect-an-mcp-client). For journals with
@@ -16,7 +19,7 @@ and token usage.
 | Layer | Location | Highlights |
 | --- | --- | --- |
 | **Native C core** | `sqlite-vec.c`, `sqlite-vec-*.c` | Pure C, **SQLite-only dependency**. Exact flat KNN (`float32`, `int8`, `bit`), native **HNSW**, **DiskANN**, experimental **IVF**, binary/int8 **rescore**, sparse vectors, zone-map metadata pruning, bounded graph BFS/witnesses, `vec_rrf()`, and Storage Provider ABI v3. |
-| **Rust search engine** | `engine/` | Modular workspace (`vecsearch-dsl`, `vecsearch-query`, `vecsearch-core`, `vecsearch-server`, `vecsearch-wasm`): hash/tenant/time sharding, FTS5 + vector hybrid search, hot/cold `.vseg` tiering, Session undo, ES/OS HTTP REST, CLI, stdio MCP, and immutable snapshot export. |
+| **Rust search engine** | `engine/` | Modular workspace (`vecsearch-dsl`, `vecsearch-query`, `vecsearch-core`, `vecsearch-server`, `vecsearch-wasm`): hash/tenant/time sharding, FTS5 + vector hybrid search, hot/cold `.vseg` tiering, Session undo, ES/OS HTTP REST, CLI, read-only by default stdio MCP, [graph queries](docs/graph.md), and immutable snapshot export. |
 | **Browser WASM worker** | `engine/crates/vecsearch-wasm/` | Zero-bundler `wasm32-unknown-unknown` worker (~145 KiB gzipped) with split text/vector snapshots, int8 quantization, coordinated disjunctive BM25 + SymSpell fuzzy search, per-field boosts, and UTF-16 highlight snippets. |
 | **Hybrid Lance storage** | `lance/` | Optional `dist/vec0_lance` build adding `lance0` virtual tables for vectors and large blobs backed by [Lance](https://lancedb.github.io/lance/) inside SQLite transactions. |
 | **Bindings & bundles** | `bindings/{rust,python}/`, `scripts/` | Self-contained Cargo package (with vendored amalgamation), Python package, and relocatable project-local bundles (`scripts/local_bundle.py`). |
