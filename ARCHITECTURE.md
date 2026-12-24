@@ -299,8 +299,11 @@ For a simple single-term `body` match over code, the CLI and MCP server
 select literal matching lines from the checked spans after ranking. Compact
 citations bind the index and document ID to the SHA-256 digest of the full
 serialized citation. Fetch recomputes the digest from the current span and
-returns the full citation with its bytes. The digest detects changes and
-does not authenticate writers. Detailed searches still return full citations.
+returns the full citation with its bytes by default. For a span batch,
+CLI `--compact` or MCP `compact: true` returns compact citations after the
+same verification. The body bytes, row order and coverage stay the same.
+The digest detects changes and does not authenticate writers. Detailed
+searches still return full citations.
 
 `vecsearch-server/src/identifier.rs` uses `Engine::visit_sources` to read
 all live documents in one local SQLite statement. The visitor holds the

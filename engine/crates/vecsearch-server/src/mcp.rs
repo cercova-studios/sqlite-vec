@@ -93,12 +93,13 @@ fn build_tools(allow_writes: bool, graph_read: bool) -> Vec<Tool> {
         ),
         (
             "fetch",
-            "Pass identifier files as citations to check up to 256 lines and 65536 text bytes without returning bodies. Bare file or span citations return full text. Use one kind per batch.",
+            "Pass identifier files as citations to check up to 256 lines and 65536 text bytes without returning bodies. Bare file or span citations return full text. For spans, compact returns shorter citations with the same checked bodies. Use one kind per batch.",
             json!({
                 "type":"object",
                 "properties":{
                     "index":{"type":"string"},
-                    "citations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object"}}
+                    "citations":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object"}},
+                    "compact":{"type":"boolean","default":false,"description":"Return index, id and check for each span citation."}
                 },
                 "required":["index","citations"],"additionalProperties":false
             }),

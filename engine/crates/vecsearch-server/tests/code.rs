@@ -35,6 +35,20 @@ fn citations_pin_indexed_bytes_and_expire_on_refresh() {
     );
     assert_eq!(removed["coverage"]["complete"], false);
     assert_eq!(
+        removed,
+        run(
+            dir,
+            &[
+                "fetch",
+                "code",
+                "--compact",
+                &json!([citations[1]]).to_string()
+            ]
+        )
+    );
+    let stale = cli(dir, &["fetch", "code", &raw, "--compact"]);
+    assert!(!stale.status.success() && stale.stdout.is_empty());
+    assert_eq!(
         run(dir, &["search", "code", query])["hits"]["total"]["value"],
         0
     );

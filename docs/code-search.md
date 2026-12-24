@@ -38,6 +38,25 @@ contents. A full citation identifies its index, document, path,
 revision, file and span hashes, zero-based half-open byte range and one-based
 inclusive lines. Long lines can cross spans.
 
+### Fetch known spans with compact citations
+
+When you already have the span citations and need the code, use one
+`fetch` call. Add `--compact` to keep each returned citation to `index`,
+`id` and `check`. The body stays intact.
+
+```sh
+jq '.citations' "$data/hits.json" | "$vec" --data-dir "$data" fetch code - --compact
+```
+
+For MCP, pass `compact: true` alongside `index` and `citations` to `fetch`.
+Both forms accept full and compact span citations in the same batch.
+Omit the option to get full locations, including paths and line numbers.
+File citations and numbered lines do not support compact output.
+
+Check `coverage.missing_ids` before using the rows. A changed citation
+rejects the entire batch. Keep the original source locations if you need
+to cite them without another call.
+
 ## Find an exact identifier
 
 Use the same data directory to find every matching line in the index.
