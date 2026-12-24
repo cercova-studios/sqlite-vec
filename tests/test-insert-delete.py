@@ -1,7 +1,69 @@
 import sqlite3
 import struct
+from contextlib import closing
+
 import pytest
 from helpers import _f32, _i64, _int8, exec
+
+
+@pytest.mark.parametrize("options", ["", ", zone_maps=1"], ids=["default", "zone-maps"])
+def test_invalid_metadata_insert_is_atomic(tmp_path, options):
+    path = tmp_path / "insert-atomicity.db"
+    insert = "insert into v(rowid, emb, year) values (?, ?, ?)"
+    rows = "select rowid, year from v order by rowid"
+    nearest = "select rowid, distance from v where emb match ? and k = 1"
+
+    def connect():
+        conn = sqlite3.connect(path)
+        conn.enable_load_extension(True)
+        conn.load_extension("dist/vec0")
+        conn.enable_load_extension(False)
+        return closing(conn)
+
+    with connect() as conn:
+        conn.execute(
+            f"create virtual table v using vec0(emb float[2], year integer{options})"
+        )
+        conn.execute("begin")
+        conn.execute(insert, (1, "[1,0]", 2020))
+        with pytest.raises(sqlite3.OperationalError, match="Expected integer for INTEGER metadata"):
+            conn.execute(insert, (2, "[9,0]", "invalid"))
+        assert conn.execute(rows).fetchall() == [(1, 2020)]
+        assert conn.execute(nearest, ("[9,0]",)).fetchall() == [(1, 8.0)]
+        conn.execute(insert, (3, "[3,0]", 2021))
+        conn.commit()
+
+    with connect() as conn:
+        assert conn.execute(rows).fetchall() == [(1, 2020), (3, 2021)]
+        assert conn.execute(nearest, ("[9,0]",)).fetchall() == [(3, 6.0)]
+        conn.execute(insert, (2, "[2,0]", 2022))
+        conn.commit()
+
+    with connect() as conn:
+        assert conn.execute(rows).fetchall() == [(1, 2020), (2, 2022), (3, 2021)]
+        assert conn.execute(nearest, ("[2,0]",)).fetchall() == [(2, 0.0)]
+
+
+@pytest.mark.parametrize(
+    "year, payload, error",
+    [
+        ("invalid", 20, "Expected integer for INTEGER metadata"),
+        (2020, "invalid", "Auxiliary column type mismatch"),
+    ],
+    ids=["metadata", "auxiliary"],
+)
+def test_invalid_insert_or_replace_preserves_existing_row(db, year, payload, error):
+    db.execute("create virtual table v using vec0(emb float[2], year integer, +payload integer)")
+    db.execute("insert into v(rowid, emb, year, payload) values (1, '[1,0]', 2019, 10)")
+    with pytest.raises(sqlite3.Error, match=error):
+        db.execute(
+            "insert or replace into v(rowid, emb, year, payload) values (1, '[9,0]', ?, ?)",
+            (year, payload),
+        )
+    db.commit()
+    assert tuple(db.execute("select rowid, emb, year, payload from v").fetchone()) == (
+        1, _f32([1.0, 0.0]), 2019, 10
+    )
 
 
 def test_insert_creates_chunks_and_vectors(db, snapshot):

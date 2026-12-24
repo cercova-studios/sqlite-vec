@@ -10894,46 +10894,46 @@ cleanup:
   return rc;
 }
 
-int vec0_write_metadata_value(vec0_vtab *p, int metadata_column_idx, i64 rowid, i64 chunk_id, i64 chunk_offset, sqlite3_value * v, int isupdate) {
-  int rc;
-  struct Vec0MetadataColumnDefinition * metadata_column = &p->metadata_columns[metadata_column_idx];
-  vec0_metadata_column_kind kind = metadata_column->kind;
-
-  // verify input value matches column type
-  switch(kind) {
+static int vec0_validate_metadata_value(vec0_vtab *p, int metadata_column_idx,
+                                        sqlite3_value *v) {
+  const struct Vec0MetadataColumnDefinition *metadata_column =
+      &p->metadata_columns[metadata_column_idx];
+  switch(metadata_column->kind) {
     case VEC0_METADATA_COLUMN_KIND_BOOLEAN: {
       if(sqlite3_value_type(v) != SQLITE_INTEGER || ((sqlite3_value_int(v) != 0) && (sqlite3_value_int(v) != 1))) {
-        rc = SQLITE_ERROR;
         vtab_set_error(&p->base, "Expected 0 or 1 for BOOLEAN metadata column %.*s", metadata_column->name_length, metadata_column->name);
-        goto done;
+        return SQLITE_ERROR;
       }
       break;
     }
     case VEC0_METADATA_COLUMN_KIND_INTEGER: {
       if(sqlite3_value_type(v) != SQLITE_INTEGER) {
-        rc = SQLITE_ERROR;
         vtab_set_error(&p->base, "Expected integer for INTEGER metadata column %.*s, received %s", metadata_column->name_length, metadata_column->name, type_name(sqlite3_value_type(v)));
-        goto done;
+        return SQLITE_ERROR;
       }
       break;
     }
     case VEC0_METADATA_COLUMN_KIND_FLOAT: {
       if(sqlite3_value_type(v) != SQLITE_FLOAT) {
-        rc = SQLITE_ERROR;
         vtab_set_error(&p->base, "Expected float for FLOAT metadata column %.*s, received %s", metadata_column->name_length, metadata_column->name, type_name(sqlite3_value_type(v)));
-        goto done;
+        return SQLITE_ERROR;
       }
       break;
     }
     case VEC0_METADATA_COLUMN_KIND_TEXT: {
       if(sqlite3_value_type(v) != SQLITE_TEXT) {
-        rc = SQLITE_ERROR;
         vtab_set_error(&p->base, "Expected text for TEXT metadata column %.*s, received %s", metadata_column->name_length, metadata_column->name, type_name(sqlite3_value_type(v)));
-        goto done;
+        return SQLITE_ERROR;
       }
       break;
     }
   }
+  return SQLITE_OK;
+}
+
+int vec0_write_metadata_value(vec0_vtab *p, int metadata_column_idx, i64 rowid, i64 chunk_id, i64 chunk_offset, sqlite3_value * v, int isupdate) {
+  int rc;
+  vec0_metadata_column_kind kind = p->metadata_columns[metadata_column_idx].kind;
 
   sqlite3_blob * blobValue = NULL;
   rc = sqlite3_blob_open(p->db, p->schemaName, p->shadowMetadataChunksNames[metadata_column_idx], "data", chunk_id, 1, &blobValue);
@@ -11186,6 +11186,44 @@ int vec0Update_Insert(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv,
     goto cleanup;
   }
 
+  // A rejected INSERT must leave both new rowids and REPLACE targets intact.
+  sqlite3_value *auxValues[VEC0_MAX_AUXILIARY_COLUMNS];
+  if (p->numAuxiliaryColumns > 0) {
+    for (int i = 0; i < vec0_num_defined_user_columns(p); i++) {
+      if (p->user_column_kinds[i] != SQLITE_VEC0_USER_COLUMN_KIND_AUXILIARY) {
+        continue;
+      }
+      int auxiliary_key_idx = p->user_column_idxs[i];
+      sqlite3_value *v = argv[2 + VEC0_COLUMN_USERN_START + i];
+      int v_type = sqlite3_value_type(v);
+      if (v_type != SQLITE_NULL && v_type != p->auxiliary_columns[auxiliary_key_idx].type) {
+        rc = SQLITE_CONSTRAINT;
+        vtab_set_error(
+          pVTab,
+          "Auxiliary column type mismatch: The auxiliary column %.*s has type %s, but %s was provided.",
+          p->auxiliary_columns[auxiliary_key_idx].name_length,
+          p->auxiliary_columns[auxiliary_key_idx].name,
+          type_name(p->auxiliary_columns[auxiliary_key_idx].type),
+          type_name(v_type)
+        );
+        goto cleanup;
+      }
+      auxValues[auxiliary_key_idx] = v;
+    }
+  }
+  if (p->numMetadataColumns > 0) {
+    for (int i = 0; i < vec0_num_defined_user_columns(p); i++) {
+      if (p->user_column_kinds[i] != SQLITE_VEC0_USER_COLUMN_KIND_METADATA) {
+        continue;
+      }
+      rc = vec0_validate_metadata_value(p, p->user_column_idxs[i],
+                                       argv[2 + VEC0_COLUMN_USERN_START + i]);
+      if (rc != SQLITE_OK) {
+        goto cleanup;
+      }
+    }
+  }
+
   // Handle INSERT OR REPLACE: if the conflict resolution is REPLACE and the
   // row already exists, delete the existing row first before inserting.
   if (sqlite3_vtab_on_conflict(p->db) == SQLITE_REPLACE) {
@@ -11291,31 +11329,7 @@ int vec0Update_Insert(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv,
   }
 #endif
 
-  // Validate every auxiliary value first, in auxiliary-column order.
-  sqlite3_value *auxValues[VEC0_MAX_AUXILIARY_COLUMNS];
   if(p->numAuxiliaryColumns > 0) {
-    for (int i = 0; i < vec0_num_defined_user_columns(p); i++) {
-      if(p->user_column_kinds[i] != SQLITE_VEC0_USER_COLUMN_KIND_AUXILIARY) {
-        continue;
-      }
-      int auxiliary_key_idx = p->user_column_idxs[i];
-      sqlite3_value * v = argv[2+VEC0_COLUMN_USERN_START + i];
-      int v_type = sqlite3_value_type(v);
-      if(v_type != SQLITE_NULL && (v_type != p->auxiliary_columns[auxiliary_key_idx].type)) {
-        rc = SQLITE_CONSTRAINT;
-        vtab_set_error(
-          pVTab,
-          "Auxiliary column type mismatch: The auxiliary column %.*s has type %s, but %s was provided.",
-          p->auxiliary_columns[auxiliary_key_idx].name_length,
-          p->auxiliary_columns[auxiliary_key_idx].name,
-          type_name(p->auxiliary_columns[auxiliary_key_idx].type),
-          type_name(v_type)
-        );
-        goto cleanup;
-      }
-      auxValues[auxiliary_key_idx] = v;
-    }
-
     if (!p->storage) {
       sqlite3_stmt *stmt;
       sqlite3_str * s = sqlite3_str_new(NULL);
@@ -12135,6 +12149,10 @@ int vec0Update_Update(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv) {
     sqlite3_value * value = argv[2+VEC0_COLUMN_USERN_START + i];
     if(sqlite3_value_nochange(value)) {
       continue;
+    }
+    rc = vec0_validate_metadata_value(p, metadata_column_idx, value);
+    if (rc != SQLITE_OK) {
+      return rc;
     }
     rc = vec0_write_metadata_value(p, metadata_column_idx, rowid, chunk_id, chunk_offset, value, 1);
     if(rc != SQLITE_OK) {

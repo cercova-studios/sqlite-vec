@@ -548,6 +548,10 @@ edges with unknown endpoints before traversal.
 
 ## `vec0`
 
+`vec0` validates INSERT metadata and auxiliary values before assigning a rowid
+or changing a chunk, index, or storage provider. `INSERT OR REPLACE` checks
+these values before deleting the existing row.
+
 ### Shadow Tables
 
 #### `xyz_chunks`
