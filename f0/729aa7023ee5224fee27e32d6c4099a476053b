@@ -1,0 +1,35 @@
+tests/test-partition-keys.py
+  s_36d853a6fd939a::t_1f6b18066b4abe 127-135
+  s_36d853a6fd939a::t_6d786c6ddc9a99 2-4,80-124
+  s_36d853a6fd939a::t_a88b6f30331768 125-126
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_c36f11b2409eed 720-725,894-895
+bindings/rust/sqlite-vec.c
+  s_ed9479984d4e50::t_9fdd46b8d84a50 14116-14118,14376,14390-14403,14421,14639-14640,14683,14933-14962,14964,14985,15027-15035,15046,15048,15066-15074
+sqlite-vec.c
+  s_36d853a6fd939a::t_644f018cddda20 7063-7065,7323,7337-7350,7368,7586-7587,7630,7880-7909,7911,7932,7974-7982,7993,7995,8013-8021
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f0729aa7023ee5224fee27e32d6c4099a476053b",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
