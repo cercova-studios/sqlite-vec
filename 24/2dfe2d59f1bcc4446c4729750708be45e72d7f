@@ -1,0 +1,45 @@
+tests/test-unit.c
+  s_36d853a6fd939a::t_9e4788f881d5ec 3238-3251,3319
+bindings/rust/sqlite-vec.c
+  s_ed9479984d4e50::t_fb1403e81cf377 20139-20149,20353-20362
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_22ae2235937d70 557
+  s_36d853a6fd939a::t_cbc1b989671fc5 555-556
+  s_36d853a6fd939a::t_ae057b0984a118 576
+  s_36d853a6fd939a::t_179c06442668b6 577-581
+  s_36d853a6fd939a::t_ac92207329e43f 582
+sqlite-vec.c
+  s_36d853a6fd939a::t_8bc6d804c6ca9a 12194-12204,12408-12417
+tests/test-insert-delete.py
+  s_36d853a6fd939a::t_683aabc57e714c 9-29
+tests/test-general.py
+  s_36d853a6fd939a::t_357853eb358d1b 43-44
+  s_36d853a6fd939a::t_3ea3d8c08d013f 10
+  s_36d853a6fd939a::t_6f065dee48c879 42,45,48-54,62-66
+  s_36d853a6fd939a::t_a8371f1780c0d4 2-3,8-9,11-16,46-47,55-61
+  s_36d853a6fd939a::t_bc956d1c59f884 26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "242dfe2d59f1bcc4446c4729750708be45e72d7f",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
