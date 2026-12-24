@@ -1,0 +1,101 @@
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_ebe5ef68d37190::t_fe44be07ddb8c5 591,598-603
+  s_982f7d27a2aa02::t_0fa43f6604d7c4 707-708
+  s_ebe5ef68d37190::t_7c860f2872861b 18-25,50,709-1103
+  s_5c07c99f624e8e::t_a6325d4313883a 17
+docs/graph.md
+  s_ebe5ef68d37190::t_7c860f2872861b 132-330
+  s_982f7d27a2aa02::t_0fa43f6604d7c4 131
+engine/crates/vecsearch-core/src/selection.rs
+  s_982f7d27a2aa02::t_af0dceb34bf803 2-3
+engine/crates/vecsearch-core/tests/graph_evidence.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-100
+ARCHITECTURE.md
+  s_ebe5ef68d37190::t_7c860f2872861b 216-250
+  s_982f7d27a2aa02::t_0fa43f6604d7c4 251
+engine/crates/vecsearch-core/src/graph/runtime.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-393
+engine/crates/vecsearch-core/Cargo.toml
+  s_ebe5ef68d37190::t_7c860f2872861b 12
+engine/crates/vecsearch-core/tests/graph_intent.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-104
+engine/crates/vecsearch-core/tests/graph_compiler.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-417
+engine/crates/vecsearch-core/src/graph.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-8,80,83,161-166,237-240,381,405
+  s_ebe5ef68d37190::t_cccacc81c2b76a 10,55-79,81-82,84-91,236,241-268
+  s_ebe5ef68d37190::t_dcf489d0670b6f 92
+  s_ebe5ef68d37190::t_dd947b9b94c251 269
+engine/crates/vecsearch-core/src/graph/read.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-330
+engine/crates/vecsearch-core/src/graph/compiler/parse.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-284
+engine/crates/vecsearch-core/src/graph/application/parse.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-284
+experiments/README.md
+  s_ebe5ef68d37190::t_7c860f2872861b 7-13
+engine/crates/vecsearch-core/src/graph/compiler/properties.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-54
+engine/crates/vecsearch-core/src/graph/evidence.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-123
+engine/crates/vecsearch-core/src/graph/compiler/bind.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-547
+engine/crates/vecsearch-core/tests/graph_read.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-337
+AGENTS.md
+  s_ebe5ef68d37190::t_7c860f2872861b 38-53
+engine/crates/vecsearch-core/src/graph/intent.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-284
+engine/crates/vecsearch-server/src/mcp.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 57,59-64,202,282-284,437,440
+engine/crates/vecsearch-core/tests/graph_application.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-311
+engine/crates/vecsearch-core/src/graph/application.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-392
+engine/crates/vecsearch-server/src/citation.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 31-38,63
+engine/crates/vecsearch-server/src/graph_read/evidence.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-403
+engine/crates/vecsearch-server/src/graph_read.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-386
+engine/crates/vecsearch-server/src/main.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 8,27-28,609-611,641,643-646,668-669,715
+engine/crates/vecsearch-core/src/graph/application/store.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-429
+engine/crates/vecsearch-core/src/graph/compiler.rs
+  s_ebe5ef68d37190::t_7c860f2872861b 1-177
+engine/Cargo.lock
+  s_982f7d27a2aa02::t_b44baf04da36b7 165-185,888-893,1358
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d2de67bfb9fa916b5667eb64dd8321593be6856f",
+  "prompts": {},
+  "sessions": {
+    "s_5c07c99f624e8e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28a16-ca5d-74c2-9473-66aa1893872a",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_982f7d27a2aa02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
