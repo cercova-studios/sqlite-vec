@@ -156,6 +156,9 @@ The encoder can drop optional context and source bodies. If the required
 result cannot fit, the response contains only an error with a category,
 field and optional action. If the error itself cannot fit, admission fails
 on CLI stderr or with an MCP protocol error outside the result allowance.
+Every read first admits the whole graph, so allow work for its size. The
+example's 1,000,000 units suit small graphs. Start at 5,000,000 for one at
+the 10,000-node and 20,000-edge limit.
 On stale generation, refresh the scope before retrying. On ambiguity,
 supply an authorized ID. Reduce the requested output on exhaustion.
 
@@ -184,7 +187,9 @@ exclusive `end`, lowercase `sha256`, and the exact record `body` such as
 `"10 1 CALLS 2\n"`. The importer owns source identity and positions.
 With this metadata, typed investigations use only edges with matching
 record bytes, offsets, digest and revision. Missing or invalid records
-create a gap. Raw patterns still see the imported graph. Filter out all
+create a gap. With no spans at all, investigations use every imported edge
+and still report the gap. When a gap may explain an empty route or list,
+`reason` is `insufficient_coverage`. Raw patterns still see the imported graph. Filter out all
 unauthorized records before import, including their labels and spans.
 
 Use `result.checked` and inspect the returned request, evidence, scope,
@@ -233,12 +238,14 @@ The session returns buffered rows per statement. Declare one integer or
 string primary key named `k` or `id`. A declared `score` is INT64. A
 relationship uses a unique INT64 `eid` or an internal ID when undeclared.
 Create relationships by matching two keys. SET changes one non-key field.
-DELETE requires an isolated node. Reads support one node label per pattern.
+DELETE requires an isolated node. The session cannot delete a relationship,
+so a connected node stays until the host rebuilds the store. Reads support one node label per pattern.
 Raw vector and cross-label projections are outside this profile.
 
 Register trusted bytes with `register_csv("items", bytes)`, then execute
 `COPY V FROM 'items' (header=true, delim=',')`. Headers must follow field
-order. Relationship files start with FROM and TO. COPY never opens a path.
+order. Relationship files start with FROM and TO. An empty cell is a missing
+value, except that a STRING cell is an empty string. Keys cannot be empty. COPY never opens a path.
 A failed row rolls back the statement. CHECKPOINT requires autocommit.
 
 Pass an empty parameter object for a batch. The session parses all

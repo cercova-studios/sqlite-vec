@@ -286,3 +286,26 @@ fn busy_commit_preserves_explicit_transaction_for_rollback() {
     assert_eq!(s.generation().unwrap(), 2);
     assert_eq!(run(&mut s, READ), json!([[]]));
 }
+
+#[test]
+fn copy_reads_empty_typed_cells_as_missing_but_never_as_keys() {
+    let empty = json!({});
+    let mut db = Session::open(":memory:").unwrap();
+    db.execute(
+        "CREATE NODE TABLE V(k INT64 PRIMARY KEY, score INT64, w DOUBLE, name STRING)",
+        &empty,
+    )
+    .unwrap();
+    let copy = "COPY V FROM 'v' (header=true, delim=',')";
+    db.register_csv("v", b"k,score,w,name\n1,,,\n".to_vec())
+        .unwrap();
+    db.execute(copy, &empty).unwrap();
+    assert_eq!(
+        db.execute("MATCH (n:V) RETURN n.score,n.w,n.name", &empty)
+            .unwrap()[0],
+        [[Value::Null, Value::Null, json!("")]]
+    );
+    db.register_csv("v", b"k,score,w,name\n,1,1.5,x\n".to_vec())
+        .unwrap();
+    assert_eq!(db.execute(copy, &empty), Err(Error::Invalid));
+}

@@ -199,7 +199,9 @@ impl<'a> Evaluation<'a> {
             }
         }
         self.gap = observed.len() != edges.len();
-        self.observed = Some(observed);
+        // Without any source records there is nothing to check edges against.
+        // Keep the imported graph visible and report the gap.
+        self.observed = (!self.spans.is_empty()).then_some(observed);
         Ok(())
     }
 
@@ -325,6 +327,7 @@ impl<'a> Evaluation<'a> {
             Some("false") => "observed_bypass",
             Some("not_applicable") => "complete_scope_no_route",
             Some("unknown") => "insufficient_coverage",
+            _ if self.gap && nothing_found(&result["evidence"]) => "insufficient_coverage",
             _ => "observed_records",
         });
         result["gap"] = json!(self.gap);
@@ -366,6 +369,13 @@ impl<'a> Evaluation<'a> {
         }
         Ok(())
     }
+}
+
+fn nothing_found(evidence: &Value) -> bool {
+    evidence.get("route").is_some_and(Value::is_null)
+        || ["edges", "tree"]
+            .iter()
+            .any(|field| evidence[field].as_array().is_some_and(Vec::is_empty))
 }
 
 /// Only optional details may be clipped. Preserve the claim, checked

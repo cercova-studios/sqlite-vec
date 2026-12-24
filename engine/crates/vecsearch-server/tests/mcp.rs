@@ -857,3 +857,57 @@ fn graph_clips_optional_context_without_changing_the_claim() {
         assert_eq!(r["result"]["structuredContent"], clipped);
     });
 }
+
+#[test]
+fn labels_without_spans_keep_routes_and_gaps_explain_empty_answers() {
+    let dir = graph_fixture();
+    let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+    let mut graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":[1,2,3],"edges":[[10,1,2],[11,2,3]],
+        "evidence":{"revision":"r1","coverage":"complete","labels":[{"id":1,"name":"a","zone":"z"}]}});
+    engine
+        .put_doc("demo", "graph", graph.clone(), None, false)
+        .unwrap();
+    let path = evidence_query("path", json!({"id":1,"to":3}));
+    let found = &evidence_cli(&dir, &path)["result"];
+    assert_eq!(found["evidence"]["route"][1]["dst"], 3, "{found}");
+    assert_eq!(found["gap"], true);
+    let verify = evidence_query("verify", json!({"id":1,"to":3,"via":2}));
+    let claim = &evidence_cli(&dir, &verify)["result"];
+    assert_eq!(claim["evidence"]["verdict"], "unknown");
+
+    // One rejected record hides both edges, so absence proves nothing.
+    graph["evidence"]["spans"] =
+        json!([{"edge":10,"revision":"r1","start":0,"end":1,"body":"x","sha256":"bad"}]);
+    engine.put_doc("demo", "graph", graph, None, false).unwrap();
+    for (tool, args) in [
+        ("path", json!({"id":1,"to":3})),
+        ("neighbors", json!({"id":1})),
+        ("impact", json!({"id":3})),
+    ] {
+        let mut q = evidence_query(tool, args);
+        q["request"]["generation"] = json!(3);
+        let result = &evidence_cli(&dir, &q)["result"];
+        assert_eq!(result["reason"], "insufficient_coverage", "{result}");
+    }
+}
+
+#[test]
+fn broken_stored_graphs_do_not_blame_the_request() {
+    for (nodes, edges) in [
+        (json!([1, 2]), json!([[10, 1, 99]])),
+        (json!([1, 2]), json!([[10, 1, 2], [10, 2, 1]])),
+        (json!([1, 1]), json!([])),
+        (json!("bad"), json!([])),
+    ] {
+        let dir = graph_fixture();
+        let engine = vecsearch_core::Engine::open(dir.path().join("data")).unwrap();
+        let graph = json!({"node_type":"Function","edge_type":"CALLS","nodes":nodes,"edges":edges});
+        engine.put_doc("demo", "graph", graph, None, false).unwrap();
+        let error = evidence_cli(&dir, &evidence_query("find", json!({"id":1})));
+        assert_eq!(
+            error["error"]["category"], "unavailable_evidence",
+            "{edges}"
+        );
+        assert!(error["error"].get("action").is_none());
+    }
+}

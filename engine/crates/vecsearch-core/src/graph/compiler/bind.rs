@@ -285,9 +285,6 @@ impl Binder<'_> {
                 None
             }
         };
-        // The entire visible right-hand match is nullable. Filtering rows
-        // after the join would silently drop unmatched source nodes.
-        let join = if optional { "LEFT JOIN" } else { "JOIN" };
         let (src, dst) = if step.direction == Direction::In {
             ("dst", "src")
         } else {
@@ -302,12 +299,15 @@ impl Binder<'_> {
             }
             _ => format!("{schema}.graph_edges"),
         };
+        if optional {
+            return self.optional_step(&edges, src, dst, repeated, filter);
+        }
         while self.depth < end {
             let prev = self.depth;
             self.depth += 1;
             let i = self.depth;
             self.joins.push_str(&format!(
-                " {join} ({edges} e{i} JOIN {schema}.graph_nodes n{i}
+                " JOIN ({edges} e{i} JOIN {schema}.graph_nodes n{i}
                   ON n{i}.id=e{i}.{dst} AND n{i}.visible=1)
                   ON e{i}.{src}=n{prev}.id AND e{i}.visible=1"
             ));
@@ -315,11 +315,40 @@ impl Binder<'_> {
         if let Some(index) = repeated {
             self.joins.push_str(&format!(" AND n{end}.id=n{index}.id"));
         }
-        if let Some(pred) = filter {
-            let condition = self.predicate(pred)?;
-            self.joins.push_str(" AND ");
-            self.joins.push_str(&condition);
+        Ok(())
+    }
+
+    // The entire visible right-hand match is nullable. Filtering rows after
+    // the join would drop unmatched source nodes. Test the whole match while
+    // joining the edge: SQLite materializes a parenthesized LEFT JOIN operand
+    // for the entire graph. The inner n{i} deliberately shadows the outer one.
+    // ponytail: an undirected optional step still scans every edge, because its
+    // UNION ALL cannot use the anchor. Split the orientations if that matters.
+    fn optional_step(
+        &mut self,
+        edges: &str,
+        src: &str,
+        dst: &str,
+        repeated: Option<usize>,
+        filter: Option<&Predicate>,
+    ) -> Result<()> {
+        let prev = self.depth;
+        self.depth += 1;
+        let i = self.depth;
+        let schema = self.schema;
+        let mut matched = format!("n{i}.id=e{i}.{dst} AND n{i}.visible=1");
+        if let Some(index) = repeated {
+            matched.push_str(&format!(" AND n{i}.id=n{index}.id"));
         }
+        if let Some(pred) = filter {
+            matched.push_str(" AND ");
+            matched.push_str(&self.predicate(pred)?);
+        }
+        self.joins.push_str(&format!(
+            " LEFT JOIN {edges} e{i} ON e{i}.{src}=n{prev}.id AND e{i}.visible=1
+               AND EXISTS(SELECT 1 FROM {schema}.graph_nodes n{i} WHERE {matched})
+              LEFT JOIN {schema}.graph_nodes n{i} ON n{i}.id=e{i}.{dst}"
+        ));
         Ok(())
     }
 

@@ -339,4 +339,54 @@ mod tests {
         drop(app);
         assert_eq!(Session::open(&path).unwrap().generation().unwrap(), 0);
     }
+
+    // Plans must follow the anchor's edges, not scan the relationship table.
+    #[test]
+    fn anchored_reads_do_not_grow_with_the_graph() {
+        let empty = serde_json::json!({});
+        let steps = |n: i64| {
+            let mut app = Session::open(":memory:").unwrap();
+            app.execute(
+                "CREATE NODE TABLE N(k INT64 PRIMARY KEY); CREATE REL TABLE R(FROM N TO N)",
+                &empty,
+            )
+            .unwrap();
+            let (mut nodes, mut edges) = (String::from("k\n"), String::from("FROM,TO\n"));
+            for i in 0..n {
+                nodes += &format!("{i}\n");
+                edges += &format!("{i},{}\n", (i + 1) % n);
+            }
+            app.register_csv("n", nodes.into()).unwrap();
+            app.register_csv("e", edges.into()).unwrap();
+            app.execute("COPY N FROM 'n' (header=true, delim=',')", &empty)
+                .unwrap();
+            app.execute("COPY R FROM 'e' (header=true, delim=',')", &empty)
+                .unwrap();
+            [
+                "MATCH (a:N)-[:R*3]->(b) WHERE a.k=$k RETURN b.k",
+                "MATCH (a:N)-[:R*2]->(b) WHERE b.k=$k RETURN a.k",
+                "MATCH (a:N) WHERE a.k=$k OPTIONAL MATCH (a)-[:R]->(b) RETURN b.k",
+                "MATCH (a:N) WHERE a.k=$k OPTIONAL MATCH (a)<-[:R]-(b) RETURN b.k",
+            ]
+            .map(|query| {
+                let hits = Arc::new(AtomicU32::new(0));
+                let counter = hits.clone();
+                app.db
+                    .progress_handler(
+                        1,
+                        Some(move || {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }),
+                    )
+                    .unwrap();
+                let rows = app.execute(query, &serde_json::json!({"k":7})).unwrap();
+                assert!(!rows[0].is_empty() && !rows[0][0][0].is_null(), "{query}");
+                (query, hits.load(Ordering::Relaxed))
+            })
+        };
+        for ((query, small), (_, large)) in steps(200).into_iter().zip(steps(2000)) {
+            assert!(large < small * 2, "{query}: {small} -> {large} steps");
+        }
+    }
 }

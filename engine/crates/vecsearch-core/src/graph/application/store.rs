@@ -2,6 +2,8 @@
 //! selected label pair to the shared read compiler without copying any rows.
 use super::*;
 
+// The fixed statistics tell SQLite that a label covers much of a table while
+// a key does not. Without them it joins on the label and scans every edge.
 const SCHEMA:&str="
 BEGIN IMMEDIATE;
 CREATE TABLE app_meta(generation INTEGER NOT NULL,schema_id TEXT NOT NULL) STRICT;
@@ -12,6 +14,14 @@ CREATE TABLE app_edges(label TEXT,id INTEGER,src ANY NOT NULL,dst ANY NOT NULL,P
 CREATE INDEX app_out ON app_edges(label,src,dst,id);
 CREATE INDEX app_in ON app_edges(label,dst,src,id);
 CREATE TABLE app_properties(label TEXT,owner ANY,name TEXT,value ANY NOT NULL,PRIMARY KEY(label,owner,name)) STRICT, WITHOUT ROWID;
+ANALYZE;
+INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+ ('app_nodes','app_nodes','1000000 500000 1'),
+ ('app_edges','app_edges','1000000 500000 1'),
+ ('app_edges','app_out','1000000 500000 10 2 1'),
+ ('app_edges','app_in','1000000 500000 10 2 1'),
+ ('app_properties','app_properties','1000000 500000 5 1');
+ANALYZE sqlite_schema;
 COMMIT;";
 
 const VIEWS:&str="
@@ -344,12 +354,15 @@ pub(super) fn copy(db: &Connection, label: &str, bytes: &[u8]) -> Result<bool> {
         return Err(Error::Invalid);
     }
     let mut changed = false;
+    // CSV cannot tell an empty string from a missing one, so strings stay empty.
+    let missing = |ty: Type, s: &str| s.is_empty() && ty != Type::String;
     for record in csv.records() {
         let row = record.map_err(|_| Error::Invalid)?;
         let values = def
             .fields
             .iter()
             .zip(row.iter().skip(if ends.is_some() { 2 } else { 0 }))
+            .filter(|((_, ty), s)| !missing(*ty, s))
             .map(|((name, ty), s)| Ok((name.clone(), ty.csv(s)?)))
             .collect::<Result<_>>()?;
         if let Some((a, left, b, right)) = ends {

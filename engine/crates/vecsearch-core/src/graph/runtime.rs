@@ -161,7 +161,7 @@ impl Meter {
     /// Discover only the imported graph's scope and read limits.
     pub fn describe(&self, engine: &Engine, index: &str) -> Result<Value, DslError> {
         self.charge(1)?;
-        let (graph, revision) = Graph::load(engine, index)?;
+        let (graph, revision) = Graph::load(engine, index).map_err(stored)?;
         graph.check_size()?;
         self.charge((graph.nodes.len() + graph.edges.len()) as u64)?;
         Ok(
@@ -188,7 +188,7 @@ impl Meter {
         read: impl FnOnce(&GraphRead<'_>, Records<'_>) -> Result<T, DslError>,
     ) -> Result<T, DslError> {
         self.charge(1)?;
-        let (graph, revision) = Graph::load(engine, scope.graph)?;
+        let (graph, revision) = Graph::load(engine, scope.graph).map_err(stored)?;
         graph.check_size()?;
         self.charge((graph.nodes.len() + graph.edges.len()) as u64)?;
         if graph.node_type != scope.node_type
@@ -210,7 +210,7 @@ impl Meter {
         let db = Connection::open_in_memory().map_err(sql)?;
         crate::shard::register_sqlite_vec(&db)?;
         self.run(&db, || {
-            GraphRead::materialize(&db, &graph, revision.as_i64(), scope)?;
+            GraphRead::materialize(&db, &graph, revision.as_i64(), scope).map_err(stored)?;
             db.execute_batch("PRAGMA query_only=ON").map_err(sql)?;
             let tx = db.unchecked_transaction().map_err(sql)?;
             read(
@@ -250,6 +250,15 @@ fn read_only(ctx: AuthContext<'_>) -> Authorization {
             ..
         } => Authorization::Allow,
         _ => Authorization::Deny,
+    }
+}
+
+// The request scope is already checked here. A malformed stored graph is not
+// something the caller can correct.
+fn stored(error: DslError) -> DslError {
+    match error {
+        DslError::InvalidInput { reason, .. } => DslError::Storage { reason },
+        other => other,
     }
 }
 
