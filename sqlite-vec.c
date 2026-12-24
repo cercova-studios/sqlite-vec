@@ -7060,6 +7060,9 @@ typedef enum  {
   
   // "Not equal to" constraint on a PARTITON KEY column, ex `year != 2024`
   VEC0_PARTITION_OPERATOR_NE = 'f',
+
+  // All-at-once IN constraint, ex `year IN (2023, 2024)`.
+  VEC0_PARTITION_OPERATOR_IN = 'g',
 } vec0_partition_operator;
 typedef enum  {
   VEC0_METADATA_OPERATOR_EQ = 'a',
@@ -7317,7 +7320,7 @@ static int vec0_best_index_scan_constraints(sqlite3_vtab *pVTab, vec0_vtab *p,
   return SQLITE_OK;
 }
 
-static void vec0_best_index_append_partition_constraints(
+static int vec0_best_index_append_partition_constraints(
     vec0_vtab *p, sqlite3_index_info *pIdxInfo, sqlite3_str *idxStr,
     int *pArgvIndex) {
   for (int i = 0; i < pIdxInfo->nConstraint; i++) {
@@ -7331,7 +7334,20 @@ static void vec0_best_index_append_partition_constraints(
     }
     char value = 0;
     switch (op) {
-    case SQLITE_INDEX_CONSTRAINT_EQ: value = VEC0_PARTITION_OPERATOR_EQ; break;
+    case SQLITE_INDEX_CONSTRAINT_EQ:
+      value = VEC0_PARTITION_OPERATOR_EQ;
+#if COMPILER_SUPPORTS_VTAB_IN
+      if (sqlite3_libversion_number() >= 3038000 &&
+          sqlite3_vtab_in(pIdxInfo, i, -1)) {
+        if (sqlite3_stricmp(sqlite3_vtab_collation(pIdxInfo, i), "BINARY") != 0) {
+          vtab_set_error(&p->base, "KNN partition key IN requires BINARY collation");
+          return SQLITE_ERROR;
+        }
+        sqlite3_vtab_in(pIdxInfo, i, 1);
+        value = VEC0_PARTITION_OPERATOR_IN;
+      }
+#endif
+      break;
     case SQLITE_INDEX_CONSTRAINT_GT: value = VEC0_PARTITION_OPERATOR_GT; break;
     case SQLITE_INDEX_CONSTRAINT_LE: value = VEC0_PARTITION_OPERATOR_LE; break;
     case SQLITE_INDEX_CONSTRAINT_LT: value = VEC0_PARTITION_OPERATOR_LT; break;
@@ -7349,6 +7365,7 @@ static void vec0_best_index_append_partition_constraints(
       sqlite3_str_appendchar(idxStr, 1, '_');
     }
   }
+  return SQLITE_OK;
 }
 
 static int vec0_metadata_constraint_op(sqlite3_vtab *pVTab, vec0_vtab *p,
@@ -7566,7 +7583,8 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
   }
 #endif
 
-  vec0_best_index_append_partition_constraints(p, pIdxInfo, idxStr, &argvIndex);
+  rc = vec0_best_index_append_partition_constraints(p, pIdxInfo, idxStr, &argvIndex);
+  if (rc != SQLITE_OK) return rc;
   if (vec0_best_index_append_metadata_constraints(pVTab, p, pIdxInfo, idxStr,
                                                   &argvIndex) != SQLITE_OK) {
     return SQLITE_ERROR;
@@ -7609,7 +7627,7 @@ static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
   if (t.iMatchTerm >= 0) {
     rc = vec0_best_index_build_knn(pVTab, p, pIdxInfo, &t, idxStr);
     if (rc != SQLITE_OK) {
-      sqlite3_str_finish(idxStr);
+      sqlite3_free(sqlite3_str_finish(idxStr));
       return rc;
     }
   } else if (t.iRowidTerm >= 0) {
@@ -7859,8 +7877,38 @@ int vec0_get_metadata_text_long_value(
     return rc;
 }
 
+#if COMPILER_SUPPORTS_VTAB_IN
+static int vec0_chunks_append_partition_in(sqlite3_str *sql, int partition_idx,
+                                           sqlite3_value *list) {
+  sqlite3_str_appendf(sql, " partition%02d IN (", partition_idx);
+  const char *parameter = "?";
+  sqlite3_value *entry;
+  int rc;
+  for (rc = sqlite3_vtab_in_first(list, &entry); rc == SQLITE_OK && entry;
+       rc = sqlite3_vtab_in_next(list, &entry)) {
+    sqlite3_str_appendall(sql, parameter);
+    parameter = ",?";
+  }
+  sqlite3_str_appendall(sql, ")");
+  return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+static int vec0_chunks_bind_partition_in(sqlite3_stmt *stmt, int *parameter,
+                                         sqlite3_value *list) {
+  sqlite3_value *entry;
+  int rc;
+  // Restart the list after preparing the statement, preserving SQLite values.
+  for (rc = sqlite3_vtab_in_first(list, &entry); rc == SQLITE_OK && entry;
+       rc = sqlite3_vtab_in_next(list, &entry)) {
+    rc = sqlite3_bind_value(stmt, (*parameter)++, entry);
+    if (rc != SQLITE_OK) return rc;
+  }
+  return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+#endif
+
 /**
- * @brief Crete at "iterator" (sqlite3_stmt) of chunks with the given constraints
+ * @brief Create an iterator (sqlite3_stmt) over chunks with the given constraints
  *
  * Any VEC0_IDXSTR_KIND_KNN_PARTITON_CONSTRAINT values in idxStr/argv will be applied
  * as WHERE constraints in the underlying stmt SQL, and any consumer of the stmt
@@ -7881,7 +7929,7 @@ int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value
   assert(argc == numValueEntries);
 
   int rc;
-  sqlite3_str * s = sqlite3_str_new(NULL);
+  sqlite3_str * s = sqlite3_str_new(p->db);
   sqlite3_str_appendf(s, "select chunk_id, validity, rowids "
                          " from " VEC0_SHADOW_CHUNKS_NAME,
                          p->schemaName, p->tableName);
@@ -7923,6 +7971,15 @@ int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value
      case VEC0_PARTITION_OPERATOR_NE:
       sqlite3_str_appendf(s, " partition%02d != ? ", partition_idx);
       break;
+#if COMPILER_SUPPORTS_VTAB_IN
+     case VEC0_PARTITION_OPERATOR_IN:
+      rc = vec0_chunks_append_partition_in(s, partition_idx, argv[i]);
+      if (rc != SQLITE_OK) {
+        sqlite3_free(sqlite3_str_finish(s));
+        return rc;
+      }
+      break;
+#endif
      default: {
       char * zSql = sqlite3_str_finish(s);
       sqlite3_free(zSql);
@@ -7933,7 +7990,9 @@ int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value
 
   }
 
+  rc = sqlite3_str_errcode(s);
   char *zSql = sqlite3_str_finish(s);
+  if (rc != SQLITE_OK) return rc;
   if (!zSql) {
     return SQLITE_NOMEM;
   }
@@ -7951,7 +8010,15 @@ int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value
     if(kind != VEC0_IDXSTR_KIND_KNN_PARTITON_CONSTRAINT) {
       continue;
     }
-    sqlite3_bind_value(*outStmt, n++, argv[i]);
+#if COMPILER_SUPPORTS_VTAB_IN
+    if (idxStr[idx + 2] == VEC0_PARTITION_OPERATOR_IN) {
+      rc = vec0_chunks_bind_partition_in(*outStmt, &n, argv[i]);
+    } else
+#endif
+    {
+      rc = sqlite3_bind_value(*outStmt, n++, argv[i]);
+    }
+    if (rc != SQLITE_OK) return rc;
   }
 
   return rc;

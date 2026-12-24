@@ -1,4 +1,7 @@
 import sqlite3
+
+import pytest
+
 from helpers import exec, vec0_shadow_table_contents
 
 
@@ -72,6 +75,62 @@ def test_updates(db, snapshot):
     assert exec(db, "update v set p = ? where rowid = ?", ["new", 1]) == snapshot(
         name="2. update #1"
     )
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 38), reason="requires sqlite3_vtab_in")
+@pytest.mark.parametrize("kind, partitions", [("integer", (2, 3)), ("text", ("b'", "c\0d"))])
+def test_knn_partition_in_uses_global_top_k(db, kind, partitions):
+    db.execute(f"create virtual table v using vec0(cat {kind} partition key, emb float[1])")
+    db.execute("create table reference(id integer primary key, cat, x)")
+    rows = [
+        (rowid, partitions[partition], rowid)
+        for rowid, partition in [(1, 0), (2, 1), (4, 0), (5, 1), (7, 0), (8, 1)]
+    ] + [(9, "other" if kind == "text" else 4, 0), (10, None, 0)]
+    db.executemany("insert into reference values (?, ?, ?)", rows)
+    db.executemany(
+        "insert into v(rowid, cat, emb) values (?, ?, ?)",
+        [(rowid, cat, f"[{x}]") for rowid, cat, x in rows],
+    )
+    args = (*reversed(partitions), partitions[0], None)
+    expected = [tuple(row) for row in db.execute(
+        "select id, cat, abs(x) from reference where cat in (?, ?, ?, ?) order by abs(x) limit 3",
+        args,
+    )]
+    assert [tuple(row) for row in db.execute(
+        "select rowid, cat, distance from v where emb match '[0]' and cat in (?, ?, ?, ?) and k=3",
+        args,
+    )] == expected
+    assert [row[0] for row in db.execute(
+        "select rowid from v where emb match '[0]' and k=3 and cat in "
+        "(select cat from reference where id in (1, 2)) and cat in (?, ?)",
+        (partitions[1], None),
+    )] == [2, 5, 8]
+    assert db.execute(
+        "select rowid from v where emb match '[0]' and k=3 and cat in "
+        "(select cat from reference where id < 0)"
+    ).fetchall() == []
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 41), reason="requires virtual-table LIMIT pushdown")
+def test_knn_partition_in_limit_and_offset(db):
+    db.execute("create virtual table v using vec0(cat integer partition key, emb float[1])")
+    db.executemany(
+        "insert into v(rowid, cat, emb) values (?, ?, ?)",
+        [(1, 2, "[1]"), (2, 3, "[2]"), (3, 2, "[3]"), (4, 3, "[4]")],
+    )
+    assert [tuple(row) for row in db.execute(
+        "select rowid, distance from v where emb match '[0]' and cat in (2, 3) "
+        "order by distance limit 2 offset 1"
+    )] == [(2, 2.0), (3, 3.0)]
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 38), reason="requires sqlite3_vtab_in")
+def test_knn_partition_in_rejects_nonbinary_collation(db):
+    db.execute("create virtual table v using vec0(cat text partition key, emb float[1])")
+    with pytest.raises(sqlite3.OperationalError, match="partition key IN requires BINARY"):
+        db.execute(
+            "select rowid from v where emb match '[0]' and k=2 and cat collate nocase in ('a', 'b')"
+        ).fetchall()
 
 
 class Row:

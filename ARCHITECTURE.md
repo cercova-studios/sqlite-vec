@@ -717,6 +717,12 @@ Distance calculation, distance predicates and top-k merging use the same bitmap
 and ranking code as whole-chunk reads. Partition predicates still select chunks
 in SQL, and text IDs still resolve through the shared rowid-IN collection.
 
+On SQLite 3.38 and newer, a partition-key `IN` list is passed to one KNN scan.
+The chunk query binds the list as a SQL `IN` predicate before ranking. The
+existing top-k merge applies one cutoff across all matching partitions.
+Conjunctive partition filters share that chunk query. Partition-key `IN`
+requires `BINARY` collation and uses the connection's SQL parameter limit.
+
 The reader keeps whole-chunk reads when more than one-eighth of slots survive,
 or when surviving bytes plus 64 KiB per read run reach the full chunk size.
 This private cost heuristic avoids many small BLOB calls; it is not a SQLite
@@ -885,6 +891,8 @@ is encoded with `'A' + partition_idx` and can be decoded with `c - 'A'`.
 The third character of the block denotes which operator is used in the
 constraint. It will be one of the values of `enum vec0_partition_operator`, as
 only a subset of operations are supported on partition keys.
+For `VEC0_PARTITION_OPERATOR_IN` (`'g'`), `argv[i]` holds the full list for
+`sqlite3_vtab_in_first()` and `sqlite3_vtab_in_next()`.
 
 The fourth character of the block is a `_` filler.
 
