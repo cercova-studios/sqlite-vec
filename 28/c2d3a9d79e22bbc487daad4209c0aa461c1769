@@ -1,0 +1,53 @@
+experiments/graphir/apps194/run.py
+  s_96c0591bdb7ba2::t_a9c8a58eb80ea1 113-175
+  s_fad680495f116e::t_57a906fbf67f23 1-112,176-181
+experiments/graphir/apps194/observe.py
+  s_96c0591bdb7ba2::t_a9c8a58eb80ea1 61-117
+  s_fad680495f116e::t_e6f539455eb9f5 1-60,118-125
+experiments/graphir/qualify/run.py
+  s_96c0591bdb7ba2::t_e2ce7bc680f94f 6-161
+  s_693bb68d305365::t_7c8650daf9fadf 1-5,162-174
+experiments/graphir/cases194/compare.py
+  s_96c0591bdb7ba2::t_1eab472bf05630 38-40,48
+  s_693bb68d305365::t_00435e358d4c04 1-37,41-47,49-92
+experiments/graphir/cases194/replay.py
+  s_693bb68d305365::t_77dd4243dc1821 1-261
+experiments/graphir/apps194/README.md
+  s_693bb68d305365::t_90e225e204b1a3 1-41
+experiments/graphir/qualify/README.md
+  s_96c0591bdb7ba2::t_bd88a87a808e00 1-64
+experiments/graphir/qualify/measure.py
+  s_96c0591bdb7ba2::t_f70d44985823e6 1-35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "28c2d3a9d79e22bbc487daad4209c0aa461c1769",
+  "prompts": {},
+  "sessions": {
+    "s_693bb68d305365": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_fad680495f116e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a28a16-ca5d-74c2-9473-66aa1893872a",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
