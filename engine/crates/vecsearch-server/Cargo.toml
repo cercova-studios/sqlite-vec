@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+immutable-flat = ["vecsearch-core/immutable-flat"]
 grpc = ["vecsearch-core/grpc"]
 
 [[bin]]

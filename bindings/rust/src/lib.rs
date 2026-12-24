@@ -83,3 +83,7 @@ mod tests {
         }
     }
 }
+
+/// Fingerprint of the C sources, compiler and arguments for the static exact-flat build.
+#[cfg(feature = "exact-flat")]
+pub const EXACT_FLAT_BUILD_ID: &str = env!("SQLITE_VEC_EXACT_FLAT_BUILD_ID");
