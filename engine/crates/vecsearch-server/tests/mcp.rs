@@ -472,6 +472,73 @@ fn strict_requests_reject_duplicate_keys_before_dispatch() {
 }
 
 #[test]
+fn compact_fetch_checks_the_whole_batch_and_preserves_order() {
+    let fixture = common::fixture();
+    let dir = fixture.path();
+    let hits = common::run(
+        dir,
+        &["search", "code", r#"{"query":{"match":{"body":"needle"}}}"#],
+    );
+    let refs = &hits["citations"];
+    let full = common::run(dir, &["fetch", "code", &refs.to_string()]);
+    let mixed = json!([full["rows"][1]["citation"], refs[0]]);
+    let compact = common::run(dir, &["fetch", "code", &mixed.to_string(), "--compact"]);
+    assert_eq!(compact["coverage"], full["coverage"]);
+    for i in 0..2 {
+        assert_eq!(compact["rows"][i]["citation"], refs[1 - i]);
+        assert_eq!(compact["rows"][i]["body"], full["rows"][1 - i]["body"]);
+    }
+    let back = json!([
+        compact["rows"][1]["citation"],
+        compact["rows"][0]["citation"]
+    ]);
+    assert_eq!(
+        common::run(dir, &["fetch", "code", &back.to_string()]),
+        full
+    );
+    assert!(
+        !common::cli(
+            dir,
+            &["fetch", "code", "--compact", &back.to_string(), "--compact"]
+        )
+        .status
+        .success()
+    );
+    let files = common::run(dir, &["identifier", "code", "needle"]);
+    with_data(&dir.join("data"), &[], |rpc| {
+        let mut call = |citations: &Value, flag: Value| {
+            rpc(
+                "tools/call",
+                json!({"name":"fetch","arguments":{"index":"code","citations":citations,"compact":flag}}),
+            )
+        };
+        for flag in [Value::Null, json!(1), json!("true")] {
+            let reply = call(&mixed, flag);
+            assert!(reply.get("error").is_some() || reply["result"]["isError"] == true);
+        }
+        let mut stale = mixed.clone();
+        stale[1]["check"] = json!("changed");
+        for bad in [
+            stale,
+            json!([refs[0], refs[0]]),
+            json!([files["files"][0]["citation"]]),
+            files["files"].clone(),
+        ] {
+            let reply = call(&bad, json!(true));
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(!reply.to_string().contains("fn needle"));
+        }
+        let result = call(&mixed, json!(true));
+        assert_eq!(result["result"]["structuredContent"], compact);
+        assert_eq!(result["result"]["content"][0]["text"], compact.to_string());
+        assert_eq!(
+            call(refs, json!(false))["result"]["structuredContent"],
+            full
+        );
+    });
+}
+
+#[test]
 fn scoped_traversals_match_shared_graph_cases() {
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/graph-fixtures.json"

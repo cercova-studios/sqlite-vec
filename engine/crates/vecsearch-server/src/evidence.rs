@@ -163,6 +163,8 @@ pub fn search(
 pub struct Fetch {
     pub index: String,
     pub citations: Batch,
+    #[serde(default)]
+    pub compact: bool,
 }
 
 #[derive(Deserialize)]
@@ -178,11 +180,21 @@ pub fn fetch(
     request: Fetch,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Value, DslError> {
-    let Fetch { index, citations } = request;
+    let Fetch {
+        index,
+        citations,
+        compact,
+    } = request;
     let citations = match citations {
+        Batch::Spans(spans) => spans,
+        _ if compact => {
+            return Err(DslError::invalid(
+                "compact fetch requires span citations",
+                "omit compact for files or numbered lines",
+            ));
+        }
         Batch::Lines(lines) => return crate::identifier::verify(engine, &index, lines, cancel),
         Batch::Files(files) => return crate::identifier::fetch(engine, &index, files, cancel),
-        Batch::Spans(spans) => spans,
     };
     let mut ids = HashSet::new();
     if !(1..=64).contains(&citations.len())
@@ -229,7 +241,12 @@ pub fn fetch(
         if !expected.matches(&actual) {
             return Err(stale());
         }
-        rows.push(json!({"citation":actual,"body":body}));
+        let citation = if compact {
+            json!({"index":actual.index,"id":actual.id,"check":actual.check()})
+        } else {
+            json!(actual)
+        };
+        rows.push(json!({"citation":citation,"body":body}));
     }
     if !hits.is_empty() {
         return Err(stale());
