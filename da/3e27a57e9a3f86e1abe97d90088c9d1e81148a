@@ -1,0 +1,40 @@
+AGENTS.md
+  s_693bb68d305365::t_528aae6197f038 38-53
+engine/crates/vecsearch-server/src/graph_read/evidence.rs
+  s_693bb68d305365::t_528aae6197f038 202-204,330,374-378
+  s_693bb68d305365::t_cd1a83763b169c 379-380
+engine/crates/vecsearch-core/src/graph/application/store.rs
+  s_693bb68d305365::t_528aae6197f038 5-6,17-24,390-391,398
+engine/crates/vecsearch-core/src/graph/runtime.rs
+  s_693bb68d305365::t_528aae6197f038 164,191,213,256-261
+  s_693bb68d305365::t_6820e932f49c00 262-264
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_693bb68d305365::t_528aae6197f038 860-913
+engine/crates/vecsearch-core/src/graph/application.rs
+  s_693bb68d305365::t_528aae6197f038 441-489
+  s_693bb68d305365::t_a245b9da2fbc1f 490
+engine/crates/vecsearch-core/src/graph/compiler/bind.rs
+  s_693bb68d305365::t_528aae6197f038 310-312,318,326-350,352-353,355-359
+experiments/README.md
+  s_693bb68d305365::t_528aae6197f038 9-15
+docs/graph.md
+  s_693bb68d305365::t_528aae6197f038 159-161,190-192,249-250,261-262
+engine/crates/vecsearch-core/tests/graph_application.rs
+  s_693bb68d305365::t_528aae6197f038 337-359
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "da3e27a57e9a3f86e1abe97d90088c9d1e81148a",
+  "prompts": {},
+  "sessions": {
+    "s_693bb68d305365": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
