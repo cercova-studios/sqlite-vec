@@ -37,7 +37,7 @@ commands:
   search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
   identifier <index> <name> [--kind definition|call] [--limit N | --max-bytes N] [--cursor TOKEN]  Filter Python sites or search all text
-  fetch <index> [citations-json|-]      Verify and read 1 to 64 span or file citations
+  fetch <index> [citations-json|-] [--compact]  Verify 1 to 64 citations. Compact output is for spans only
   undo <index> <request-id> [--execute] Preview or apply Session undo (dry-run by default)
   optimize <index> [--execute]          Preview or seal hot rows to cold segments (dry-run by default)
   export-snapshot <index> --fields a,b --out FILE [--vectors-out FILE] [--quantize f32|int8] [--vector-field F] [--no-vectors]  Export public snapshot";
@@ -614,14 +614,29 @@ fn cmd_graph(engine: &Engine, op: &str, mut args: impl Iterator<Item = String>) 
 }
 
 fn cmd_fetch(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<i32, DslError> {
-    let usage = || DslError::invalid("invalid fetch arguments", "use fetch INDEX CITATIONS_JSON or pipe a citation array");
+    let usage = || {
+        DslError::invalid(
+            "invalid fetch arguments",
+            "use fetch INDEX [CITATIONS_JSON|-] [--compact] or pipe a citation array",
+        )
+    };
     let index = args.next().ok_or_else(usage)?;
-    let raw = args.next();
-    if args.next().is_some() {
-        return Err(usage());
+    let mut raw = None;
+    let mut compact = false;
+    for arg in args {
+        match arg.as_str() {
+            "--compact" if !compact => compact = true,
+            s if raw.is_none() && !s.starts_with("--") => raw = Some(arg),
+            _ => return Err(usage()),
+        }
     }
     let citations = vecsearch_dsl::strict_json(&read_arg_or_stdin(raw)?).map_err(|_| usage())?;
-    println!("{}", evidence::fetch(engine, evidence::Fetch { index, citations }, None)?);
+    let request = evidence::Fetch {
+        index,
+        citations,
+        compact,
+    };
+    println!("{}", evidence::fetch(engine, request, None)?);
     Ok(0)
 }
 
