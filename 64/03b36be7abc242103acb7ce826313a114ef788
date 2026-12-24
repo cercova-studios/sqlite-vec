@@ -1,0 +1,21 @@
+experiments/README.md
+  s_ebe5ef68d37190::t_e2580287e74b6e 7-13
+AGENTS.md
+  s_ebe5ef68d37190::t_e2580287e74b6e 38-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6403b36be7abc242103acb7ce826313a114ef788",
+  "prompts": {},
+  "sessions": {
+    "s_ebe5ef68d37190": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a289fc-473f-7d23-bb5a-a61fb11e452b",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
