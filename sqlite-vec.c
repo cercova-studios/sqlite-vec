@@ -12738,8 +12738,163 @@ static int vec0Rename(sqlite3_vtab *pVtab, const char *zNew) {
   return SQLITE_OK;
 }
 
+#if SQLITE_VERSION_NUMBER >= 3044000
+static int vec0_integrity_prepare(sqlite3 *db, char *sql, sqlite3_stmt **stmt) {
+  if (!sql) return SQLITE_NOMEM;
+  int rc = sqlite3_prepare_v2(db, sql, -1, stmt, NULL);
+  sqlite3_free(sql);
+  return rc;
+}
+
+static int vec0_integrity_blob_has_size(sqlite3_stmt *stmt, int column, int bytes) {
+  return sqlite3_column_type(stmt, column) == SQLITE_BLOB &&
+         sqlite3_column_bytes(stmt, column) == bytes;
+}
+
+static int vec0_integrity_check_slots(sqlite3_stmt *chunks, sqlite3_stmt *mapping,
+                                      int chunkSize, i64 *occupied, char **issue) {
+  i64 chunk = sqlite3_column_int64(chunks, 0);
+  if (sqlite3_column_type(chunks, 1) != SQLITE_INTEGER ||
+      sqlite3_column_int64(chunks, 1) != chunkSize ||
+      !vec0_integrity_blob_has_size(chunks, 2, chunkSize / CHAR_BIT) ||
+      !vec0_integrity_blob_has_size(chunks, 3, chunkSize * (int)sizeof(i64))) {
+    *issue = sqlite3_mprintf("invalid chunk layout for chunk %lld", chunk);
+    return *issue ? SQLITE_OK : SQLITE_NOMEM;
+  }
+
+  u8 *validity = (u8 *)sqlite3_column_blob(chunks, 2);
+  const u8 *rowids = sqlite3_column_blob(chunks, 3);
+  if (!validity || !rowids) return SQLITE_NOMEM;
+
+  for (int slot = 0; slot < chunkSize; slot++) {
+    if (!bitmap_get(validity, slot)) continue;
+    i64 rowid;
+    memcpy(&rowid, rowids + slot * sizeof(rowid), sizeof(rowid));
+    sqlite3_bind_int64(mapping, 1, rowid);
+    sqlite3_bind_int64(mapping, 2, chunk);
+    sqlite3_bind_int(mapping, 3, slot);
+    int rc = sqlite3_step(mapping);
+    if (rc == SQLITE_DONE) {
+      *issue = sqlite3_mprintf("chunk %lld slot %d (rowid %lld) does not match its rowid mapping",
+                               chunk, slot, rowid);
+      return *issue ? SQLITE_OK : SQLITE_NOMEM;
+    }
+    if (rc != SQLITE_ROW) return rc;
+    sqlite3_reset(mapping);
+    (*occupied)++;
+  }
+  return SQLITE_OK;
+}
+
+static int vec0_integrity_check_chunks(vec0_vtab *p, const char *schema,
+                                       const char *table, char **issue) {
+  sqlite3_stmt *chunks = NULL;
+  sqlite3_stmt *mapping = NULL;
+  sqlite3_stmt *count = NULL;
+  i64 occupied = 0;
+  int rc = vec0_integrity_prepare(p->db, sqlite3_mprintf(
+      "SELECT chunk_id, size, validity, rowids FROM " VEC0_SHADOW_CHUNKS_NAME,
+      schema, table), &chunks);
+  if (rc != SQLITE_OK) goto cleanup;
+
+  rc = vec0_integrity_prepare(p->db, sqlite3_mprintf(
+      "SELECT 1 FROM " VEC0_SHADOW_ROWIDS_NAME
+      " WHERE rowid = ?1 AND chunk_id IS ?2 AND chunk_offset IS ?3",
+      schema, table), &mapping);
+  if (rc != SQLITE_OK) goto cleanup;
+
+  while ((rc = sqlite3_step(chunks)) == SQLITE_ROW) {
+    rc = vec0_integrity_check_slots(chunks, mapping, p->chunk_size, &occupied, issue);
+    if (rc != SQLITE_OK || *issue) goto cleanup;
+  }
+  if (rc != SQLITE_DONE) goto cleanup;
+
+  // Each live slot matched a distinct rowid. A different total means a
+  // _rowids entry has no corresponding live slot.
+  rc = vec0_integrity_prepare(p->db, sqlite3_mprintf(
+      "SELECT count(*) FROM " VEC0_SHADOW_ROWIDS_NAME, schema, table), &count);
+  if (rc != SQLITE_OK) goto cleanup;
+  rc = sqlite3_step(count);
+  if (rc == SQLITE_ROW) {
+    rc = SQLITE_OK;
+    i64 rows = sqlite3_column_int64(count, 0);
+    if (rows != occupied) {
+      *issue = sqlite3_mprintf("row count does not match live chunk slots (%lld rows, %lld slots)",
+                               rows, occupied);
+      if (!*issue) rc = SQLITE_NOMEM;
+    }
+  }
+
+cleanup:
+  sqlite3_finalize(count);
+  sqlite3_finalize(mapping);
+  sqlite3_finalize(chunks);
+  return rc;
+}
+
+static int vec0_integrity_check_payload(vec0_vtab *p, const char *schema,
+                                        const char *table, const char *shadow,
+                                        const char *column, i64 bytes, char **issue) {
+  sqlite3_stmt *stmt = NULL;
+  int rc = vec0_integrity_prepare(p->db, sqlite3_mprintf(
+      "SELECT c.chunk_id FROM " VEC0_SHADOW_CHUNKS_NAME " AS c "
+      "LEFT JOIN \"%w\".\"%w\" AS b ON b._rowid_ = c.chunk_id "
+      "WHERE b.rowid IS NOT c.chunk_id OR typeof(b.\"%w\") <> 'blob' "
+      "OR length(b.\"%w\") <> %lld "
+      "UNION ALL "
+      "SELECT b._rowid_ FROM \"%w\".\"%w\" AS b "
+      "LEFT JOIN " VEC0_SHADOW_CHUNKS_NAME " AS c ON c.chunk_id = b._rowid_ "
+      "WHERE c.chunk_id IS NULL LIMIT 1",
+      schema, table, schema, shadow, column, column, bytes,
+      schema, shadow, schema, table), &stmt);
+  if (rc != SQLITE_OK) return rc;
+  rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) {
+    *issue = sqlite3_mprintf("invalid payload in %s at chunk %lld",
+                             shadow, sqlite3_column_int64(stmt, 0));
+    rc = *issue ? SQLITE_OK : SQLITE_NOMEM;
+  } else if (rc == SQLITE_DONE) {
+    rc = SQLITE_OK;
+  }
+  sqlite3_finalize(stmt);
+  return rc;
+}
+
+static int vec0Integrity(sqlite3_vtab *pVtab, const char *schema,
+                         const char *table, int flags, char **pzErr) {
+  UNUSED_PARAMETER(flags); // Both PRAGMAs check the same vec0 invariants.
+  vec0_vtab *p = (vec0_vtab *)pVtab;
+  // DiskANN-only tables store rows without assigning chunk slots.
+  if (vec0_all_columns_diskann(p)) return SQLITE_OK;
+
+  char *issue = NULL;
+  int rc = vec0_integrity_check_chunks(p, schema, table, &issue);
+  for (int i = 0; rc == SQLITE_OK && !issue && i < p->numVectorColumns; i++) {
+    if (!vec0_column_in_chunks(p, i)) continue;
+    i64 bytes = p->chunk_size * vector_column_byte_size(p->vector_columns[i]);
+    rc = vec0_integrity_check_payload(p, schema, table, p->shadowVectorChunksNames[i],
+                                      "vectors", bytes, &issue);
+  }
+  for (int i = 0; rc == SQLITE_OK && !issue && i < p->numMetadataColumns; i++) {
+    i64 bytes = vec0_metadata_chunk_size(p->metadata_columns[i].kind, p->chunk_size);
+    rc = vec0_integrity_check_payload(p, schema, table, p->shadowMetadataChunksNames[i],
+                                      "data", bytes, &issue);
+  }
+  if (issue) {
+    *pzErr = sqlite3_mprintf("vec0 %s.%s: %s", schema, table, issue);
+    sqlite3_free(issue);
+    if (!*pzErr) return SQLITE_NOMEM;
+  }
+  return rc;
+}
+#endif
+
 static sqlite3_module vec0Module = {
+#if SQLITE_VERSION_NUMBER >= 3044000
+    /* iVersion      */ 4,
+#else
     /* iVersion      */ 3,
+#endif
     /* xCreate       */ vec0Create,
     /* xConnect      */ vec0Connect,
     /* xBestIndex    */ vec0BestIndex,
@@ -12764,7 +12919,7 @@ static sqlite3_module vec0Module = {
     /* xRollbackTo   */ vec0RollbackTo,
     /* xShadowName   */ vec0ShadowName,
 #if SQLITE_VERSION_NUMBER >= 3044000
-    /* xIntegrity    */ 0, // https://github.com/asg017/sqlite-vec/issues/44
+    /* xIntegrity    */ vec0Integrity,
 #endif
 };
 #pragma endregion

@@ -555,6 +555,16 @@ these values before deleting the existing row.
 An UPDATE that changes the rowid or an integer primary key is rejected before
 it writes any columns. An UPDATE may keep the same key and change the payload.
 
+### Integrity checks
+
+With SQLite 3.44 or later, `PRAGMA integrity_check` and `PRAGMA quick_check`
+verify chunk layouts and compare live slots with the rowid table in both
+directions. They also verify each flat vector and metadata chunk's backing
+row and blob size. The checks report the first vec0 inconsistency per table
+and work on read-only databases. Their scope is the chunk-based layout,
+including the slot map for provider-backed tables. ANN indexes, external
+payloads, auxiliary values, and metadata contents need separate validation.
+
 ### Shadow Tables
 
 #### `xyz_chunks`
