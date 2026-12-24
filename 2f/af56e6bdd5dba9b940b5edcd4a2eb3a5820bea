@@ -1,0 +1,38 @@
+sqlite-vec-batch.c
+  s_36d853a6fd939a::t_6b278439088d28 311-316,320,324
+sqlite-vec.c
+  s_36d853a6fd939a::t_27400baf01bf09 175-198,234-236,301,349-351,368,625,1816-1827
+tests/test-knn-topk.py
+  s_36d853a6fd939a::t_8670c0c212f18b 160-172
+  s_36d853a6fd939a::t_27ae1d677bae7f 1,5-6,102-159
+tests/test-loadable.py
+  s_36d853a6fd939a::t_e413b35e40e2fc 622-631
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_c737df3ebd04e8 735-751
+bindings/rust/sqlite-vec.c
+  s_ed9479984d4e50::t_a10224179087b5 175-198,234-236,301,349-351,368,625,1816-1827,21055-21060,21064,21068
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2faf56e6bdd5dba9b940b5edcd4a2eb3a5820bea",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
