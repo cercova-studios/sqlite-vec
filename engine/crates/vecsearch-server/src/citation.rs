@@ -28,6 +28,14 @@ pub(crate) fn stale() -> DslError {
     }
 }
 
+/// Shared by graph records and code citations. Offsets are in UTF-8 bytes.
+pub(crate) fn valid_span(body: &str, start: usize, end: usize, sha256: &str) -> bool {
+    !body.is_empty()
+        && body.len() <= 4096
+        && end.checked_sub(start) == Some(body.len())
+        && sha256 == digest(body)
+}
+
 impl Citation {
     pub(crate) fn check(&self) -> String {
         digest(&serde_json::to_string(self).expect("serialize citation"))
@@ -52,12 +60,9 @@ pub(crate) fn checked(hit: &Hit) -> Result<(Citation, &str), DslError> {
         || hit.id != span.id
         || doc["code_id"] != hit.id
         || doc["path"] != span.path
-        || body.is_empty()
-        || body.len() > 4096
+        || !valid_span(body, span.byte_start, span.byte_end, &span.span_sha256)
         || span.line_start == 0
         || span.line_end.checked_sub(span.line_start) != Some(body.lines().count() - 1)
-        || span.byte_end.checked_sub(span.byte_start) != Some(body.len())
-        || span.span_sha256 != digest(body)
     {
         return Err(stale());
     }

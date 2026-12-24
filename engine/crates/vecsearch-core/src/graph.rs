@@ -1,5 +1,11 @@
-//! A host exports one eligible graph as a versioned document. Never resolve
-//! caller-provided SQL identifiers or join across graph revisions.
+//! Scoped graph reads. Never resolve caller-provided SQL identifiers or
+//! join across graph revisions.
+pub mod application;
+pub mod compiler;
+pub mod evidence;
+pub mod intent;
+pub mod read;
+pub mod runtime;
 use crate::Engine;
 use rusqlite::{Connection, InterruptHandle, ffi, params};
 use serde::Deserialize;
@@ -71,6 +77,8 @@ struct Graph {
     edge_type: String,
     nodes: Vec<i64>,
     edges: Vec<[i64; 3]>,
+    #[serde(default)]
+    evidence: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +147,12 @@ impl Plan {
 }
 
 impl Graph {
+    fn load(engine: &Engine, index: &str) -> Result<(Self, Value), DslError> {
+        let mut doc = engine.get_doc(index, "graph")?;
+        let graph = serde_json::from_value(doc["_source"].take()).map_err(invalid)?;
+        Ok((graph, doc["_version"].take()))
+    }
+
     fn plan(&self, req: Request) -> Result<Plan, DslError> {
         let scope = |node, edge, direction: String| {
             if self.node_type != node || self.edge_type != edge || direction != "out" {
@@ -207,10 +221,15 @@ impl Graph {
         Ok(p)
     }
 
-    fn admit(&self, p: &mut Plan) -> Result<HashSet<i64>, DslError> {
+    fn check_size(&self) -> Result<(), DslError> {
         if self.nodes.len() > 10_000 || self.edges.len() > 20_000 {
             return Err(DslError::GraphLimit("admission_limit"));
         }
+        Ok(())
+    }
+
+    fn admit(&self, p: &mut Plan) -> Result<HashSet<i64>, DslError> {
+        self.check_size()?;
         let rows = (self.nodes.len() + self.edges.len()) as i64;
         p.work -= rows;
         if p.breadth.is_some() {
@@ -319,8 +338,7 @@ pub fn graph_query(
         return Err(DslError::GraphLimit("request_limit"));
     }
     let req = serde_json::from_value(json!({(op):args})).map_err(invalid)?;
-    let mut doc = engine.get_doc(index, "graph")?;
-    let graph: Graph = serde_json::from_value(doc["_source"].take()).map_err(invalid)?;
+    let (graph, revision) = Graph::load(engine, index)?;
     let mut p = graph.plan(req)?;
     let nodes = graph.admit(&mut p)?;
     let mut missing: Vec<_> = p
@@ -344,7 +362,7 @@ pub fn graph_query(
         out["edge_type"] = json!(graph.edge_type);
     }
     out["index"] = json!(index);
-    out["_version"] = doc["_version"].take();
+    out["_version"] = revision;
     out["complete"] = json!(missing.is_empty() && out["truncated"] == false);
     out["missing_ids"] = json!(missing);
     if out.to_string().len() >= (p.bytes as usize).min(262_144) {
