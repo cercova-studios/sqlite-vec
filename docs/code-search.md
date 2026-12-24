@@ -55,8 +55,7 @@ File citations and numbered lines do not support compact output.
 
 Check `coverage.missing_ids` before using the rows. A changed citation
 rejects the entire batch. Keep the original source locations if you need
-to cite them without another call. If you still need to discover the
-middle spans, use [anchored search](graph.md#return-checked-code-in-one-call).
+to cite them without another call.
 
 ## Find an exact identifier
 
