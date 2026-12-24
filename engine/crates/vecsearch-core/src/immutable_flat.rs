@@ -285,10 +285,9 @@ fn nearest(db: &Connection, vector: &[u8], k: usize, ids: Option<&[i64]>) -> Res
 impl Store {
     /// Host-selected paths. The authority must be provisioned outside the image store.
     pub fn new(authority: &Path, images: &Path) -> Result<Self> {
-        if !cfg!(all(unix, target_endian = "little")) {
-            return Err(Error::Invalid(
-                "immutable flat requires a little-endian Unix host",
-            ));
+        // sqlite-vec.c compiles the exact-flat route only for this target.
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return Err(Error::Invalid("immutable flat requires macOS arm64"));
         }
         let images = storage(images.canonicalize(), "locating the image directory")?;
         let parent = authority
@@ -492,7 +491,7 @@ impl Store {
     }
 
     fn stage(&self, receipt: &Receipt, image: &[u8]) -> Result<()> {
-        let mut temp = storage(NamedTempFile::new_in(&self.images), "creating image stage")?;
+        let mut temp = storage(staged_file(&self.images), "creating image stage")?;
         storage(temp.write_all(image), "writing image stage")?;
         storage(temp.as_file().sync_all(), "syncing image stage")?;
         storage(
@@ -510,7 +509,7 @@ impl Store {
         if previous.is_some() {
             update_authority(&self.authority, previous, receipt)?;
         } else {
-            let temp = storage(NamedTempFile::new_in(directory), "creating authority stage")?;
+            let temp = storage(staged_file(directory), "creating authority stage")?;
             update_authority(temp.path(), None, receipt)?;
             // Publish an initialized authority at a previously absent path.
             storage(
@@ -520,6 +519,15 @@ impl Store {
         }
         sync_dir(directory)
     }
+}
+
+/// Published files keep the stage's mode. Private 0600 temporary files would lock out
+/// a separate reader account. The publisher's umask can narrow access further.
+fn staged_file(directory: &Path) -> std::io::Result<NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o644));
+    builder.tempfile_in(directory)
 }
 
 fn sync_dir(directory: &Path) -> Result<()> {

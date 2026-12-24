@@ -252,7 +252,7 @@ See [application transactions](docs/graph.md#application-transactions).
 ### Verified immutable flat retrieval
 
 The optional `immutable-flat` feature enables the native exact-flat route in
-`vecsearch-core/src/immutable_flat.rs`. A trusted CLI publisher supplies an
+`vecsearch-core/src/immutable_flat.rs` on macOS arm64. Other hosts are refused. A trusted CLI publisher supplies an
 independently approved source digest and canonical row digest. The core builds
 a fresh image or appends verified rows to an unchanged, increasing prefix.
 It syncs the content-addressed image before compare-and-set publication in a

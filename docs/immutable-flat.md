@@ -4,7 +4,8 @@ Use verified immutable flat retrieval for exact nearest neighbors from an
 explicitly approved snapshot. The caller provides the expected generation.
 Unavailable, invalid or superseded generations produce an error.
 
-Build the opt-in `vecsearch` binary on a little-endian Unix host.
+Build the opt-in `vecsearch` binary on macOS arm64. The native exact-flat route
+is compiled only for that target. Other hosts refuse these commands.
 
 ```sh
 cargo build --locked --release --manifest-path engine/Cargo.toml \
@@ -15,7 +16,9 @@ cargo build --locked --release --manifest-path engine/Cargo.toml \
 
 The host provisions an existing image directory and a separate directory for
 the authority database. Give the trusted publisher write control of both paths.
-Grant the reader read access only. Keep the authority and callers' generation
+Grant the reader read access only. Published files use mode `0644`, narrowed by
+the publisher's umask. For example, umask `027` limits reads to the owner and
+group. Restrict access further through the two directories. Keep the authority and callers' generation
 expectations outside the image restore domain. Use a local filesystem that
 supports atomic rename, hard links and directory sync.
 
@@ -66,7 +69,9 @@ verification or storage failure, and invalid arguments respectively. Error
 codes include `generation_refused` and `generation_unavailable`.
 
 Images are limited to 64 MiB. Publication JSON is limited to 64 MiB, search
-JSON to 2 MiB on CLI, and masks to 100,000 IDs. Image validation copies the
+JSON to 2 MiB on CLI, and masks to 100,000 IDs. Vectors usually take more space
+as JSON text than as float32, so large publications can reach the JSON limit
+first. The Rust `Store::publish` API has no JSON limit. Image validation copies the
 image and scans its canonical rows on each query. Pin the native build and
 SQLite source. Changing either requires a verified full rebuild with a new
 serial.

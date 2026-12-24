@@ -217,3 +217,28 @@ fn recover_publication_after_process_exit() {
         assert!(store.search(&query(&old)).is_err());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn published_files_are_readable_by_other_accounts_but_never_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    // An ordinary file shows what the publisher's umask permits.
+    let ordinary = temp.path().join("ordinary");
+    fs::write(&ordinary, b"").unwrap();
+    let expected = mode(&ordinary) & 0o644;
+
+    let (old, rows) = fixture(1);
+    let (next, extension) = fixture(2);
+    let first = store.publish(old.clone(), &rows, None, false).unwrap();
+    let second = store.publish(next, &extension, Some(&old), true).unwrap();
+    for path in [
+        store.image_path(&first),
+        store.image_path(&second),
+        store.authority.clone(),
+    ] {
+        assert_eq!(mode(&path), expected, "{path:?}");
+    }
+}
