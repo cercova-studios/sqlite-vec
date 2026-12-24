@@ -1,0 +1,35 @@
+experiments/graphir/apps194/local-context-graphir.patch
+  s_693bb68d305365::t_3da5b51f6d0f07 1-38,52-54,56-65,67-69,71-76,78-80,82-87,89,91-93,95-102,104-118,122,124-128
+  s_96c0591bdb7ba2::t_477eb4bef5675a 39-51,55,66,70,77,81,88,90,94,103,119-121,123
+experiments/graphir/apps194/run.py
+  s_96c0591bdb7ba2::t_73b0d20d647daa 48-51,169,173,200
+experiments/graphir/apps194/observe.py
+  s_96c0591bdb7ba2::t_73b0d20d647daa 10,12,14,66-67,70-77,80-81,84-121
+  s_693bb68d305365::t_9680e5bee7d335 63,68-69,78-79,82-83
+experiments/graphir/apps194/README.md
+  s_96c0591bdb7ba2::t_ae019cd7f225a2 50-73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "90622e3c34dcebe70833c6d0e3776edbf4c3e77f",
+  "prompts": {},
+  "sessions": {
+    "s_693bb68d305365": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
