@@ -3235,6 +3235,20 @@ static void test_exact_rounding_guard(void) {
 }
 #endif
 
+static void test_vec0_vector_chunk_shadow_names(void) {
+  char name[32];
+  for (int i = 0; i < VEC0_MAX_VECTOR_COLUMNS; i++) {
+    sqlite3_snprintf(sizeof(name), name, "vector_chunks%02d", i);
+    assert(vec0ShadowName(name) == 1);
+  }
+  sqlite3_snprintf(sizeof(name), name, "vector_chunks%02d", VEC0_MAX_VECTOR_COLUMNS);
+  assert(vec0ShadowName(name) == 0);
+  assert(vec0ShadowName("VECTOR_CHUNKS00") == 1);
+  assert(vec0ShadowName("vector_chunks0") == 0);
+  assert(vec0ShadowName("vector_chunks00_extra") == 0);
+  assert(vec0ShadowName("vector_chunks0x") == 0);
+}
+
 int main() {
 #if VEC_EXACT_ADAPTIVE
   test_exact_rounding_guard();
@@ -3302,5 +3316,6 @@ int main() {
   test_graph_bfs_streaming();
   test_l2_cutoff_early_exit();
   test_knn_batch_shared_scan();
+  test_vec0_vector_chunk_shadow_names();
   printf("All unit tests passed.\n");
 }

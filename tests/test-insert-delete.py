@@ -6,6 +6,27 @@ import pytest
 from helpers import _f32, _i64, _int8, exec
 
 
+@pytest.mark.parametrize(
+    "key, definition",
+    [("rowid", ""), ("_rowid_", ""), ("oid", ""), ("id", "id integer primary key, ")],
+)
+def test_integer_identity_update_is_rejected_before_payload_changes(db, key, definition):
+    db.execute(f"create virtual table v using vec0({definition}emb float[2], year integer)")
+    id_column = "id" if definition else "rowid"
+    db.execute(f"insert into v({id_column}, emb, year) values (2, '[1,0]', 2020)")
+    row = f"select {id_column}, emb, year from v"
+    for new_id in (3, 2.5, None):
+        with pytest.raises(sqlite3.OperationalError, match="primary key values are not allowed"):
+            db.execute(
+                f"update v set {key}=?, emb='[9,0]', year=2021 where {id_column}=2",
+                (new_id,),
+            )
+        assert tuple(db.execute(row).fetchone()) == (2, _f32([1, 0]), 2020)
+
+    db.execute(f"update v set {key}=2, emb='[2,0]', year=2022 where {id_column}=2")
+    assert tuple(db.execute(row).fetchone()) == (2, _f32([2, 0]), 2022)
+
+
 @pytest.mark.parametrize("options", ["", ", zone_maps=1"], ids=["default", "zone-maps"])
 def test_invalid_metadata_insert_is_atomic(tmp_path, options):
     path = tmp_path / "insert-atomicity.db"

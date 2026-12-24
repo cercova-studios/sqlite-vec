@@ -552,6 +552,9 @@ edges with unknown endpoints before traversal.
 or changing a chunk, index, or storage provider. `INSERT OR REPLACE` checks
 these values before deleting the existing row.
 
+An UPDATE that changes the rowid or an integer primary key is rejected before
+it writes any columns. An UPDATE may keep the same key and change the payload.
+
 ### Shadow Tables
 
 #### `xyz_chunks`
@@ -569,6 +572,13 @@ these values before deleting the existing row.
 - `chunk_offset INTEGER`
 
 #### `xyz_vector_chunksNN`
+
+The `xShadowName` callback recognizes the two-digit suffixes in the supported
+vector column range. SQLite 3.55.0 reports them as `shadow` after a schema
+reload. SQLite's CREATE path looks for the virtual table name before the
+last underscore, so the creating connection can still report `table`.
+SQLite 3.45.3 and 3.53.1 also report `table` after reopening the database.
+The backing table names remain part of the existing database format.
 
 - `rowid INTEGER`
 - `vector BLOB`

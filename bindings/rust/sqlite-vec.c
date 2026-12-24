@@ -20136,6 +20136,17 @@ int vec0Update_Update(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv) {
     }
   } else {
     rowid = sqlite3_value_int64(argv[0]);
+    // SQLite passes both the replacement rowid and the visible ID column.
+    // An UPDATE can target the visible ID or a rowid alias.
+    sqlite3_value *id = argv[2 + VEC0_COLUMN_ID];
+    if (sqlite3_value_type(argv[1]) != SQLITE_INTEGER ||
+        sqlite3_value_int64(argv[1]) != rowid ||
+        sqlite3_value_type(id) != SQLITE_INTEGER ||
+        sqlite3_value_int64(id) != rowid) {
+      vtab_set_error(pVTab,
+                     "UPDATEs on vec0 primary key values are not allowed.");
+      return SQLITE_ERROR;
+    }
   }
 
   // 1) get chunk_id and chunk_offset from _rowids
@@ -20339,6 +20350,16 @@ static int vec0Update(sqlite3_vtab *pVTab, int argc, sqlite3_value **argv,
 }
 
 static int vec0ShadowName(const char *zName) {
+  static const char vectorPrefix[] = "vector_chunks";
+  if (sqlite3_strnicmp(zName, vectorPrefix, sizeof(vectorPrefix) - 1) == 0) {
+    const char *suffix = zName + sizeof(vectorPrefix) - 1;
+    if (strlen(suffix) != 2 || suffix[0] < '0' || suffix[0] > '9' ||
+        suffix[1] < '0' || suffix[1] > '9') {
+      return 0;
+    }
+    return (suffix[0] - '0') * 10 + suffix[1] - '0' < VEC0_MAX_VECTOR_COLUMNS;
+  }
+
   static const char *azName[] = {
     "rowids", "chunks", "auxiliary", "info",
 
@@ -20384,7 +20405,6 @@ static int vec0ShadowName(const char *zName) {
     if (sqlite3_stricmp(zName, azName[i]) == 0)
       return 1;
   }
-  //for(size_t i = 0; i < )"vector_chunks", "metadatachunks"
   return 0;
 }
 
