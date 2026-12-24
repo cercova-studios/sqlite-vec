@@ -13,8 +13,17 @@ Very much a WIP.
 The root `justfile` defines contributor, test and release build commands.
 `scripts/build_native.py` generates the extension header and builds native
 artifacts. The optional Nix shell supplies just, Python, Git, a C compiler,
-curl and unzip on Linux and macOS. The lock pins tool inputs. Host SIMD
-selection, vendor SQLite and working-tree sources remain separate inputs.
+curl and unzip on Linux and macOS. The lock pins tool inputs. Vendor SQLite
+and working-tree sources remain separate inputs.
+
+The native builder uses the compiler's target ISA and any explicit `CFLAGS`.
+On supported x86-64 compilers, runtime CPU and OS checks select AVX for eligible
+float L2 vectors and AVX2 for eligible Hamming vectors. The specialized
+instructions are confined to those kernels. On AArch64 the C core uses NEON
+when the compiler target includes it. These rules also apply to the Rust,
+Python and hybrid builds. Set `OMIT_SIMD=1` with the native builder to omit
+the explicit SIMD kernels. On x86-64, `vec_debug()` reports whether AVX kernels
+are compiled in.
 
 `scripts/bootstrap.py` reports prerequisites by default. Its `dev --output PATH`
 route uses just to build working-tree C sources in a fresh output directory.
@@ -70,7 +79,7 @@ auto-extension registration on hosts that support it. See
 
 The root Python package builds a SQLite loadable library from the same committed
 `bindings/rust` C amalgamation and headers. `setup.py` uses setuptools to compile
-portable scalar kernels, with no Python C API or bundled SQLite runtime. Wheels
+the extension with no Python C API or bundled SQLite runtime. Wheels
 carry `py3-none` plus a platform tag; `bindings/python` provides the existing
 serialization helpers and explicit per-connection `load`/`get_loadable_path` API.
 The application enables and disables extension loading. The package retains the

@@ -23,6 +23,17 @@ SQLITE_EXTENSION_INIT1
 #define SQLITE_VEC_ENABLE_DISKANN 1
 #endif
 
+// Use baseline NEON only when the compiler target already provides it.
+// Isolate newer x86 instructions in runtime-checked functions.
+#if defined(SQLITE_VEC_OMIT_SIMD)
+#undef SQLITE_VEC_ENABLE_NEON
+#undef SQLITE_VEC_ENABLE_AVX
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define SQLITE_VEC_ENABLE_NEON 1
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#define SQLITE_VEC_ENABLE_AVX 1
+#endif
+
 typedef int8_t i8;
 typedef uint8_t u8;
 typedef int16_t i16;
@@ -197,10 +208,43 @@ static f32 l2_float_finish(f32 sum, const void *a, const void *b, size_t dims) {
 #endif
 
 #ifdef SQLITE_VEC_ENABLE_AVX
+#include <cpuid.h>
 #include <immintrin.h>
 #define PORTABLE_ALIGN32 __attribute__((aligned(32)))
 #define PORTABLE_ALIGN64 __attribute__((aligned(64)))
 
+enum {
+  VEC_X86_FEATURES_KNOWN = 1,
+  VEC_X86_AVX = 2,
+  VEC_X86_AVX2 = 4,
+};
+
+__attribute__((target("xsave")))
+static int vec_x86_os_has_ymm(void) {
+  // XCR0 bits 1 and 2 indicate that the OS saves XMM and YMM state.
+  return (_xgetbv(0) & 6) == 6;
+}
+
+static unsigned int vec_x86_features(void) {
+  static unsigned int cached;
+  unsigned int features = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (features) return features;
+
+  unsigned int eax, ebx, ecx, edx;
+  features = VEC_X86_FEATURES_KNOWN;
+  if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) &&
+      (ecx & (bit_AVX | bit_OSXSAVE)) == (bit_AVX | bit_OSXSAVE) &&
+      vec_x86_os_has_ymm()) {
+    features |= VEC_X86_AVX;
+    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) && (ebx & bit_AVX2)) {
+      features |= VEC_X86_AVX2;
+    }
+  }
+  __atomic_store_n(&cached, features, __ATOMIC_RELAXED);
+  return features;
+}
+
+__attribute__((target("avx")))
 static f32 l2_sqr_float_avx(const void *pVect1v, const void *pVect2v,
                             const void *qty_ptr) {
   f32 *pVect1 = (f32 *)pVect1v;
@@ -618,7 +662,7 @@ static f32 distance_l2_sqr_float(const void *a, const void *b, const void *d) {
   }
 #endif
 #ifdef SQLITE_VEC_ENABLE_AVX
-  if (((*(const size_t *)d) % 16 == 0)) {
+  if ((*(const size_t *)d) % 16 == 0 && (vec_x86_features() & VEC_X86_AVX)) {
     return l2_sqr_float_avx(a, b, d);
   }
 #endif
@@ -970,6 +1014,7 @@ static f32 distance_hamming_neon(const u8 *a, const u8 *b, size_t n_bytes) {
  * AVX2 Hamming distance using VPSHUFB-based popcount.
  * Processes 32 bytes (256 bits) per iteration.
  */
+__attribute__((target("avx2")))
 static f32 distance_hamming_avx2(const u8 *a, const u8 *b, size_t n_bytes) {
   const u8 *pEnd = a + n_bytes;
 
@@ -1072,7 +1117,7 @@ static f32 distance_hamming(const void *a, const void *b, const void *d) {
   }
 #endif
 #ifdef SQLITE_VEC_ENABLE_AVX
-  if (n_bytes >= 32) {
+  if (n_bytes >= 32 && (vec_x86_features() & VEC_X86_AVX2)) {
     return distance_hamming_avx2((const u8 *)a, (const u8 *)b, n_bytes);
   }
 #endif

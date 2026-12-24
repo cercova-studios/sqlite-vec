@@ -52,8 +52,8 @@ declared platform before runtime checks. The stable 26.05 pin includes Intel
 macOS; later Nixpkgs releases can change platform support.
 
 This pins the development tools, not all build inputs or measurements. SQLite
-vendor inputs still come from the explicit setup below, and native builds use host
-SIMD selection. A development shell is not an isolation boundary. Work in a
+vendor inputs still come from the explicit setup below. A development shell is
+not an isolation boundary. Work in a
 separate checkout when another contributor has dirty sources. The environment
 does not install Python test packages or replace profile-specific regressions.
 
@@ -97,7 +97,7 @@ vendor inputs requires Bash, curl, unzip and HTTPS certificate trust.
    ```
 
    Success reports C unit, exact vector KNN and FTS5 smoke checks. The bootstrap
-   enables FTS5 and uses the native build's host SIMD settings. It writes
+   enables FTS5. It writes
    artifacts and `bootstrap.log` into the new output directory. It may generate
    the ignored root header. The build has a 600-second timeout and the smoke
    query has 30 seconds. Existing destinations are rejected.

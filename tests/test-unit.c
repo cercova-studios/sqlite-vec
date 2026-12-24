@@ -841,6 +841,14 @@ void test_distance_l2_sqr_float() {
     assert(d == 4.0f);
   }
 
+  // Exercise the 16-element AVX boundary and the NEON tail.
+  float ones[33], zeros[33] = {0};
+  for (size_t i = 0; i < 33; i++) ones[i] = 1.0f;
+  for (size_t dims = 15; dims <= 33; dims++) {
+    d = _test_distance_l2_sqr_float(ones, zeros, dims);
+    assert(fabsf(d - sqrtf((float)dims)) < 1e-6f);
+  }
+
   printf("  All distance_l2_sqr_float tests passed.\n");
 }
 
@@ -3075,8 +3083,10 @@ static void test_l2_cutoff_early_exit(void) {
   assert(sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK);
 
   memset(buf, 0, sizeof(buf)); // query = zero vector
+#ifdef SQLITE_VEC_ENABLE_NEON
   g_l2_cutoff_vectors_skipped = 0;
   g_l2_cutoff_dims_skipped = 0;
+#endif
 
   assert(sqlite3_prepare_v2(db, "SELECT rowid, distance FROM tl2 WHERE v MATCH ? AND k = 5", -1, &stmt, NULL) == SQLITE_OK);
   sqlite3_bind_blob(stmt, 1, buf, sizeof(buf), SQLITE_STATIC);
@@ -3108,11 +3118,15 @@ static void test_l2_cutoff_early_exit(void) {
   // 2. Small dimension (dim=32 <= 64) does not trigger cutoff early-exit.
   assert(sqlite3_exec(db, "CREATE VIRTUAL TABLE tl2s USING vec0(v float[32]);", NULL, NULL, NULL) == SQLITE_OK);
   assert(sqlite3_exec(db, "INSERT INTO tl2s(rowid, v) VALUES (1, zeroblob(128)), (2, zeroblob(128));", NULL, NULL, NULL) == SQLITE_OK);
+#ifdef SQLITE_VEC_ENABLE_NEON
   g_l2_cutoff_vectors_skipped = 0;
+#endif
   assert(sqlite3_prepare_v2(db, "SELECT rowid FROM tl2s WHERE v MATCH zeroblob(128) AND k = 1", -1, &stmt, NULL) == SQLITE_OK);
   assert(sqlite3_step(stmt) == SQLITE_ROW);
   sqlite3_finalize(stmt);
+#ifdef SQLITE_VEC_ENABLE_NEON
   assert(g_l2_cutoff_vectors_skipped == 0);
+#endif
 
   assert(sqlite3_close(db) == SQLITE_OK);
   printf("  All L2 cutoff early-exit tests passed.\n");

@@ -101,8 +101,9 @@ uv pip install --python /path/to/application/.venv/bin/python dist/python/*.whl
 The wheel contains a platform-specific SQLite loadable library, with no dependency
 on the Python C ABI. It can serve compatible Python versions on the same platform.
 Build on the deployment platform; local Linux wheels are not automatically
-manylinux releases. Default builds use portable scalar kernels and include native
-HNSW, DiskANN, sparse vectors and graph traversal. Lance and experimental IVF are
+manylinux releases. The native extension selects AVX or AVX2 at runtime on
+supported x86-64 toolchains. The wheel includes HNSW, DiskANN, sparse vectors
+and graph traversal. Lance and experimental IVF are
 separate build profiles and are not included.
 
 ## Maintain and verify

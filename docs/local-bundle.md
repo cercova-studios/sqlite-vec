@@ -35,8 +35,9 @@ the default profile. Check `features.exact_flat` in the manifest.
 These profiles affect native artifacts. The engine uses its own statically
 linked Rust binding and SQLite build.
 
-Build flags are controlled by the builder. Native SIMD flags target the build host;
-use the bundle on a compatible OS/architecture/CPU. Cross-compilation is not supported.
+Use the bundle on a compatible OS and architecture. Native x86-64 vector kernels
+select AVX or AVX2 when the CPU and OS support it. The bundle builder uses the
+host OS and architecture.
 
 Existing output paths are rejected. A failed build retains `build.log` in the new
 directory for diagnosis; a complete `manifest.json` marks success. After fixing

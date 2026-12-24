@@ -101,6 +101,31 @@ class Packaging(unittest.TestCase):
         self.assertTrue((dist / 'sqlite-vec.h').is_file())
         self.consumer(dist, archive)
 
+    def test_native_flags_do_not_depend_on_build_host_cpu(self):
+        probe = """
+import runpy
+import sys
+from unittest.mock import patch
+
+host = sys.argv[1]
+sys.argv = ['scripts/build_native.py', 'native-cflags']
+with patch('platform.system', return_value='Darwin'), patch('platform.machine', return_value=host):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+        env = os.environ | {'CFLAGS': '-O2 -DSQLITE_ENABLE_FTS5'}
+        env.pop('OMIT_SIMD', None)
+        env.pop('USE_BREW_SQLITE', None)
+        for host in ('arm64', 'x86_64'):
+            with self.subTest(host=host):
+                output = self.run_command([sys.executable, '-c', probe, host], env=env)
+                self.assertEqual(output.stdout.strip(), env['CFLAGS'])
+                output = self.run_command(
+                    [sys.executable, '-c', probe, host], env=env | {'OMIT_SIMD': '1'},
+                )
+                self.assertEqual(
+                    output.stdout.strip(), env['CFLAGS'] + ' -DSQLITE_VEC_OMIT_SIMD',
+                )
+
     def test_native_builds_track_included_modules(self):
         command = ['just', 'loadable', 'static', 'cli']
         self.run_command(command)

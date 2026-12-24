@@ -59,21 +59,10 @@ def header(*, force=False):
     produce(HEADER, [version_file, template], generate, force=force)
 
 
-def cflags(cc):
+def cflags():
     flags = shlex.split(os.getenv('CFLAGS', ''))
-    if not os.getenv('OMIT_SIMD'):
-        if SYSTEM == 'Darwin':
-            flags += {
-                'arm64': ['-mcpu=apple-m1', '-DSQLITE_VEC_ENABLE_NEON'],
-                'x86_64': ['-mavx', '-mavx2', '-DSQLITE_VEC_ENABLE_AVX'],
-            }.get(platform.machine(), [])
-        elif SYSTEM == 'Linux' and not any('android' in word for word in cc):
-            cpuinfo = Path('/proc/cpuinfo')
-            if cpuinfo.is_file() and 'avx2' in cpuinfo.read_text().split():
-                flags += ['-mavx', '-mavx2', '-DSQLITE_VEC_ENABLE_AVX']
-            target = subprocess.check_output([*cc, '-dumpmachine'], text=True).strip()
-            if target.startswith('aarch64-'):
-                flags += ['-DSQLITE_VEC_ENABLE_NEON']
+    if os.getenv('OMIT_SIMD'):
+        flags += ['-DSQLITE_VEC_OMIT_SIMD']
     if os.getenv('USE_BREW_SQLITE'):
         flags += ['-I/opt/homebrew/opt/sqlite/include', '-L/opt/homebrew/opt/sqlite/lib']
     return flags
@@ -111,24 +100,24 @@ def native(target, prefix):
 
     cc = shlex.split(os.getenv('CC', 'cl.exe' if SYSTEM == 'Windows' else 'cc'))
     if target == 'native-cflags':
-        print(shlex.join(cflags(cc)))
+        print(shlex.join(cflags()))
         return
 
     inputs = [*SOURCES, HEADER, *VENDOR_HEADERS]
     if target == 'loadable' and SYSTEM == 'Windows' and cc[-1].lower() in ('cl', 'cl.exe'):
         def compile_msvc(out):
             run(*cc, '/nologo', '/W4', '/O2', '/LD', f'/I{ROOT / "vendor"}',
-                *cflags(cc), ROOT / VEC, f'/Fe{out}', cwd=out.parent)
+                *cflags(), ROOT / VEC, f'/Fe{out}', cwd=out.parent)
         produce(prefix / 'vec0.dll', inputs, compile_msvc)
     elif target == 'loadable':
         libs = ['-lm'] if SYSTEM == 'Linux' else []
         produce(prefix / f'vec0.{SUFFIX}', inputs, lambda out: run(
             *cc, '-fPIC', '-shared', '-Wall', '-Wextra', '-Ivendor', '-O3',
-            *cflags(cc), VEC, *libs, '-o', out))
+            *cflags(), VEC, *libs, '-o', out))
     elif target == 'static':
         def compile_static(out):
             obj = out.parent / 'vec.o'
-            run(*cc, '-Ivendor', '-O3', *cflags(cc), '-DSQLITE_CORE', '-DSQLITE_VEC_STATIC',
+            run(*cc, '-Ivendor', '-O3', *cflags(), '-DSQLITE_CORE', '-DSQLITE_VEC_STATIC',
                 '-c', VEC, '-o', obj)
             run(*shlex.split(os.getenv('AR', 'ar')), 'rcs', out, obj)
         produce(prefix / 'libsqlite_vec0.a', inputs, compile_static)
@@ -138,7 +127,7 @@ def native(target, prefix):
         name = 'sqlite3.exe' if SYSTEM == 'Windows' else 'sqlite3'
         produce(prefix / name, [*inputs, *cli_sources], lambda out: run(
             *cc, '-O2', '-g', '-DSQLITE_CORE', '-DSQLITE_EXTRA_INIT=core_init',
-            '-DSQLITE_THREADSAFE=0', '-Ivendor', '-I.', *cflags(cc), *cli_sources,
+            '-DSQLITE_THREADSAFE=0', '-Ivendor', '-I.', *cflags(), *cli_sources,
             *LINK_LIBS, '-o', out))
     elif target == 'test-unit':
         sources = [Path('tests/test-unit.c'), SQLITE]
@@ -146,7 +135,7 @@ def native(target, prefix):
         executable = (prefix / name).absolute()
         produce(executable, [*inputs, *sources], lambda out: run(
             *cc, '-DSQLITE_CORE', '-DSQLITE_VEC_TEST', '-DSQLITE_VEC_EXPERIMENTAL_IVF_ENABLE=1',
-            *sources, '-I.', '-Ivendor', *cflags(cc), *LINK_LIBS, '-o', out), force=True)
+            *sources, '-I.', '-Ivendor', *cflags(), *LINK_LIBS, '-o', out), force=True)
         run(executable)
 
 

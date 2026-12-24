@@ -45,10 +45,6 @@ fn main() {
         );
     }
 
-    // Same SIMD choices as the native build.
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let mut build = cc::Build::new();
     build
         .file(root.join("sqlite-vec.c"))
@@ -57,13 +53,5 @@ fn main() {
         .include(&vendor)
         .opt_level(3)
         .warnings(false);
-    if arch == "aarch64" {
-        build.define("SQLITE_VEC_ENABLE_NEON", None);
-        if os == "macos" {
-            build.flag("-mcpu=apple-m1");
-        }
-    } else if arch == "x86_64" && features.split(',').any(|f| f == "avx2") {
-        build.flag("-mavx").flag("-mavx2").define("SQLITE_VEC_ENABLE_AVX", None);
-    }
     build.compile("sqlite_vec");
 }
