@@ -1,0 +1,23 @@
+docs/graph.md
+  s_96c0591bdb7ba2::t_010167d532a821 252-254
+experiments/graphir/cases194/compare.py
+  s_96c0591bdb7ba2::t_010167d532a821 1,10-11,81-99,104,106-114
+experiments/graphir/qualify/README.md
+  s_96c0591bdb7ba2::t_010167d532a821 59,62-68
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "44616a3ec67265a6913a8bc36936fde7151368b3",
+  "prompts": {},
+  "sessions": {
+    "s_96c0591bdb7ba2": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a29f8e-83a5-7981-877f-4f7208a22fb1",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
