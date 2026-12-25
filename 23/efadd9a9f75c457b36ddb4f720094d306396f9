@@ -1,0 +1,23 @@
+engine/crates/vecsearch-core/src/tiering.rs
+  s_36d853a6fd939a::t_2766d847a2957f 103-108,172,177-181,211-215,580-583,585-588,590-602,605-610,689-692,773-775
+  s_36d853a6fd939a::t_516a7a43664958 16,91-102,109-110,149-154,165-171,173-176,182-183,202,207-210,216-232,270-274,276,278,285-286,288-301,539-541,579,611
+  s_36d853a6fd939a::t_eb0579704b0997 688,693-694,696-697,703,710,725-729,752-772,776-783,788,833,838-840
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_a58420bbc414fb 361-367
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "23efadd9a9f75c457b36ddb4f720094d306396f9",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
