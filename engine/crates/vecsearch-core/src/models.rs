@@ -449,43 +449,89 @@ impl Embedder for HttpEmbedder {
                 ),
             });
         }
-        #[derive(Deserialize)]
-        struct Item {
-            embedding: Vec<f32>,
-        }
-        #[derive(Deserialize)]
-        struct OpenAiResp {
-            data: Vec<Item>,
-        }
-        let parsed: OpenAiResp =
-            serde_json::from_str(body_part).map_err(|e| DslError::Storage {
-                reason: format!("parse OpenAI-compatible embeddings JSON: {e}"),
-            })?;
-        let vecs: Vec<Vec<f32>> = parsed.data.into_iter().map(|i| i.embedding).collect();
-        if vecs.len() != texts.len() {
+        parse_http_embeddings(body_part, &self.id, self.dims, texts.len())
+    }
+}
+
+fn parse_http_embeddings(
+    body_part: &str,
+    model: &str,
+    dimensions: usize,
+    input_count: usize,
+) -> Result<Vec<Vec<f32>>, DslError> {
+    #[derive(Deserialize)]
+    struct Item {
+        embedding: Vec<f32>,
+        #[serde(default)]
+        index: Option<usize>,
+    }
+    #[derive(Deserialize)]
+    struct OpenAiResp {
+        data: Vec<Item>,
+    }
+    let mut parsed: OpenAiResp =
+        serde_json::from_str(body_part).map_err(|e| DslError::Storage {
+            reason: format!("parse OpenAI-compatible embeddings JSON: {e}"),
+        })?;
+    if parsed.data.iter().any(|item| item.index.is_some()) {
+        parsed.data.sort_unstable_by_key(|item| item.index);
+        if parsed
+            .data
+            .iter()
+            .enumerate()
+            .any(|(i, item)| item.index != Some(i))
+        {
             return Err(DslError::Storage {
-                reason: format!(
-                    "HTTP embedder '{}' returned {} vectors for {} texts",
-                    self.id,
-                    vecs.len(),
-                    texts.len()
-                ),
+                reason: "HTTP embedder returned invalid embedding indexes".into(),
             });
         }
-        for v in &vecs {
-            if v.len() != self.dims {
-                return Err(DslError::SpaceMismatch {
-                    reason: format!(
-                        "HTTP embedder '{}' returned {} dims (expected {})",
-                        self.id,
-                        v.len(),
-                        self.dims
-                    ),
-                    hint: "align embedder dimensions with the index knn_vector mapping".into(),
-                });
-            }
+    }
+    let vecs: Vec<Vec<f32>> = parsed.data.into_iter().map(|i| i.embedding).collect();
+    if vecs.len() != input_count {
+        return Err(DslError::Storage {
+            reason: format!(
+                "HTTP embedder '{}' returned {} vectors for {} texts",
+                model,
+                vecs.len(),
+                input_count
+            ),
+        });
+    }
+    for v in &vecs {
+        if v.len() != dimensions {
+            return Err(DslError::SpaceMismatch {
+                reason: format!(
+                    "HTTP embedder '{}' returned {} dims (expected {})",
+                    model,
+                    v.len(),
+                    dimensions
+                ),
+                hint: "align embedder dimensions with the index knn_vector mapping".into(),
+            });
         }
-        Ok(vecs)
+    }
+    Ok(vecs)
+}
+
+#[cfg(test)]
+mod embedding_tests {
+    use super::parse_http_embeddings;
+
+    #[test]
+    fn http_embedding_indexes_restore_input_order_and_reject_invalid_batches() {
+        let parse = |body| parse_http_embeddings(body, "fixture", 1, 2);
+        assert_eq!(
+            parse(r#"{"data":[{"index":1,"embedding":[2]},{"index":0,"embedding":[1]}]}"#).unwrap(),
+            [vec![1.0], vec![2.0]]
+        );
+        assert_eq!(
+            parse(r#"{"data":[{"embedding":[1]},{"embedding":[2]}]}"#).unwrap(),
+            [vec![1.0], vec![2.0]]
+        );
+        assert!(
+            parse(r#"{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[2]}]}"#).is_err()
+        );
+        assert!(parse(r#"{"data":[{"index":0,"embedding":[1]},{"embedding":[2]}]}"#).is_err());
     }
 }
 

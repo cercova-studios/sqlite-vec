@@ -211,6 +211,17 @@ The DSL checks decoded JSON keys before building request maps. The stdio
 transport checks raw MCP frames before SDK dispatch. Duplicate keys fail
 even when the second spelling uses a Unicode escape.
 
+### Bulk auto-embedding
+
+An index can opt into `settings.auto_embed_batch_size` from 1 through 16.
+Each shard groups missing vectors by model ID and dimensions and sends batches
+up to that size. Use this setting with embedders that accept multiple inputs
+and return one vector per input. The default sends one input per call.
+Explicit JSON and binary vectors bypass auto-embedding for that field. The
+shard checks output count, dimensions and finiteness before starting its write
+transaction. HTTP responses with explicit embedding indexes are restored to
+input order.
+
 ### Scoped graph queries
 
 The CLI and MCP use `vecsearch-core/src/graph.rs` for

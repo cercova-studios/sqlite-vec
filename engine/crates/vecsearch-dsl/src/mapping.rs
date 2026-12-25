@@ -1,7 +1,7 @@
 use crate::error::DslError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU8, NonZeroU32};
 
 pub fn is_valid_identifier(name: &str) -> bool {
     !name.is_empty()
@@ -91,6 +91,8 @@ pub struct IndexSettings {
     pub cold_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_batch_docs: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_embed_batch_size: Option<NonZeroU8>,
     #[serde(default)]
     pub embedders: BTreeMap<String, ModelBackend>,
     #[serde(default)]
@@ -112,6 +114,7 @@ impl Default for IndexSettings {
             storage: StorageMode::Sqlite,
             cold_uri: None,
             seal_batch_docs: None,
+            auto_embed_batch_size: None,
             embedders: BTreeMap::new(),
             rerankers: BTreeMap::new(),
         }
@@ -248,6 +251,12 @@ impl CreateIndexRequest {
     }
 
     pub fn validate(&self) -> Result<(), DslError> {
+        if self.settings.auto_embed_batch_size.is_some_and(|n| n.get() > 16) {
+            return Err(DslError::invalid(
+                "auto_embed_batch_size must be between 1 and 16",
+                "set settings.auto_embed_batch_size to 1..=16",
+            ));
+        }
         if self.settings.seal_batch_docs.is_some() && self.settings.storage != StorageMode::Tiered {
             return Err(DslError::invalid(
                 "seal_batch_docs requires tiered storage",
