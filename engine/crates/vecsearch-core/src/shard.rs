@@ -1075,6 +1075,58 @@ impl LocalShard {
         })
     }
 
+    // SQLite Session needs the same logical vector rows whether a document is
+    // hot or sealed. Stage sealed vectors before starting a changeset capture.
+    fn stage_cold_vectors<'a>(
+        &self,
+        tx: &Connection,
+        doc_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), DslError> {
+        let Some(store) = &self.cold_store else {
+            return Ok(());
+        };
+        let mut owner = tx
+            .prepare_cached(
+                "SELECT d.rowid, t.segment_id FROM _docs d
+                 JOIN _docs_tier t ON t.rowid=d.rowid WHERE d.doc_id=?1",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO _source_vectors(rowid,field,model_id,vector) VALUES(?1,?2,?3,?4)",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut seen = HashSet::new();
+        for id in doc_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let location: Option<(i64, i64)> = owner
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some((rowid, segment)) = location else {
+                continue;
+            };
+            let doc = store
+                .read_doc(segment as u64, rowid)?
+                .ok_or_else(|| DslError::Storage {
+                    reason: format!("cold segment {segment} is missing document '{id}'"),
+                })?;
+            for (field, bytes) in doc.vectors {
+                let mapping = self.schema.mappings.properties.get(&field).ok_or_else(|| {
+                    DslError::Storage {
+                        reason: format!("cold segment {segment} contains unmapped field '{field}'"),
+                    }
+                })?;
+                insert
+                    .execute(params![rowid, field, mapping.model_id, bytes])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn undo(&self, target_request: &str, dry_run: bool) -> Result<UndoPlan, DslError> {
         if !self.schema.settings.versioned {
             return Err(DslError::unsupported(
@@ -1181,6 +1233,7 @@ impl LocalShard {
             .map_err(map_sqlite_err)?;
         let new_rev = seq + 1;
 
+        self.stage_cold_vectors(&tx, affected_ids.iter().map(String::as_str))?;
         let undo_capture = {
             let mut session = Session::new(&tx).map_err(map_sqlite_err)?;
             session.attach(Some("_docs")).map_err(map_sqlite_err)?;
@@ -2798,6 +2851,20 @@ impl LocalShard {
         let mut changed_rowids: Vec<i64> = Vec::new();
         let mut any_error = false;
 
+        // Compute removals under the writer lock so the capture sees the same
+        // document set as the write.
+        let removed = Self::removed_ids(&tx, replacement)?;
+        if self.schema.settings.versioned && !dry_run {
+            let existing_edits = prepared
+                .iter()
+                .filter(|(action, _, _, _)| !matches!(action, BulkAction::Create))
+                .map(|(_, id, _, _)| *id);
+            self.stage_cold_vectors(
+                &tx,
+                existing_edits.chain(removed.iter().map(String::as_str)),
+            )?;
+        }
+
         let capture_bytes = {
             let mut session = if self.schema.settings.versioned && !dry_run {
                 let mut s = Session::new(&tx).map_err(map_sqlite_err)?;
@@ -2808,9 +2875,6 @@ impl LocalShard {
                 None
             };
 
-            // Compute removals under the same writer lock, transaction and undo
-            // session as the upserts. Reuse the ordinary derived-index cleanup.
-            let removed = Self::removed_ids(&tx, replacement)?;
             let deletes = removed.iter().map(|id| (BulkAction::Delete, id.as_str(), None, Vec::new()));
             for (action, doc_id, source, vectors) in prepared.into_iter().chain(deletes) {
                 let existing: Option<(i64, i64)> = tx
@@ -3546,6 +3610,10 @@ fn parse_interval_secs(interval: &str) -> Result<i64, DslError> {
     };
     Ok(n * mult)
 }
+
+#[cfg(test)]
+#[path = "tiered_tests.rs"]
+mod tiered_tests;
 
 #[cfg(test)]
 mod tests {

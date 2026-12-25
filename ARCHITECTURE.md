@@ -343,6 +343,19 @@ exists, `hits.total.relation` is `gte` and the count is a lower bound. The
 probe stays out of the ranked page and aggregates. Scatter/gather preserves
 the lower bound when any contributing shard reports one.
 
+## Tiered storage and undo
+
+Sealing moves vector payloads from SQLite into immutable local segment files.
+For versioned writes, `LocalShard` stages the affected vectors from their
+current segments inside the write transaction before starting SQLite Session
+capture. Undo applies the inverse changeset and rebuilds the hot indexes in
+the same transaction. If a row was sealed after its original write, undo
+stages its current vectors before applying the inverse.
+
+This preserves the exact stored bytes, including vectors supplied separately
+from document JSON. A changeset recorded before this behavior may lack the
+vector bytes for a previously deleted sealed document.
+
 ## Native cold-search counters
 
 Start the native HTTP server with `VECSEARCH_COLD_SEARCH_COUNTERS=1 vecsearch serve`.
