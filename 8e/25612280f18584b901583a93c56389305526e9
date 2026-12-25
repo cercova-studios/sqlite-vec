@@ -1,0 +1,28 @@
+engine/crates/vecsearch-core/src/shard.rs
+  s_36d853a6fd939a::t_58b1a5fb4c2616 2908,3724-3767,3771,3777,3780,3810
+  s_36d853a6fd939a::t_0110f00128ab4b 36-52,648-654,693-696,698-700,2675-2677,2687-2689,2744-2746,2750-2879,3772,3811,3828
+  s_36d853a6fd939a::t_2a3473225514d1 2880-2886,3768-3770,3773-3776,3778-3779,3781-3809,3812-3827,3829-3837
+engine/crates/vecsearch-dsl/src/mapping.rs
+  s_36d853a6fd939a::t_fe02f183d780c5 4,94-95,117,254-259
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_ee92aa49862310 214-224
+engine/crates/vecsearch-core/src/models.rs
+  s_36d853a6fd939a::t_aa60fc3b3869ab 452-483,485-502,504-507,509,512-523,529,534
+  s_36d853a6fd939a::t_5c2d7b67e87e58 524-528,530-533
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8e25612280f18584b901583a93c56389305526e9",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
