@@ -1,0 +1,26 @@
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_8cb818d216a508 349-355
+engine/crates/vecsearch-dsl/src/mapping.rs
+  s_36d853a6fd939a::t_baf79fcc30b865 4,92-93,114,251-256
+engine/crates/vecsearch-core/src/tiered_tests.rs
+  s_36d853a6fd939a::t_7fba30c104e9f2 125-168
+  s_36d853a6fd939a::t_799febad47a674 124
+engine/crates/vecsearch-core/src/shard.rs
+  s_36d853a6fd939a::t_556707ef79c951 958-983,989,993,999,1001-1002,1004-1008,1098
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d2749200fa7a525b61df2a703201b283581a0afa",
+  "prompts": {},
+  "sessions": {
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
