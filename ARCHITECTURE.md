@@ -346,6 +346,13 @@ the lower bound when any contributing shard reports one.
 ## Tiered storage and undo
 
 Sealing moves vector payloads from SQLite into immutable local segment files.
+For tiered indexes, the optional positive integer setting `seal_batch_docs`
+caps each optimize call at that many hot documents per local shard. Each batch
+publishes one segment and commits its tier assignments in one transaction.
+Repeat optimize while `remaining_hot_docs` is positive. A dry run reports the
+next batch size and the current hot count. Omitting the setting seals all hot
+documents per shard in one call.
+
 For versioned writes, `LocalShard` stages the affected vectors from their
 current segments inside the write transaction before starting SQLite Session
 capture. Undo applies the inverse changeset and rebuilds the hot indexes in

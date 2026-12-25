@@ -122,6 +122,51 @@ fn seeded_tiered_lifecycle_matches_reference_model() {
 }
 
 #[test]
+fn incremental_sealing_preserves_search_across_batches_and_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("archive.db");
+    let mut mapping = CreateIndexRequest::parse_json(
+        r#"{
+            "settings": {"storage": "tiered", "versioned": true, "seal_batch_docs": 2},
+            "mappings": {"properties": {
+                "emb": {"type": "knn_vector", "dimension": 2, "index_kind": "flat", "space_type": "l2"}
+            }}
+        }"#,
+    )
+    .unwrap();
+    let shard = LocalShard::create(INDEX, &path, &mapping, Arc::new(ModelRegistry::new())).unwrap();
+    let mut rows = [None; SLOTS];
+    for (slot, row) in rows.iter_mut().enumerate().take(5) {
+        *row = Some(slot as u32 + 1);
+        write(&shard, slot, *row, &format!("initial-{slot}"));
+    }
+    let plan = shard.optimize(true).unwrap();
+    assert_eq!((plan.sealed_docs, plan.remaining_hot_docs), (2, 5));
+    let first = shard.optimize(false).unwrap();
+    assert_eq!((first.sealed_docs, first.remaining_hot_docs), (2, 3));
+    check_model(&shard, &rows, "after first batch");
+    drop(shard);
+
+    let shard = reopen(&path);
+    rows[0] = Some(10);
+    write(&shard, 0, rows[0], "update-sealed");
+    rows[1] = None;
+    write(&shard, 1, None, "delete-sealed");
+    let second = shard.optimize(false).unwrap();
+    assert_eq!((second.sealed_docs, second.remaining_hot_docs), (2, 2));
+    check_model(&shard, &rows, "after foreground changes and second batch");
+    let third = shard.optimize(false).unwrap();
+    assert_eq!((third.sealed_docs, third.remaining_hot_docs), (2, 0));
+    assert_eq!((third.total_cold_segments, third.total_cold_docs), (3, 4));
+    assert_eq!(shard.optimize(false).unwrap().new_segments, 0);
+    drop(shard);
+    check_model(&reopen(&path), &rows, "after final reopen");
+
+    mapping.settings.storage = vecsearch_dsl::StorageMode::Sqlite;
+    assert!(mapping.validate().is_err());
+}
+
+#[test]
 fn undo_delete_of_sealed_binary_document_restores_exact_vector() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("archive.db");

@@ -955,33 +955,57 @@ impl LocalShard {
             })
             .map_err(map_sqlite_err)?;
 
+        let limit = self.schema.settings.seal_batch_docs.map(|n| i64::from(n.get()));
+        let hot_count = if dry_run || limit.is_some() {
+            tx.query_row(
+                "SELECT COUNT(*) FROM _docs d WHERE d.deleted=0
+                 AND NOT EXISTS (SELECT 1 FROM _docs_tier t WHERE t.rowid=d.rowid)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(map_sqlite_err)? as u64
+        } else {
+            0
+        };
+        if dry_run {
+            let planned = limit.map_or(hot_count, |n| hot_count.min(n as u64));
+            return Ok(OptimizeResult {
+                acknowledged: false,
+                dry_run: true,
+                index: self.index.clone(),
+                sealed_docs: planned,
+                new_segments: u64::from(planned > 0),
+                total_cold_segments: existing_segs,
+                total_cold_docs: existing_cold_docs,
+                remaining_hot_docs: hot_count,
+            });
+        }
+
         let mut stmt = tx
             .prepare(
                 "SELECT d.rowid, d.doc_id, json(d._source)
                  FROM _docs d
                  WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM _docs_tier t WHERE t.rowid = d.rowid)
-                 ORDER BY d.rowid",
+                 ORDER BY d.rowid LIMIT ?1",
             )
             .map_err(map_sqlite_err)?;
         let hot_rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([limit.unwrap_or(-1)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(map_sqlite_err)?
             .collect::<Result<_, _>>()
             .map_err(map_sqlite_err)?;
         drop(stmt);
 
-        if dry_run || hot_rows.is_empty() {
-            let seal_count = hot_rows.len() as u64;
-            tx.rollback().map_err(map_sqlite_err)?;
+        if hot_rows.is_empty() {
             return Ok(OptimizeResult {
-                acknowledged: !dry_run,
-                dry_run,
+                acknowledged: true,
+                dry_run: false,
                 index: self.index.clone(),
-                sealed_docs: seal_count,
-                new_segments: u64::from(seal_count > 0),
-                total_cold_segments: existing_segs + u64::from(!dry_run && seal_count > 0),
-                total_cold_docs: existing_cold_docs + if dry_run { 0 } else { seal_count },
-                remaining_hot_docs: if dry_run { seal_count } else { 0 },
+                sealed_docs: 0,
+                new_segments: 0,
+                total_cold_segments: existing_segs,
+                total_cold_docs: existing_cold_docs,
+                remaining_hot_docs: 0,
             });
         }
 
@@ -1071,7 +1095,7 @@ impl LocalShard {
             new_segments: 1,
             total_cold_segments: existing_segs + 1,
             total_cold_docs: existing_cold_docs + sealed,
-            remaining_hot_docs: 0,
+            remaining_hot_docs: limit.map_or(0, |_| hot_count - sealed),
         })
     }
 
