@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use vecsearch_dsl::{DslError, VectorMetric};
 
 const MAGIC: &[u8; 5] = b"VSEG\x01";
@@ -88,6 +88,26 @@ struct CachedSegment {
 }
 
 impl CachedSegment {
+    fn decode(raw: &[u8]) -> Result<Self, DslError> {
+        let docs = decode_vseg(raw)?;
+        let by_rowid: HashMap<_, _> = docs
+            .iter()
+            .enumerate()
+            .map(|(idx, doc)| (doc.rowid, idx))
+            .collect();
+        let approx_bytes = size_of::<Self>()
+            + size_of::<u64>() * 2 // Cache key and eviction queue entry.
+            + docs.capacity() * size_of::<ColdSegmentDoc>()
+            + by_rowid.capacity() * (size_of::<(i64, usize)>() + 1)
+            + docs.iter().map(decoded_doc_bytes).sum::<usize>();
+        Ok(Self {
+            docs,
+            by_rowid,
+            sparse_fields: Vec::new(),
+            approx_bytes,
+        })
+    }
+
     fn try_l2_top_k(
         &mut self,
         field: &str,
@@ -126,7 +146,12 @@ impl CachedSegment {
         }
         // Cache only fields that occur in the segment; arbitrary absent names cost no space.
         if present > 0 && present < self.docs.len() {
-            self.sparse_fields.push(field.to_owned());
+            let old_capacity = self.sparse_fields.capacity();
+            let marker = field.to_owned();
+            self.approx_bytes += marker.capacity();
+            self.sparse_fields.push(marker);
+            self.approx_bytes +=
+                (self.sparse_fields.capacity() - old_capacity) * size_of::<String>();
         }
         Some(
             best.into_sorted_vec()
@@ -135,6 +160,25 @@ impl CachedSegment {
                 .collect(),
         )
     }
+}
+
+fn decoded_doc_bytes(doc: &ColdSegmentDoc) -> usize {
+    // B-tree nodes and hash-table buckets do not expose their allocation
+    // sizes. Charge an estimate for tree slots and links in addition to
+    // the known capacities of every owned string and payload.
+    let tree_bytes = if doc.vectors.is_empty() {
+        0
+    } else {
+        11.max(doc.vectors.len() * 2) * (size_of::<(String, Vec<u8>)>() + size_of::<usize>())
+    };
+    doc.doc_id.capacity()
+        + doc.source_json.capacity()
+        + tree_bytes
+        + doc
+            .vectors
+            .iter()
+            .map(|(field, bytes)| field.capacity() + bytes.capacity())
+            .sum::<usize>()
 }
 
 struct SegmentLru {
@@ -155,21 +199,36 @@ impl SegmentLru {
     }
 
     fn insert(&mut self, id: u64, seg: CachedSegment) {
-        // A concurrent load may already have published this immutable segment.
-        if self.entries.contains_key(&id) {
-            return;
-        }
-        while self.used_bytes + seg.approx_bytes > self.budget_bytes {
-            let Some(evict_id) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.entries.remove(&evict_id) {
-                self.used_bytes = self.used_bytes.saturating_sub(evicted.approx_bytes);
-            }
-        }
+        self.make_room(seg.approx_bytes);
         self.used_bytes += seg.approx_bytes;
         self.entries.insert(id, seg);
         self.order.push_back(id);
+    }
+
+    fn make_room(&mut self, bytes: usize) {
+        while self.used_bytes > self.budget_bytes - bytes {
+            let id = self.order.pop_front().expect("charged cache entry");
+            self.used_bytes -= self
+                .entries
+                .remove(&id)
+                .expect("queued cache entry")
+                .approx_bytes;
+        }
+    }
+
+    fn access<T>(&mut self, id: u64, use_segment: impl FnOnce(&mut CachedSegment) -> T) -> T {
+        let seg = self.entries.get_mut(&id).expect("resident cold segment");
+        let before = seg.approx_bytes;
+        let result = use_segment(seg);
+        if seg.approx_bytes != before {
+            let seg = self.entries.remove(&id).expect("resident cold segment");
+            self.order.retain(|&entry| entry != id);
+            self.used_bytes -= before;
+            if seg.approx_bytes <= self.budget_bytes {
+                self.insert(id, seg);
+            }
+        }
+        result
     }
 }
 
@@ -208,31 +267,38 @@ impl LocalColdStore {
         self.cache.lock().expect("cold cache lock").used_bytes
     }
 
-    fn lock_segment(&self, segment_id: u64) -> Result<MutexGuard<'_, SegmentLru>, DslError> {
+    fn with_segment<T>(
+        &self,
+        segment_id: u64,
+        use_segment: impl FnOnce(&mut CachedSegment) -> T,
+    ) -> Result<T, DslError> {
         {
-            let guard = self.cache.lock().expect("cold cache lock");
+            let mut guard = self.cache.lock().expect("cold cache lock");
             if guard.entries.contains_key(&segment_id) {
-                return Ok(guard);
+                return Ok(guard.access(segment_id, use_segment));
             }
         }
         let path = self.segment_path(segment_id);
         let raw = fs::read(&path).map_err(|e| DslError::Storage {
             reason: format!("read cold segment {}: {e}", path.display()),
         })?;
-        let docs = decode_vseg(&raw)?;
-        let mut by_rowid = HashMap::with_capacity(docs.len());
-        for (idx, d) in docs.iter().enumerate() {
-            by_rowid.insert(d.rowid, idx);
-        }
-        let cached = CachedSegment {
-            docs,
-            by_rowid,
-            sparse_fields: Vec::new(),
-            approx_bytes: raw.len(),
-        };
+        let mut segment = CachedSegment::decode(&raw)?;
+        drop(raw);
         let mut guard = self.cache.lock().expect("cold cache lock");
-        guard.insert(segment_id, cached);
-        Ok(guard)
+        // Recheck after I/O. A concurrent reader may already have admitted it.
+        if guard.entries.contains_key(&segment_id) {
+            return Ok(guard.access(segment_id, use_segment));
+        }
+        // Run against an oversized segment without displacing resident entries.
+        if segment.approx_bytes > guard.budget_bytes {
+            drop(guard);
+            return Ok(use_segment(&mut segment));
+        }
+        let result = use_segment(&mut segment);
+        if segment.approx_bytes <= guard.budget_bytes {
+            guard.insert(segment_id, segment);
+        }
+        Ok(result)
     }
 }
 
@@ -470,9 +536,9 @@ impl ColdSegmentStore for LocalColdStore {
     }
 
     fn read_doc(&self, segment_id: u64, rowid: i64) -> Result<Option<ColdSegmentDoc>, DslError> {
-        let guard = self.lock_segment(segment_id)?;
-        let seg = &guard.entries[&segment_id];
-        Ok(seg.by_rowid.get(&rowid).map(|&idx| seg.docs[idx].clone()))
+        self.with_segment(segment_id, |seg| {
+            seg.by_rowid.get(&rowid).map(|&idx| seg.docs[idx].clone())
+        })
     }
 
     fn search_knn(
@@ -510,42 +576,39 @@ impl LocalColdStore {
         tombstones: &HashSet<i64>,
         counts: Option<&QueryScanRows>,
     ) -> Result<Vec<(i64, f64)>, DslError> {
-        let mut guard = self.lock_segment(segment_id)?;
-        let seg = guard
-            .entries
-            .get_mut(&segment_id)
-            .expect("loaded cold segment");
-        if let Some(counts) = counts {
-            counts
-                .scanned
-                .fetch_add(seg.docs.len() as u64, Ordering::Relaxed);
-        }
-        if metric == VectorMetric::L2 && allow_rowids.is_none() && tombstones.is_empty() {
-            if let Some(hits) = seg.try_l2_top_k(field, query, k, counts) {
-                return Ok(hits);
+        self.with_segment(segment_id, |seg| {
+            if let Some(counts) = counts {
+                counts
+                    .scanned
+                    .fetch_add(seg.docs.len() as u64, Ordering::Relaxed);
             }
-        }
-        let mut scored: Vec<(i64, f32)> = Vec::new();
-        for doc in &seg.docs {
-            if tombstones.contains(&doc.rowid) {
-                continue;
-            }
-            if allow_rowids.is_some_and(|a| !a.contains(&doc.rowid)) {
-                continue;
-            }
-            if let Some(vbytes) = doc.vectors.get(field) {
-                let d = exact_dist(query, vbytes, metric);
-                if d.is_finite() {
-                    scored.push((doc.rowid, d));
+            if metric == VectorMetric::L2 && allow_rowids.is_none() && tombstones.is_empty() {
+                if let Some(hits) = seg.try_l2_top_k(field, query, k, counts) {
+                    return hits;
                 }
             }
-        }
-        scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(k);
-        Ok(scored
-            .into_iter()
-            .map(|(rid, d)| (rid, 1.0 / (1.0 + (d as f64).max(0.0))))
-            .collect())
+            let mut scored: Vec<(i64, f32)> = Vec::new();
+            for doc in &seg.docs {
+                if tombstones.contains(&doc.rowid) {
+                    continue;
+                }
+                if allow_rowids.is_some_and(|a| !a.contains(&doc.rowid)) {
+                    continue;
+                }
+                if let Some(vbytes) = doc.vectors.get(field) {
+                    let d = exact_dist(query, vbytes, metric);
+                    if d.is_finite() {
+                        scored.push((doc.rowid, d));
+                    }
+                }
+            }
+            scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(k);
+            scored
+                .into_iter()
+                .map(|(rid, d)| (rid, 1.0 / (1.0 + (d as f64).max(0.0))))
+                .collect()
+        })
     }
 }
 
@@ -622,27 +685,29 @@ mod tests {
                     .is_empty()
             );
             let expected = vec![(1, 0.5), (2, 0.5)];
+            let before_marker = store.cached_bytes();
+            assert_eq!(
+                search("partial", VectorMetric::L2, 2, None, &empty),
+                expected
+            );
+            let after_marker = store.cached_bytes();
+            assert!(after_marker > before_marker);
             {
-                let mut cache = store.cache.lock().unwrap();
-                let seg = cache.entries.get_mut(&id).unwrap();
-                assert_eq!(
-                    seg.try_l2_top_k("partial", &[0.0], 2, None),
-                    Some(expected.clone())
-                );
-                assert_eq!(seg.sparse_fields, ["partial"]);
-                assert_eq!(seg.try_l2_top_k("partial", &[0.0], 2, None), None);
+                let cache = store.cache.lock().unwrap();
+                assert_eq!(cache.entries[&id].sparse_fields, ["partial"]);
             }
             assert_eq!(
                 search("partial", VectorMetric::L2, 2, None, &empty),
                 expected
             );
+            assert_eq!(store.cached_bytes(), after_marker);
         }
     }
 
     #[test]
     fn concurrent_reads_and_searches_survive_segment_eviction() {
         let dir = tempdir().unwrap();
-        let store = LocalColdStore::open(dir.path(), Some(1)).unwrap();
+        let store = LocalColdStore::open(dir.path(), None).unwrap();
         for id in 1..=2 {
             let docs = (0..64)
                 .map(|i| {
@@ -657,6 +722,11 @@ mod tests {
                 .collect::<Vec<_>>();
             store.write_segment(id, &docs, &[], &[]).unwrap();
         }
+        // Fit either decoded segment, but force eviction when switching.
+        let first = CachedSegment::decode(&fs::read(store.segment_path(1)).unwrap()).unwrap();
+        let second = CachedSegment::decode(&fs::read(store.segment_path(2)).unwrap()).unwrap();
+        let budget = first.approx_bytes.max(second.approx_bytes);
+        let store = LocalColdStore::open(dir.path(), Some(budget)).unwrap();
         let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for worker in 0..4 {
@@ -680,10 +750,42 @@ mod tests {
     }
 
     #[test]
+    fn oversized_decoded_segment_serves_reads_without_evicting_resident_segment() {
+        let dir = tempdir().unwrap();
+        let writer = LocalColdStore::open(dir.path(), None).unwrap();
+        let doc = |rowid| ColdSegmentDoc {
+            rowid,
+            doc_id: rowid.to_string(),
+            source_json: b"{}".to_vec(),
+            vectors: BTreeMap::from([("v".into(), vec_bytes(&[rowid as f32]))]),
+        };
+        writer.write_segment(1, &[doc(1)], &[], &[]).unwrap();
+        let docs: Vec<_> = (2..66).map(doc).collect();
+        let stats = writer.write_segment(2, &docs, &[], &[]).unwrap();
+        // The larger segment fits as encoded bytes, but its decoded layout
+        // and lookup index exceed the same budget.
+        let store = LocalColdStore::open(dir.path(), Some(stats.bytes as usize)).unwrap();
+        assert!(store.read_doc(1, 1).unwrap().is_some());
+        let resident = store.cached_bytes();
+        assert!(resident > fs::metadata(store.segment_path(1)).unwrap().len() as usize);
+        assert_eq!(store.read_doc(2, 2).unwrap().unwrap().doc_id, "2");
+        assert_eq!(
+            store
+                .search_knn(2, "v", &[2.0], VectorMetric::L2, 1, None, &HashSet::new())
+                .unwrap(),
+            [(2, 1.0)]
+        );
+        assert_eq!(store.cached_bytes(), resident);
+        let cache = store.cache.lock().unwrap();
+        assert!(cache.entries.contains_key(&1));
+        assert!(!cache.entries.contains_key(&2));
+    }
+
+    #[test]
     fn local_cold_store_lru_eviction_and_tombstone_filtering() {
         let dir = tempdir().unwrap();
         // Tiny budget so only ~1 segment fits in cache at a time.
-        let store = LocalColdStore::open(dir.path(), Some(600)).unwrap();
+        let store = LocalColdStore::open(dir.path(), Some(2_000)).unwrap();
 
         let make_doc = |rowid: i64, tag: &str, price: f64, v: [f32; 4]| {
             let mut vectors = BTreeMap::new();
@@ -728,16 +830,14 @@ mod tests {
             .unwrap();
         assert_eq!(s2.row_count, 2);
 
-        // Load segment 1, then segment 2: LRU evicts segment 1 to honor 600-byte budget.
+        // Loading segment 2 evicts segment 1 to honor the decoded budget.
         assert!(store.read_doc(1, 1).unwrap().is_some());
         let after_s1 = store.cached_bytes();
         assert!(after_s1 > 0);
         assert!(store.read_doc(2, 3).unwrap().is_some());
-        assert!(
-            store.cached_bytes() <= 600,
-            "LRU cache {} exceeded budget 600",
-            store.cached_bytes()
-        );
+        assert!(store.cached_bytes() <= 2_000);
+        assert!(!store.cache.lock().unwrap().entries.contains_key(&1));
+        assert!(store.cache.lock().unwrap().entries.contains_key(&2));
 
         // Tombstone doc 1 and verify search_knn skips it and honors allowlist.
         let mut tombstones = HashSet::new();

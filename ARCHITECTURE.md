@@ -358,6 +358,13 @@ vector bytes for a previously deleted sealed document.
 
 ## Native cold-search counters
 
+The local cold cache charges an estimate of retained decoded memory. The
+estimate includes documents, vector payloads, lookup tables and sparse field
+markers. A segment whose estimate exceeds the budget serves the current read
+without entering the cache or evicting resident segments. The budget covers
+retained cache entries. File reads, decoding, uncached segments and query output
+can use additional memory.
+
 Start the native HTTP server with `VECSEARCH_COLD_SEARCH_COUNTERS=1 vecsearch serve`.
 Read `cold_search_counters` from `GET /_health`. Embedded callers can use
 `Engine::enable_cold_search_counters` before sharing the engine, then call
