@@ -109,6 +109,25 @@ MCP exposes read tools by default. Only use `mcp --allow-writes` with
 trusted clients. CLI import and bulk commands write directly. Use separate
 data directories for clients with different access rights.
 
+Use `search --oneshot` for a one-off filtered vector lookup from a terminal
+or script. It can save HNSW setup time when the reader serves one query.
+For repeated searches, a persistent `vecsearch mcp` session can reuse its
+HNSW cache across queries. Run `vecsearch search --help` for usage.
+
+To find related papers within one category, put the KNN query and category
+filter in `papers-category.json`.
+
+```sh
+"$vec" --data-dir "$data" search papers --oneshot < papers-category.json
+```
+
+The flag applies to a single dense KNN query on a local, non-tiered HNSW
+index. When its metadata filter matches 4,097 through 8,192 rows, vecsearch
+scores the eligible vectors exactly. The filter can use `term`, `terms`,
+`range`, `exists`, `match_all`, or `bool` combinations of those clauses.
+JSON output reports `_strategy.mode` as `exact_one_shot_reader` when the
+optimization applies. Other queries use the existing search strategy.
+
 To migrate, reindex committed files or export a scoped graph into a new
 index. Existing SQLite corpus files and adapter configs cannot be opened
 as engine indexes. Keep the old installation and data for rollback. See

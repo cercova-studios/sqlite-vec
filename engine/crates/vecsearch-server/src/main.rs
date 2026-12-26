@@ -14,7 +14,7 @@ mod python_sites;
 use config::AmbientConfig;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vecsearch_core::Engine;
 use vecsearch_dsl::{
@@ -36,7 +36,8 @@ commands:
   reach <index> <json|->              Traverse typed outgoing edges (g1/1)
   witness <index> <json|->            Return a shortest path with edge IDs (g2/1)
   get <index> <id>                     Fetch full document by _id
-  search <index> [query-json|-] [--full] [--fields a,b]  Code matches show lines. Use --full for spans.
+  search <index> [query-json|-] [--full] [--fields a,b] [--oneshot]
+                           Search an index. Run vecsearch search --help for options.
   ingest-code <index> <folder> [--replace]  Index committed Git text or replace the whole code index
   identifier <index> <name> [--kind definition|call] [--limit N | --max-bytes N] [--cursor TOKEN]  Filter Python sites or search all text
   fetch <index> [citations-json|-] [--compact]  Verify 1 to 64 citations. Compact output is for spans only
@@ -48,6 +49,37 @@ fn print_usage() {
     println!("{USAGE}");
     #[cfg(feature = "immutable-flat")]
     println!("  immutable_publish AUTHORITY IMAGES JSON|-   Publish verified flat rows as the trusted operator\n  immutable_search AUTHORITY IMAGES JSON|-    Search one approved immutable generation\n  mcp --immutable-flat AUTHORITY IMAGES      Serve only immutable_search");
+}
+
+const SEARCH_USAGE: &str =
+    "usage: vecsearch search <index> [query-json|-] [--full] [--fields a,b] [--oneshot]";
+
+fn print_search_help() {
+    println!("{SEARCH_USAGE}
+
+Read the search request from stdin when query-json is omitted or set to '-'.
+
+Options
+  --full         Return full code spans.
+  --fields a,b   Select fields in the rendered output.
+  --oneshot      Use a fresh reader for one search and close it afterward.
+                 For a single KNN query on a local, non-tiered HNSW index,
+                 score vectors exactly without starting HNSW traversal when
+                 the metadata filter matches 4,097 through 8,192 rows.
+                 Other queries use the usual search strategy. This flag
+                 applies only to the search command.
+  -h, --help     Show this help.
+
+When to use --oneshot
+  Use it for a one-off filtered vector lookup from a terminal or script.
+  Exact scoring can save HNSW setup time when the reader serves one query.
+  For repeated searches, a persistent vecsearch mcp session can reuse
+  its HNSW cache across queries.
+
+Example
+  Find related papers within one category. Put the KNN query and category
+  filter in papers-category.json.
+  vecsearch search papers --oneshot < papers-category.json");
 }
 
 fn read_arg_or_stdin(arg: Option<String>) -> Result<String, DslError> {
@@ -277,23 +309,33 @@ fn cmd_get(engine: &Engine, mut args: impl Iterator<Item = String>) -> Result<i3
 }
 
 fn cmd_search(
-    engine: &Engine,
+    data_dir: &Path,
     ambient: &AmbientConfig,
     mut args: impl Iterator<Item = String>,
     format: OutputFormat,
 ) -> Result<i32, DslError> {
-    let index = args
-        .next()
+    let index_arg = args.next();
+    if matches!(index_arg.as_deref(), Some("-h" | "--help")) {
+        print_search_help();
+        return Ok(0);
+    }
+    let index = index_arg
         .or_else(|| ambient.default_index.clone())
         .ok_or_else(|| {
-            DslError::invalid("search requires <index>", "vecsearch search <index> '<json>'")
+            DslError::invalid("search requires <index>", SEARCH_USAGE)
         })?;
     let mut query_arg: Option<String> = None;
     let mut full = false;
+    let mut one_shot_reader = false;
     let mut fields: Option<Vec<String>> = None;
     while let Some(tok) = args.next() {
         match tok.as_str() {
+            "-h" | "--help" => {
+                print_search_help();
+                return Ok(0);
+            }
             "--full" => full = true,
+            "--oneshot" => one_shot_reader = true,
             "--fields" => {
                 let list = args.next().ok_or_else(|| {
                     DslError::invalid("--fields requires comma list", "pass --fields title,price")
@@ -309,7 +351,7 @@ fn cmd_search(
             other => {
                 return Err(DslError::invalid(
                     format!("unexpected argument '{other}'"),
-                    "usage: vecsearch search <index> '<json>' [--full] [--fields a,b]",
+                    SEARCH_USAGE,
                 ));
             }
         }
@@ -323,7 +365,11 @@ fn cmd_search(
     } else {
         SearchRequest::parse_json(&raw)?
     };
-    let resp = engine.search(&index, &req, None)?;
+    let resp = if one_shot_reader {
+        Engine::search_one_shot(data_dir, &index, &req)?
+    } else {
+        Engine::open(data_dir)?.search(&index, &req, None)?
+    };
     let options = RenderOptions {
         format,
         fields,
@@ -696,6 +742,10 @@ async fn run() -> Result<i32, DslError> {
         return Ok(0);
     }
 
+    if cmd == "search" {
+        return cmd_search(&data_dir, &ambient, args, format);
+    }
+
     let mut engine = Engine::open(&data_dir)?;
     if cmd == "serve" && std::env::var("VECSEARCH_COLD_SEARCH_COUNTERS").as_deref() == Ok("1") {
         engine.enable_cold_search_counters();
@@ -738,7 +788,6 @@ async fn run() -> Result<i32, DslError> {
         }
         op @ ("traverse" | "reach" | "witness" | "graph_read") => cmd_graph(&engine, op, args),
         "fetch" => cmd_fetch(&engine, args),
-        "search" => cmd_search(&engine, &ambient, args, format),
         "undo" => cmd_undo(&engine, args, format),
         "optimize" => cmd_optimize(&engine, args, format),
         "export-snapshot" => cmd_export_snapshot(&engine, args, format),

@@ -4,6 +4,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+use vecsearch_core::{BinaryDocOp, Engine};
+use vecsearch_dsl::{BulkAction, CreateIndexRequest};
 
 fn session(flags: &[&str], check: impl FnOnce(&mut dyn FnMut(&str, Value) -> Value)) {
     let dir = tempfile::tempdir().unwrap();
@@ -77,6 +79,101 @@ fn create() -> Value {
 }
 
 #[test]
+fn search_help_explains_oneshot_without_opening_data() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [["search", "--help"].as_slice(), &["search", "papers", "-h"]] {
+        let output = common::cli(dir.path(), args);
+        assert!(output.status.success(), "{output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(help.contains("--oneshot      Use a fresh reader for one search"));
+        assert!(help.contains("4,097 through 8,192 rows"));
+        assert!(help.contains("one-off filtered vector lookup"));
+        assert!(help.contains("persistent vecsearch mcp session"));
+        assert!(!dir.path().join("data").exists());
+    }
+}
+
+#[test]
+fn one_shot_reader_is_opt_in_and_bounds_exact_hnsw_scoring() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let engine = Engine::open(&data).unwrap();
+    let mapping = CreateIndexRequest::parse_json(
+        r#"{"mappings":{"properties":{
+            "ordinal":{"type":"integer"},
+            "emb":{"type":"knn_vector","dimension":2,"space_type":"l2","index_kind":"hnsw"}
+        }}}"#,
+    )
+    .unwrap();
+    engine.create_index("docs", &mapping).unwrap();
+    let ops: Vec<_> = (1..=8194)
+        .map(|ordinal| {
+            let x = if ordinal == 8194 { 0.0 } else { ordinal as f32 };
+            BinaryDocOp {
+                action: BulkAction::Index,
+                id: ordinal.to_string(),
+                source: Some(json!({"ordinal": ordinal})),
+                vectors: [("emb".into(), [x, 0.0].map(f32::to_le_bytes).concat())].into(),
+            }
+        })
+        .collect();
+    let bulk = engine.bulk_binary("docs", &ops, None, false).unwrap();
+    assert!(!bulk.errors);
+    drop(engine);
+
+    let query = |limit| {
+        json!({"size":10,"knn":{
+            "field":"emb","vector":[0.0,0.0],"k":10,
+            "filter":{"bool":{"filter":[{"range":{"ordinal":{"lte":limit}}}]}}
+        }})
+    };
+    let hnsw = "vec0_knn_hnsw_filtered";
+    let exact_ids: Vec<_> = (1..=10).map(|id| id.to_string()).collect();
+    for (limit, mode) in [
+        (4096, hnsw),
+        (4097, "exact_one_shot_reader"),
+        (8192, "exact_one_shot_reader"),
+        (8193, hnsw),
+    ] {
+        let response = common::run(
+            dir.path(),
+            &["search", "docs", &query(limit).to_string(), "--oneshot"],
+        );
+        assert_eq!(response["_strategy"]["mode"], mode, "limit {limit}");
+        assert_eq!(response["_strategy"]["approximate"], mode == hnsw);
+        if mode == "exact_one_shot_reader" {
+            assert_eq!(response["_strategy"]["candidates_evaluated"], limit);
+            let hits = response["hits"]["hits"].as_array().unwrap();
+            let ids: Vec<_> = hits
+                .iter()
+                .map(|hit| hit["_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, exact_ids);
+            for (rank, hit) in hits.iter().enumerate() {
+                let expected_score = 1.0 / (rank + 2) as f64;
+                assert!((hit["_score"].as_f64().unwrap() - expected_score).abs() < 1e-12);
+            }
+        }
+    }
+
+    let request = query(8192);
+    let default = common::run(dir.path(), &["search", "docs", &request.to_string()]);
+    assert_eq!(default["_strategy"]["mode"], hnsw);
+    assert_eq!(default["_strategy"]["approximate"], true);
+    with_data(&data, &[], |rpc| {
+        for _ in 0..2 {
+            let response = rpc(
+                "tools/call",
+                json!({"name":"search","arguments":{"index":"docs","query":request}}),
+            );
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["_strategy"], default["_strategy"], "{response}");
+            assert_eq!(result["hits"], default["hits"], "{response}");
+        }
+    });
+}
+
+#[test]
 fn default_denies_direct_writes_and_lists_only_reads() {
     session(&[], |rpc| {
         for name in ["create_index", "bulk", "undo", "optimize"] {
@@ -131,6 +228,7 @@ fn bad_flags_fail_before_opening_data() {
     for flags in [
         vec!["--allow-write"],
         vec!["--allow-writes", "--allow-writes"],
+        vec!["--oneshot"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_vecsearch"))
             .arg("--data-dir")
