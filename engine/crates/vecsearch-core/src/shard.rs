@@ -65,9 +65,26 @@ struct DenseFieldMeta {
 struct QueryContext<'a> {
     live_docs: usize,
     scan_rows: Option<&'a QueryScanRows>,
+    one_shot_reader: bool,
     // Set when a text match had more rows than its cap, so the total is a
     // lower bound.
     capped: &'a Cell<bool>,
+}
+
+fn is_metadata_filter(query: &Query) -> bool {
+    match query {
+        Query::MatchAll(_) | Query::Term(_) | Query::Terms(_) | Query::Range(_) | Query::Exists(_) => {
+            true
+        }
+        Query::Bool(query) => query
+            .must
+            .iter()
+            .chain(&query.filter)
+            .chain(&query.should)
+            .chain(&query.must_not)
+            .all(is_metadata_filter),
+        _ => false,
+    }
 }
 
 struct ShardSchema {
@@ -1923,11 +1940,8 @@ impl LocalShard {
         &self,
         conn: &Connection,
         meta: &DenseFieldMeta,
-        query_vec: &[f32],
+        knn: &KnnQuery,
         sorted_ids: &[i64],
-        k: usize,
-        max_distance: Option<f64>,
-        min_similarity: Option<f64>,
     ) -> Result<(Vec<(i64, f64)>, String, bool, u64), DslError> {
         let json_ids = rowids_to_json_array(sorted_ids);
         let mut stmt = conn
@@ -1948,14 +1962,14 @@ impl LocalShard {
             let (rid, blob) = row.map_err(map_sqlite_err)?;
             if blob.len() == meta.dim * 4 {
                 evaluated += 1;
-                let d = exact_distance(query_vec, &blob, meta.metric);
-                if passes_vector_cutoff(d as f64, meta.metric, max_distance, min_similarity) {
+                let d = exact_distance(&knn.vector, &blob, meta.metric);
+                if passes_vector_cutoff(d as f64, meta.metric, knn.max_distance, knn.min_similarity) {
                     scored.push((rid, d));
                 }
             }
         }
         scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        scored.truncate(k);
+        scored.truncate(knn.k);
         let out: Vec<(i64, f64)> = scored
             .into_iter()
             .map(|(rid, d)| (rid, distance_to_score(d as f64)))
@@ -2019,6 +2033,20 @@ impl LocalShard {
                 Some(prev) => prev.intersection(&set).copied().collect(),
                 None => set,
             });
+        }
+
+        // Native vec0 already scores filtered HNSW subsets of up to 4,096
+        // rows exactly. A fresh one-shot reader can extend that range without
+        // setting up its HNSW ID cache.
+        if let (true, VectorIndexKind::Hnsw, Some(allowed)) =
+            (context.one_shot_reader, meta.index_kind, &combined_filter)
+            && (4097..=8192).contains(&allowed.len())
+        {
+            let mut sorted_ids: Vec<_> = allowed.iter().copied().collect();
+            sorted_ids.sort_unstable();
+            let (rows, _, approximate, evaluated) =
+                self.eval_exact_subset(conn, meta, knn, &sorted_ids)?;
+            return Ok((rows, "exact_one_shot_reader".into(), approximate, evaluated));
         }
 
         let mut hot_res =
@@ -2109,15 +2137,7 @@ impl LocalShard {
             let highly_selective = sorted_ids.len() <= 256
                 || (live_docs > 0 && sorted_ids.len() * 50 <= live_docs && sorted_ids.len() <= 2048);
             if approx && highly_selective {
-                return self.eval_exact_subset(
-                    conn,
-                    meta,
-                    &knn.vector,
-                    &sorted_ids,
-                    knn.k,
-                    knn.max_distance,
-                    knn.min_similarity,
-                );
+                return self.eval_exact_subset(conn, meta, knn, &sorted_ids);
             }
 
             // Medium/broad selectivity: use single-bind `json_each` subquery (no 32k param cap!)
@@ -2146,15 +2166,7 @@ impl LocalShard {
             // fall back to exact scoring over surviving rows when within budget.
             let expected_min = knn.k.min(sorted_ids.len());
             if approx && rows.len() < expected_min && sorted_ids.len() <= 8192 {
-                return self.eval_exact_subset(
-                    conn,
-                    meta,
-                    &knn.vector,
-                    &sorted_ids,
-                    knn.k,
-                    knn.max_distance,
-                    knn.min_similarity,
-                );
+                return self.eval_exact_subset(conn, meta, knn, &sorted_ids);
             }
 
             let eval = rows.len() as u64;
@@ -2680,7 +2692,7 @@ impl ShardTransport for LocalShard {
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
     ) -> Result<SearchResponse, DslError> {
-        self.search_inner(req, cancelled, None)
+        self.search_inner(req, cancelled, None, false)
     }
 
     fn search_with_scan_rows(
@@ -2689,7 +2701,7 @@ impl ShardTransport for LocalShard {
         cancelled: Option<Arc<AtomicBool>>,
         counts: Option<&QueryScanRows>,
     ) -> Result<SearchResponse, DslError> {
-        self.search_inner(req, cancelled, counts)
+        self.search_inner(req, cancelled, counts, false)
     }
 }
 
@@ -3053,11 +3065,16 @@ impl LocalShard {
 }
 
 impl LocalShard {
+    pub(crate) fn search_one_shot(&self, req: &SearchRequest) -> Result<SearchResponse, DslError> {
+        self.search_inner(req, None, None, true)
+    }
+
     fn search_inner(
         &self,
         req: &SearchRequest,
         cancelled: Option<Arc<AtomicBool>>,
         scan_rows: Option<&QueryScanRows>,
+        one_shot_reader: bool,
     ) -> Result<SearchResponse, DslError> {
         req.validate()?;
         let start = Instant::now();
@@ -3073,6 +3090,10 @@ impl LocalShard {
             (None, Some(k)) => Query::Knn(k.clone()),
             (None, None) => Query::MatchAll(vecsearch_dsl::query::MatchAllQuery {}),
         };
+        let one_shot_reader = one_shot_reader
+            && self.cold_store.is_none()
+            && matches!(&effective_raw, Query::Knn(knn)
+                if knn.filter.as_deref().is_some_and(is_metadata_filter));
         let is_match_all = matches!(effective_raw, Query::MatchAll(_));
         let effective_query = self.resolve_neural_queries(&effective_raw, cancel_ref)?;
 
@@ -3106,6 +3127,7 @@ impl LocalShard {
                     QueryContext {
                         live_docs,
                         scan_rows,
+                        one_shot_reader,
                         capped: &capped,
                     },
                 )?;

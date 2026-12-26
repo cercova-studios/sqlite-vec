@@ -211,6 +211,16 @@ The DSL checks decoded JSON keys before building request maps. The stdio
 transport checks raw MCP frames before SDK dispatch. Duplicate keys fail
 even when the second spelling uses a Unicode escape.
 
+### One-shot CLI search
+
+`vecsearch search <index> --oneshot` uses `Engine::search_one_shot`, which
+opens an engine for a single request. For a top-level dense KNN query on a
+single local, non-tiered HNSW index, the shard checks the metadata filter
+before setting up HNSW traversal. With 4,097 through 8,192 matching rows,
+it scores the stored vectors directly using the existing exact scorer
+and reports `exact_one_shot_reader`. The default CLI and reusable engine
+entry points retain the existing search strategy.
+
 ### Scoped graph queries
 
 The CLI and MCP use `vecsearch-core/src/graph.rs` for
