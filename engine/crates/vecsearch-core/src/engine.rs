@@ -289,6 +289,16 @@ impl Engine {
         self.router(index)?.bulk_binary(ops, request_id, dry_run)
     }
 
+    /// Open an engine for one search. Unlike `search`, this scores vectors
+    /// exactly when an eligible HNSW query's filter matches 4,097-8,192 rows.
+    pub fn search_one_shot(
+        data_dir: &Path,
+        index: &str,
+        req: &SearchRequest,
+    ) -> Result<SearchResponse, DslError> {
+        Self::open(data_dir)?.router(index)?.search_one_shot(req)
+    }
+
     pub fn search(
         &self,
         index: &str,

@@ -744,6 +744,13 @@ impl ShardRouter {
         }
     }
 
+    pub(crate) fn search_one_shot(&self, req: &SearchRequest) -> Result<SearchResponse, DslError> {
+        match &self.backend {
+            ShardBackend::Single(shard) => shard.search_one_shot(req),
+            ShardBackend::Sharded { .. } => self.search(req, None),
+        }
+    }
+
     pub fn search(
         &self,
         req: &SearchRequest,
