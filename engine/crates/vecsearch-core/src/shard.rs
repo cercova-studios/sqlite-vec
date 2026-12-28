@@ -33,6 +33,23 @@ use vecsearch_dsl::{
 
 const SCHEMA_VERSION: i64 = 2;
 
+type PackedVector = (String, Option<String>, Vec<u8>);
+type PreparedWrite<'a> = (BulkAction, &'a str, Option<&'a Value>, Vec<PackedVector>);
+type WriteInput<'a> = (
+    BulkAction,
+    &'a str,
+    Option<&'a Value>,
+    Option<&'a BTreeMap<String, Vec<u8>>>,
+);
+
+struct AutoEmbedding<'a> {
+    slot: usize,
+    field: &'a str,
+    model: &'a str,
+    dimensions: usize,
+    text: &'a str,
+}
+
 pub struct UndoPlan {
     pub affected_ids: Vec<String>,
     pub revision: Option<i64>,
@@ -645,10 +662,13 @@ impl LocalShard {
         })
     }
 
-    fn prepare_doc(
-        &self,
-        source: &Value,
-    ) -> Result<Vec<(String, Option<String>, Vec<u8>)>, DslError> {
+    fn prepare_doc<'a>(
+        &'a self,
+        source: &'a Value,
+        binary: Option<&BTreeMap<String, Vec<u8>>>,
+        slot: usize,
+        embeddings: &mut Vec<AutoEmbedding<'a>>,
+    ) -> Result<Vec<PackedVector>, DslError> {
         let obj = source.as_object().ok_or_else(|| {
             DslError::invalid(
                 "document source must be a JSON object",
@@ -687,44 +707,14 @@ impl LocalShard {
                             bytes.extend_from_slice(&(f as f32).to_le_bytes());
                         }
                         vectors.push((field.clone(), mapping.model_id.clone(), bytes));
-                    } else if let (Some(src_field), Some(model_id)) =
-                        (&mapping.source_field, &mapping.model_id)
+                    } else if !binary.is_some_and(|vectors| vectors.contains_key(field))
+                        && let (Some(src_field), Some(model)) =
+                            (&mapping.source_field, &mapping.model_id)
+                        && let Some(text) = obj.get(src_field).and_then(Value::as_str)
                     {
-                        if let Some(text) = obj.get(src_field).and_then(Value::as_str) {
-                            let embedder = self.models.get_embedder(model_id).ok_or_else(|| {
-                                DslError::SpaceMismatch {
-                                    reason: format!(
-                                        "auto-embed for '{field}' requires registered embedder '{model_id}'"
-                                    ),
-                                    hint: format!(
-                                        "register embedder '{model_id}' in settings.embedders or supply '{field}' explicitly"
-                                    ),
-                                }
-                            })?;
-                            if embedder.dimensions() != dim {
-                                return Err(DslError::SpaceMismatch {
-                                    reason: format!(
-                                        "embedder '{model_id}' produces {} dims, field '{field}' expects {dim}",
-                                        embedder.dimensions()
-                                    ),
-                                    hint: "match embedder dimensions to mapping.dimension".into(),
-                                });
-                            }
-                            let embedded = embedder.embed(&[text], None)?;
-                            let vec_f32 = &embedded[0];
-                            if vec_f32.len() != dim {
-                                return Err(DslError::SpaceMismatch {
-                                    reason: format!(
-                                        "embedder '{model_id}' returned {} dims, expected {dim}",
-                                        vec_f32.len()
-                                    ),
-                                    hint: "fix embedder output dimensions".into(),
-                                });
-                            }
-                            let bytes: Vec<u8> =
-                                vec_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-                            vectors.push((field.clone(), Some(model_id.clone()), bytes));
-                        }
+                        embeddings.push(AutoEmbedding {
+                            slot, field, model, dimensions: dim, text,
+                        });
                     }
                 }
                 FieldKind::SparseVector => {
@@ -972,33 +962,57 @@ impl LocalShard {
             })
             .map_err(map_sqlite_err)?;
 
+        let limit = self.schema.settings.seal_batch_docs.map(|n| i64::from(n.get()));
+        let hot_count = if dry_run || limit.is_some() {
+            tx.query_row(
+                "SELECT COUNT(*) FROM _docs d WHERE d.deleted=0
+                 AND NOT EXISTS (SELECT 1 FROM _docs_tier t WHERE t.rowid=d.rowid)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(map_sqlite_err)? as u64
+        } else {
+            0
+        };
+        if dry_run {
+            let planned = limit.map_or(hot_count, |n| hot_count.min(n as u64));
+            return Ok(OptimizeResult {
+                acknowledged: false,
+                dry_run: true,
+                index: self.index.clone(),
+                sealed_docs: planned,
+                new_segments: u64::from(planned > 0),
+                total_cold_segments: existing_segs,
+                total_cold_docs: existing_cold_docs,
+                remaining_hot_docs: hot_count,
+            });
+        }
+
         let mut stmt = tx
             .prepare(
                 "SELECT d.rowid, d.doc_id, json(d._source)
                  FROM _docs d
                  WHERE d.deleted = 0 AND NOT EXISTS (SELECT 1 FROM _docs_tier t WHERE t.rowid = d.rowid)
-                 ORDER BY d.rowid",
+                 ORDER BY d.rowid LIMIT ?1",
             )
             .map_err(map_sqlite_err)?;
         let hot_rows: Vec<(i64, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([limit.unwrap_or(-1)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(map_sqlite_err)?
             .collect::<Result<_, _>>()
             .map_err(map_sqlite_err)?;
         drop(stmt);
 
-        if dry_run || hot_rows.is_empty() {
-            let seal_count = hot_rows.len() as u64;
-            tx.rollback().map_err(map_sqlite_err)?;
+        if hot_rows.is_empty() {
             return Ok(OptimizeResult {
-                acknowledged: !dry_run,
-                dry_run,
+                acknowledged: true,
+                dry_run: false,
                 index: self.index.clone(),
-                sealed_docs: seal_count,
-                new_segments: u64::from(seal_count > 0),
-                total_cold_segments: existing_segs + u64::from(!dry_run && seal_count > 0),
-                total_cold_docs: existing_cold_docs + if dry_run { 0 } else { seal_count },
-                remaining_hot_docs: if dry_run { seal_count } else { 0 },
+                sealed_docs: 0,
+                new_segments: 0,
+                total_cold_segments: existing_segs,
+                total_cold_docs: existing_cold_docs,
+                remaining_hot_docs: 0,
             });
         }
 
@@ -1088,8 +1102,60 @@ impl LocalShard {
             new_segments: 1,
             total_cold_segments: existing_segs + 1,
             total_cold_docs: existing_cold_docs + sealed,
-            remaining_hot_docs: 0,
+            remaining_hot_docs: limit.map_or(0, |_| hot_count - sealed),
         })
+    }
+
+    // SQLite Session needs the same logical vector rows whether a document is
+    // hot or sealed. Stage sealed vectors before starting a changeset capture.
+    fn stage_cold_vectors<'a>(
+        &self,
+        tx: &Connection,
+        doc_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), DslError> {
+        let Some(store) = &self.cold_store else {
+            return Ok(());
+        };
+        let mut owner = tx
+            .prepare_cached(
+                "SELECT d.rowid, t.segment_id FROM _docs d
+                 JOIN _docs_tier t ON t.rowid=d.rowid WHERE d.doc_id=?1",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO _source_vectors(rowid,field,model_id,vector) VALUES(?1,?2,?3,?4)",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut seen = HashSet::new();
+        for id in doc_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let location: Option<(i64, i64)> = owner
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(map_sqlite_err)?;
+            let Some((rowid, segment)) = location else {
+                continue;
+            };
+            let doc = store
+                .read_doc(segment as u64, rowid)?
+                .ok_or_else(|| DslError::Storage {
+                    reason: format!("cold segment {segment} is missing document '{id}'"),
+                })?;
+            for (field, bytes) in doc.vectors {
+                let mapping = self.schema.mappings.properties.get(&field).ok_or_else(|| {
+                    DslError::Storage {
+                        reason: format!("cold segment {segment} contains unmapped field '{field}'"),
+                    }
+                })?;
+                insert
+                    .execute(params![rowid, field, mapping.model_id, bytes])
+                    .map_err(map_sqlite_err)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn undo(&self, target_request: &str, dry_run: bool) -> Result<UndoPlan, DslError> {
@@ -1198,6 +1264,7 @@ impl LocalShard {
             .map_err(map_sqlite_err)?;
         let new_rev = seq + 1;
 
+        self.stage_cold_vectors(&tx, affected_ids.iter().map(String::as_str))?;
         let undo_capture = {
             let mut session = Session::new(&tx).map_err(map_sqlite_err)?;
             session.attach(Some("_docs")).map_err(map_sqlite_err)?;
@@ -2617,19 +2684,9 @@ impl ShardTransport for LocalShard {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        let mut prepared = Vec::with_capacity(ops.len());
-        for op in ops {
-            let vectors = match op.action {
-                BulkAction::Index | BulkAction::Create => {
-                    let src = op.source.as_ref().ok_or_else(|| {
-                        DslError::invalid("missing document source", "provide a JSON object")
-                    })?;
-                    self.prepare_doc(src)?
-                }
-                BulkAction::Delete => Vec::new(),
-            };
-            prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
-        }
+        let prepared = self.prepare_writes(ops.iter().map(|op| {
+            (op.action, op.id.as_str(), op.source.as_ref(), None)
+        }))?;
         self.commit_prepared(prepared, request_id, dry_run, None)
     }
 
@@ -2639,51 +2696,9 @@ impl ShardTransport for LocalShard {
         request_id: Option<&str>,
         dry_run: bool,
     ) -> Result<BulkResponse, DslError> {
-        let mut prepared = Vec::with_capacity(ops.len());
-        for op in ops {
-            let vectors = match op.action {
-                BulkAction::Index | BulkAction::Create => {
-                    let src = op.source.as_ref().ok_or_else(|| {
-                        DslError::invalid("missing document source", "provide a JSON object")
-                    })?;
-                    // Validate non-vector fields and auto-embeddings, then overlay binary vectors directly.
-                    let mut vecs = self.prepare_doc(src)?;
-                    for (field, raw_bytes) in &op.vectors {
-                        let meta = self.schema.dense_field(field).ok_or_else(|| {
-                            DslError::invalid(
-                                format!("binary vector field '{field}' is not mapped as knn_vector"),
-                                "declare the field as type \"knn_vector\" in PUT /{index}",
-                            )
-                        })?;
-                        if raw_bytes.len() != meta.dim * 4 {
-                            return Err(DslError::SpaceMismatch {
-                                reason: format!(
-                                    "binary vector '{field}' has {} bytes, expected {} ({} float32s)",
-                                    raw_bytes.len(),
-                                    meta.dim * 4,
-                                    meta.dim
-                                ),
-                                hint: format!("pack {} little-endian f32 values", meta.dim),
-                            });
-                        }
-                        for chunk in raw_bytes.chunks_exact(4) {
-                            let v = f32::from_le_bytes(chunk.try_into().unwrap());
-                            if !v.is_finite() {
-                                return Err(DslError::invalid(
-                                    format!("binary vector '{field}' contains non-finite float"),
-                                    "ensure all packed f32 values are finite",
-                                ));
-                            }
-                        }
-                        vecs.retain(|(f, _, _)| f != field);
-                        vecs.push((field.clone(), meta.model_id.clone(), raw_bytes.clone()));
-                    }
-                    vecs
-                }
-                BulkAction::Delete => Vec::new(),
-            };
-            prepared.push((op.action, op.id.as_str(), op.source.as_ref(), vectors));
-        }
+        let prepared = self.prepare_writes(ops.iter().map(|op| {
+            (op.action, op.id.as_str(), op.source.as_ref(), Some(&op.vectors))
+        }))?;
         self.commit_prepared(prepared, request_id, dry_run, None)
     }
 
@@ -2738,11 +2753,147 @@ impl LocalShard {
                 "choose a new index and verify the input",
             ));
         }
-        let mut prepared = Vec::with_capacity(documents.len());
-        for (id, source) in documents {
-            prepared.push((BulkAction::Index, id.as_str(), Some(source), self.prepare_doc(source)?));
-        }
+        let prepared = self.prepare_writes(documents.iter().map(|(id, source)| {
+            (BulkAction::Index, id.as_str(), Some(source), None)
+        }))?;
         self.commit_prepared(prepared, None, false, Some(documents))
+    }
+
+    fn prepare_writes<'a>(
+        &'a self,
+        inputs: impl ExactSizeIterator<Item = WriteInput<'a>>,
+    ) -> Result<Vec<PreparedWrite<'a>>, DslError> {
+        let mut prepared = Vec::with_capacity(inputs.len());
+        let mut embeddings = Vec::new();
+        for (action, id, source, binary) in inputs {
+            let mut vectors = Vec::new();
+            if matches!(action, BulkAction::Index | BulkAction::Create) {
+                let source = source.ok_or_else(|| {
+                    DslError::invalid("missing document source", "provide a JSON object")
+                })?;
+                vectors = self.prepare_doc(source, binary, prepared.len(), &mut embeddings)?;
+                if let Some(binary) = binary {
+                    self.overlay_binary_vectors(binary, &mut vectors)?;
+                }
+            }
+            prepared.push((action, id, source, vectors));
+        }
+
+        let limit = self
+            .schema
+            .settings
+            .auto_embed_batch_size
+            .map_or(1, |n| usize::from(n.get()));
+        if limit == 1 {
+            for job in &embeddings {
+                self.embed_write_group(std::slice::from_ref(job), &mut prepared)?;
+            }
+        } else {
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
+            for job in embeddings {
+                groups
+                    .entry((job.model, job.dimensions))
+                    .or_default()
+                    .push(job);
+            }
+            for jobs in groups.values() {
+                for batch in jobs.chunks(limit) {
+                    self.embed_write_group(batch, &mut prepared)?;
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    fn embed_write_group(
+        &self,
+        jobs: &[AutoEmbedding<'_>],
+        prepared: &mut [PreparedWrite<'_>],
+    ) -> Result<(), DslError> {
+        let AutoEmbedding {
+            field,
+            model,
+            dimensions,
+            ..
+        } = jobs[0];
+        let embedder = self.models.get_embedder(model).ok_or_else(|| DslError::SpaceMismatch {
+            reason: format!("auto-embed for '{field}' requires registered embedder '{model}'"),
+            hint: format!("register embedder '{model}' in settings.embedders or supply '{field}' explicitly"),
+        })?;
+        if embedder.dimensions() != dimensions {
+            return Err(DslError::SpaceMismatch {
+                reason: format!(
+                    "embedder '{model}' produces {} dims, field '{field}' expects {dimensions}",
+                    embedder.dimensions()
+                ),
+                hint: "match embedder dimensions with field mapping".into(),
+            });
+        }
+        let texts: Vec<_> = jobs.iter().map(|job| job.text).collect();
+        let vectors = embedder.embed(&texts, None)?;
+        if vectors.len() != jobs.len() {
+            return Err(DslError::Storage {
+                reason: format!(
+                    "embedder '{model}' returned {} vectors for {} inputs",
+                    vectors.len(),
+                    jobs.len()
+                ),
+            });
+        }
+        for (job, vector) in jobs.iter().zip(vectors) {
+            if vector.len() != dimensions || vector.iter().any(|value| !value.is_finite()) {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "embedder '{model}' must return {dimensions} finite values for '{}'",
+                        job.field
+                    ),
+                    hint: "check embedder output and field mapping".into(),
+                });
+            }
+            let bytes = vector.into_iter().flat_map(f32::to_le_bytes).collect();
+            prepared[job.slot]
+                .3
+                .push((job.field.to_owned(), Some(model.to_owned()), bytes));
+        }
+        Ok(())
+    }
+
+    fn overlay_binary_vectors(
+        &self,
+        binary: &BTreeMap<String, Vec<u8>>,
+        vectors: &mut Vec<PackedVector>,
+    ) -> Result<(), DslError> {
+        for (field, raw_bytes) in binary {
+            let meta = self.schema.dense_field(field).ok_or_else(|| {
+                DslError::invalid(
+                    format!("binary vector field '{field}' is not mapped as knn_vector"),
+                    "declare the field as type \"knn_vector\" in PUT /{index}",
+                )
+            })?;
+            if raw_bytes.len() != meta.dim * 4 {
+                return Err(DslError::SpaceMismatch {
+                    reason: format!(
+                        "binary vector '{field}' has {} bytes, expected {} ({} float32s)",
+                        raw_bytes.len(),
+                        meta.dim * 4,
+                        meta.dim
+                    ),
+                    hint: format!("pack {} little-endian f32 values", meta.dim),
+                });
+            }
+            for chunk in raw_bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes(chunk.try_into().unwrap());
+                if !v.is_finite() {
+                    return Err(DslError::invalid(
+                        format!("binary vector '{field}' contains non-finite float"),
+                        "ensure all packed f32 values are finite",
+                    ));
+                }
+            }
+            vectors.retain(|(f, _, _)| f != field);
+            vectors.push((field.clone(), meta.model_id.clone(), raw_bytes.clone()));
+        }
+        Ok(())
     }
 
     fn removed_ids(
@@ -2766,7 +2917,7 @@ impl LocalShard {
 
     fn commit_prepared(
         &self,
-        prepared: Vec<(BulkAction, &str, Option<&Value>, Vec<(String, Option<String>, Vec<u8>)>)>,
+        prepared: Vec<PreparedWrite<'_>>,
         request_id: Option<&str>,
         dry_run: bool,
         replacement: Option<&BTreeMap<String, Value>>,
@@ -2810,6 +2961,20 @@ impl LocalShard {
         let mut changed_rowids: Vec<i64> = Vec::new();
         let mut any_error = false;
 
+        // Compute removals under the writer lock so the capture sees the same
+        // document set as the write.
+        let removed = Self::removed_ids(&tx, replacement)?;
+        if self.schema.settings.versioned && !dry_run {
+            let existing_edits = prepared
+                .iter()
+                .filter(|(action, _, _, _)| !matches!(action, BulkAction::Create))
+                .map(|(_, id, _, _)| *id);
+            self.stage_cold_vectors(
+                &tx,
+                existing_edits.chain(removed.iter().map(String::as_str)),
+            )?;
+        }
+
         let capture_bytes = {
             let mut session = if self.schema.settings.versioned && !dry_run {
                 let mut s = Session::new(&tx).map_err(map_sqlite_err)?;
@@ -2820,9 +2985,6 @@ impl LocalShard {
                 None
             };
 
-            // Compute removals under the same writer lock, transaction and undo
-            // session as the upserts. Reuse the ordinary derived-index cleanup.
-            let removed = Self::removed_ids(&tx, replacement)?;
             let deletes = removed.iter().map(|id| (BulkAction::Delete, id.as_str(), None, Vec::new()));
             for (action, doc_id, source, vectors) in prepared.into_iter().chain(deletes) {
                 let existing: Option<(i64, i64)> = tx
@@ -3570,6 +3732,10 @@ fn parse_interval_secs(interval: &str) -> Result<i64, DslError> {
 }
 
 #[cfg(test)]
+#[path = "tiered_tests.rs"]
+mod tiered_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Embedder, Engine};
@@ -3577,6 +3743,120 @@ mod tests {
     use vecsearch_dsl::{OutputFormat, RenderOptions, parse_bulk_ndjson, render_search};
 
     struct ToyEmbedder;
+
+    struct RecordingEmbedder {
+        id: &'static str,
+        calls: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Embedder for RecordingEmbedder {
+        fn model_id(&self) -> &str {
+            self.id
+        }
+
+        fn dimensions(&self) -> usize {
+            2
+        }
+
+        fn embed(&self, texts: &[&str], _: Option<&AtomicBool>) -> Result<Vec<Vec<f32>>, DslError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(texts.iter().map(|s| (*s).to_owned()).collect());
+            Ok(texts
+                .iter()
+                .filter_map(|&text| match text {
+                    "missing" => None,
+                    "invalid" => Some(vec![f32::NAN, 0.0]),
+                    _ => Some(vec![text.parse().unwrap(), 0.0]),
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn bulk_auto_embeddings_group_compatible_inputs_and_preserve_vector_order() {
+        let dir = tempdir().unwrap();
+        let engine = Engine::open(dir.path()).unwrap();
+        let a = Arc::new(RecordingEmbedder {
+            id: "model-a",
+            calls: Mutex::new(Vec::new()),
+        });
+        let b = Arc::new(RecordingEmbedder {
+            id: "model-b",
+            calls: Mutex::new(Vec::new()),
+        });
+        engine.register_embedder("model-a", a.clone());
+        engine.register_embedder("model-b", b.clone());
+        let mapping = CreateIndexRequest::parse_json(r#"{
+            "settings": {"auto_embed_batch_size": 2},
+            "mappings": {"properties": {
+                "title": {"type": "text"},
+                "a": {"type": "knn_vector", "dimension": 2, "space_type": "l2", "source_field": "title", "model_id": "model-a"},
+                "b": {"type": "knn_vector", "dimension": 2, "space_type": "l2", "source_field": "title", "model_id": "model-b"}
+            }}
+        }"#).unwrap();
+        let index = "embedding-batches";
+        engine.create_index(index, &mapping).unwrap();
+        let op = |id: &str, source, vectors| BinaryDocOp {
+            action: BulkAction::Index,
+            id: id.into(),
+            source: Some(source),
+            vectors,
+        };
+        let bytes = [8.0_f32, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let ops = [
+            op("d1", json!({"title":"1"}), BTreeMap::new()),
+            op("d2", json!({"title":"2", "a":[9,0]}), BTreeMap::new()),
+            op(
+                "d3",
+                json!({"title":"3"}),
+                BTreeMap::from([("b".into(), bytes)]),
+            ),
+        ];
+        let result = engine.bulk_binary(index, &ops, None, false).unwrap();
+        assert!(!result.errors);
+        assert_eq!(*a.calls.lock().unwrap(), [vec!["1", "3"]]);
+        assert_eq!(*b.calls.lock().unwrap(), [vec!["1", "2"]]);
+        for (field, point, expected) in [("a", 3, ["d3", "d1", "d2"]), ("b", 2, ["d2", "d1", "d3"])]
+        {
+            let query = SearchRequest::parse_json(
+                &json!({
+                    "size":3, "query":{"knn":{"field":field,"vector":[point,0],"k":3}}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let result = engine.search(index, &query, None).unwrap();
+            assert_eq!(
+                result
+                    .hits
+                    .hits
+                    .iter()
+                    .map(|hit| hit.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(result.hits.hits[0].score, Some(1.0));
+        }
+
+        for (i, bad) in ["missing", "invalid"].into_iter().enumerate() {
+            let ndjson = format!(
+                "{{\"index\":{{\"_id\":\"d1\"}}}}\n{{\"title\":\"5\"}}\n{{\"index\":{{\"_id\":\"failed{i}\"}}}}\n{{\"title\":\"{bad}\"}}\n"
+            );
+            let ops = parse_bulk_ndjson(&ndjson, Some(index)).unwrap();
+            assert!(engine.bulk(index, &ops, None, false).is_err());
+            assert_eq!(
+                engine.get_doc(index, "d1").unwrap()["_source"]["title"],
+                "1"
+            );
+            assert!(engine.get_doc(index, &format!("failed{i}")).is_err());
+        }
+    }
+
     impl Embedder for ToyEmbedder {
         fn model_id(&self) -> &str {
             "toy-v1"

@@ -221,6 +221,17 @@ it scores the stored vectors directly using the existing exact scorer
 and reports `exact_one_shot_reader`. The default CLI and reusable engine
 entry points retain the existing search strategy.
 
+### Bulk auto-embedding
+
+An index can opt into `settings.auto_embed_batch_size` from 1 through 16.
+Each shard groups missing vectors by model ID and dimensions and sends batches
+up to that size. Use this setting with embedders that accept multiple inputs
+and return one vector per input. The default sends one input per call.
+Explicit JSON and binary vectors bypass auto-embedding for that field. The
+shard checks output count, dimensions and finiteness before starting its write
+transaction. HTTP responses with explicit embedding indexes are restored to
+input order.
+
 ### Scoped graph queries
 
 The CLI and MCP use `vecsearch-core/src/graph.rs` for
@@ -353,7 +364,34 @@ exists, `hits.total.relation` is `gte` and the count is a lower bound. The
 probe stays out of the ranked page and aggregates. Scatter/gather preserves
 the lower bound when any contributing shard reports one.
 
+## Tiered storage and undo
+
+Sealing moves vector payloads from SQLite into immutable local segment files.
+For tiered indexes, the optional positive integer setting `seal_batch_docs`
+caps each optimize call at that many hot documents per local shard. Each batch
+publishes one segment and commits its tier assignments in one transaction.
+Repeat optimize while `remaining_hot_docs` is positive. A dry run reports the
+next batch size and the current hot count. Omitting the setting seals all hot
+documents per shard in one call.
+
+For versioned writes, `LocalShard` stages the affected vectors from their
+current segments inside the write transaction before starting SQLite Session
+capture. Undo applies the inverse changeset and rebuilds the hot indexes in
+the same transaction. If a row was sealed after its original write, undo
+stages its current vectors before applying the inverse.
+
+This preserves the exact stored bytes, including vectors supplied separately
+from document JSON. A changeset recorded before this behavior may lack the
+vector bytes for a previously deleted sealed document.
+
 ## Native cold-search counters
+
+The local cold cache charges an estimate of retained decoded memory. The
+estimate includes documents, vector payloads, lookup tables and sparse field
+markers. A segment whose estimate exceeds the budget serves the current read
+without entering the cache or evicting resident segments. The budget covers
+retained cache entries. File reads, decoding, uncached segments and query output
+can use additional memory.
 
 Start the native HTTP server with `VECSEARCH_COLD_SEARCH_COUNTERS=1 vecsearch serve`.
 Read `cold_search_counters` from `GET /_health`. Embedded callers can use
