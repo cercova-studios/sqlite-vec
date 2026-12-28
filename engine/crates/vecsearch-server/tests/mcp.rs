@@ -85,7 +85,7 @@ fn search_help_explains_oneshot_without_opening_data() {
         let output = common::cli(dir.path(), args);
         assert!(output.status.success(), "{output:?}");
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains("--oneshot      Use a fresh reader for one search"));
+        assert!(help.contains("--oneshot      Score vectors exactly"));
         assert!(help.contains("4,097 through 8,192 rows"));
         assert!(help.contains("one-off filtered vector lookup"));
         assert!(help.contains("persistent vecsearch mcp session"));

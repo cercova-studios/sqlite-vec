@@ -62,12 +62,10 @@ Read the search request from stdin when query-json is omitted or set to '-'.
 Options
   --full         Return full code spans.
   --fields a,b   Select fields in the rendered output.
-  --oneshot      Use a fresh reader for one search and close it afterward.
-                 For a single KNN query on a local, non-tiered HNSW index,
-                 score vectors exactly without starting HNSW traversal when
-                 the metadata filter matches 4,097 through 8,192 rows.
-                 Other queries use the usual search strategy. This flag
-                 applies only to the search command.
+  --oneshot      Score vectors exactly, without HNSW traversal, when the
+                 metadata filter matches 4,097 through 8,192 rows.
+                 Applies to a single KNN query on a local, non-tiered HNSW
+                 index. Other queries use the usual search strategy.
   -h, --help     Show this help.
 
 When to use --oneshot
@@ -77,8 +75,11 @@ When to use --oneshot
   its HNSW cache across queries.
 
 Example
-  Find related papers within one category. Put the KNN query and category
-  filter in papers-category.json.
+  Find related papers within one category. Save this request as
+  papers-category.json, with your own field names and a query vector that
+  matches the field's dimension.
+  {{\"knn\":{{\"field\":\"embedding\",\"vector\":[0.1,0.2,0.3],\"k\":10,
+          \"filter\":{{\"term\":{{\"category\":\"cs.IR\"}}}}}}}}
   vecsearch search papers --oneshot < papers-category.json");
 }
 

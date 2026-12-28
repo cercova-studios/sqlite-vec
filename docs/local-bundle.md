@@ -114,8 +114,21 @@ or script. It can save HNSW setup time when the reader serves one query.
 For repeated searches, a persistent `vecsearch mcp` session can reuse its
 HNSW cache across queries. Run `vecsearch search --help` for usage.
 
-To find related papers within one category, put the KNN query and category
-filter in `papers-category.json`.
+To find related papers within one category, save the KNN query and category
+filter as `papers-category.json`. This example assumes a `papers` index with a
+three-dimensional `embedding` field and a `keyword` field named `category`.
+Replace the names and vector to match your index.
+
+```json
+{
+  "knn": {
+    "field": "embedding",
+    "vector": [0.1, 0.2, 0.3],
+    "k": 10,
+    "filter": {"term": {"category": "cs.IR"}}
+  }
+}
+```
 
 ```sh
 "$vec" --data-dir "$data" search papers --oneshot < papers-category.json
