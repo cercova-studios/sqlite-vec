@@ -1,0 +1,29 @@
+experiments/mem09/host.rs
+  s_2fe177488bbc24::t_99178e4699435e 29,36-39
+  s_2fe177488bbc24::t_8bc5d4b72558c9 40-47,61-62
+experiments/mem09/tests/compact.rs
+  s_2fe177488bbc24::t_0e45b17f70d390 92-94
+  s_2fe177488bbc24::t_19322cdb28b618 1-91,95-99
+experiments/mem09/reader.rs
+  s_2fe177488bbc24::t_b296aeb9d09b2d 25,43,57-58,62-70,149-151,163
+  s_2fe177488bbc24::t_ecf48302152eba 44
+  s_2fe177488bbc24::t_99178e4699435e 185-211
+experiments/mem09/select.rs
+  s_2fe177488bbc24::t_9047a58360782e 42-114
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6a3891a9ce77dd48dbe46efb92b23bff57e22b1b",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
