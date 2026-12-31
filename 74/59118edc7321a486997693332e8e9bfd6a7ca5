@@ -1,0 +1,57 @@
+engine/crates/vecsearch-query/src/expression.rs
+  s_ed9479984d4e50::t_5dc257bbc9acc8 1-174
+engine/crates/vecsearch-query/src/lib.rs
+  s_ed9479984d4e50::t_518f385fd76c3d 21-25
+engine/crates/vecsearch-query/src/rrf_tests.rs
+  s_ed9479984d4e50::t_0944ac787ea912 1-62
+experiments/native-symbolic-search/bench.py
+  s_36d853a6fd939a::t_ff23e699440bc5 1-62
+experiments/native-symbolic-search/build.py
+  s_ed9479984d4e50::t_4e4db8e92b5947 1-64
+experiments/native-symbolic-search/freeze.py
+  s_36d853a6fd939a::t_df7d16ac714313 1-11
+experiments/native-symbolic-search/grid.py
+  s_36d853a6fd939a::t_e9776bbd2e2748 1-10
+experiments/native-symbolic-search/helpers.py
+  s_2fe177488bbc24::t_f9cb03925b3776 1-16
+experiments/native-symbolic-search/helpers.rs
+  s_2fe177488bbc24::t_03d427df331729 1-212
+experiments/native-symbolic-search/paths.rs
+  s_36d853a6fd939a::t_9b7cc2d7a4345c 1-65
+experiments/native-symbolic-search/queries.json
+  s_36d853a6fd939a::t_efbfc895804ad2 1-12
+experiments/native-symbolic-search/wasm.mjs
+  s_36d853a6fd939a::t_b677f2b01d741f 1-80
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7459118edc7321a486997693332e8e9bfd6a7ca5",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
