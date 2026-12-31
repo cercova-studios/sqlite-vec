@@ -1,0 +1,23 @@
+experiments/mem09/host.rs
+  s_1837a4965a30bc::t_d3df8fb7e038d6 1-39
+experiments/mem09/host_tests.rs
+  s_1837a4965a30bc::t_0eed64c646f7a7 1-100
+experiments/mem09/memori.rs
+  s_1837a4965a30bc::t_9317ffa330057c 1-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e247389bcffa7a84d6983e50d3f9332168fa89f0",
+  "prompts": {},
+  "sessions": {
+    "s_1837a4965a30bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
