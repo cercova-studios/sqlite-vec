@@ -50,6 +50,7 @@ enum CopyPolicy {
     Disabled,
     Pressure,
     Repeated,
+    Automatic,
 }
 
 impl Adaptive {
@@ -81,6 +82,13 @@ impl Adaptive {
     /// Without that schema, external commits cause a full refresh.
     pub fn open_repeated(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         Self::with_copy(path, CopyPolicy::Repeated)
+    }
+
+    /// Dedicated reader with the same writer and temp schema contract as
+    /// open_repeated. Avoid speculative growth on large streams, and avoid
+    /// rebuilding private copies for rapidly changing scopes.
+    pub fn open_auto(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::with_copy(path, CopyPolicy::Automatic)
     }
 
     fn with_copy(path: impl AsRef<Path>, copy: CopyPolicy) -> rusqlite::Result<Self> {
@@ -206,7 +214,26 @@ impl Adaptive {
     }
 
     pub(super) fn repeated(&self) -> bool {
-        self.copy == CopyPolicy::Repeated
+        matches!(self.copy, CopyPolicy::Repeated | CopyPolicy::Automatic)
+    }
+
+    pub(super) fn stream(&self, bytes: usize, cap: Option<usize>) -> bool {
+        self.copy == CopyPolicy::Automatic
+            && cap.is_some_and(|n| n.saturating_mul(bytes) >= 2 * 1024 * 1024)
+    }
+
+    fn copy_now(&self, entity: i64, limit: usize) -> bool {
+        match self.copy {
+            CopyPolicy::Repeated => true,
+            CopyPolicy::Automatic => match self.scope {
+                None => true,
+                Some(key) => {
+                    key == (entity, limit)
+                        && (self.cached_version.is_some() || self.under_pressure())
+                }
+            },
+            _ => false,
+        }
     }
 
     fn under_pressure(&self) -> bool {
@@ -221,9 +248,9 @@ impl Adaptive {
         cap: Option<usize>,
     ) -> rusqlite::Result<Option<usize>> {
         if self.copy != CopyPolicy::Disabled && self.db.is_autocommit() {
-            if self.copy == CopyPolicy::Repeated
-                && query.len() <= 256
+            if query.len() <= 256
                 && let Some(limit) = cap.filter(|n| (128..=512).contains(n))
+                && self.copy_now(entity, limit)
             {
                 self.resize(SMALL)?;
                 self.phase = Phase::Cold;

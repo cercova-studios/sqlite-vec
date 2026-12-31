@@ -94,8 +94,43 @@ fn compact_copy_follows_commits_and_respects_snapshots() -> Result<(), Error> {
     assert_eq!(check(&mut reader, 1, &q, 513, "blob")?, 513);
     drop(reader);
     check_refresh(&path, &writer, &q)?;
+    check_auto(&path, &writer, &q)?;
     drop(writer);
     fs::remove_file(path)?;
+    Ok(())
+}
+
+fn check_auto(path: &std::path::Path, writer: &Connection, q: &[u8]) -> Result<(), Error> {
+    let mut reader = Adaptive::open_auto(path)?;
+    unsafe {
+        let db = reader.connection();
+        let _guard = rusqlite::LoadExtensionGuard::new(db)?;
+        db.load_extension(
+            std::env::var_os("VEC_EXTENSION").unwrap(),
+            Some("sqlite3_vec_init"),
+        )?;
+    }
+    // Restore the trusted log on this disposable fixture.
+    writer
+        .execute_batch("DROP TRIGGER mem09_ai; DROP TRIGGER mem09_ad; DROP TABLE mem09_changes")?;
+    writer.execute_batch(mem09_selector::CHANGE_LOG)?;
+    check(&mut reader, 1, q, 512, "fill")?;
+    check(&mut reader, 1, q, 512, "compact")?;
+    writer.execute_batch("UPDATE memori_entity_fact SET num_times=4 WHERE id BETWEEN 1 AND 128")?;
+    check(&mut reader, 1, q, 512, "patch")?;
+    writer.execute_batch("UPDATE memori_entity_fact SET num_times=5 WHERE id BETWEEN 1 AND 129")?;
+    check(&mut reader, 1, q, 512, "fill")?;
+    for entity in [2, 1, 2, 1] {
+        check(&mut reader, entity, q, 512, "blob")?;
+    }
+    check(&mut reader, 1, q, 512, "fill")?;
+    check(&mut reader, 1, q, 127, "blob")?;
+    // Large requested limits keep the exact SQL cap even though the pager
+    // receives no feedback. The fixture contains only 512 rows.
+    for _ in 0..5 {
+        check(&mut reader, 1, q, 8192, "blob")?;
+        assert_eq!(reader.budget_kib(), 512);
+    }
     Ok(())
 }
 

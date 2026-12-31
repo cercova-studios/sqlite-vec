@@ -57,7 +57,12 @@ impl reader::Adaptive {
         if let Some(limit) = self.compact_limit(entity, query, cap)? {
             return self.small(entity, query, limit, finish);
         }
-        self.run(entity, cap, |db| {
+        let feedback = if self.stream(query.len(), cap) {
+            None
+        } else {
+            cap
+        };
+        self.run(entity, feedback, |db| {
             let tx = db
                 .is_autocommit()
                 .then(|| db.unchecked_transaction())
