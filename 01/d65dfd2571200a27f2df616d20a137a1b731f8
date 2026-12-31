@@ -1,0 +1,30 @@
+ARCHITECTURE.md
+  s_2fe177488bbc24::t_98b27fa69cbaa7 847-857
+sqlite-vec.c
+  s_2fe177488bbc24::t_8503e92490e6e4 7977,7985,8009-8010,8016-8017,8057,8075,8097,8114,8816
+  s_2fe177488bbc24::t_b0be348cc1505b 8015,8018-8021,8764-8815,8817-8829,8928,9013-9020,9059-9063,9105-9111,9332
+tests/wide_cosine.py
+  s_2fe177488bbc24::t_8503e92490e6e4 146-151
+  s_2fe177488bbc24::t_efc9054df0f5e8 152-163
+  s_2fe177488bbc24::t_37481bc7841255 164-179
+  s_2fe177488bbc24::t_b0be348cc1505b 4
+  s_2fe177488bbc24::t_d7ee3376917332 117-145
+bindings/rust/sqlite-vec.c
+  s_2fe177488bbc24::t_f1bf0354a6d296 15030,15038,15062-15063,15068-15074,15110,15128,15150,15167,16003-16068,16167,16252-16259,16298-16302,16344-16350,16571
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "01d65dfd2571200a27f2df616d20a137a1b731f8",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
