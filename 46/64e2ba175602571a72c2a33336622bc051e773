@@ -1,0 +1,19 @@
+README.md
+  s_1837a4965a30bc::t_64bea973a2a56f 27-89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4664e2ba175602571a72c2a33336622bc051e773",
+  "prompts": {},
+  "sessions": {
+    "s_1837a4965a30bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
