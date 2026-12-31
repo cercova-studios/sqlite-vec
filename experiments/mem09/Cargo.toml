@@ -1,0 +1,15 @@
+[package]
+name = "mem09-selector"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "select.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["load_extension"] }
