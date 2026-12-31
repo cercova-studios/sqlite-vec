@@ -1,4 +1,5 @@
 """Run explicitly against a SQLITE_VEC_ENABLE_WIDE_COSINE=1 build."""
+import json
 import math
 import random
 import sqlite3
@@ -9,6 +10,73 @@ import pytest
 
 def f32(values):
     return struct.pack(f"{len(values)}f", *values)
+
+
+def test_canonical_topk(db):
+    db.execute("create table facts(id integer primary key, tenant, x blob)")
+    db.executemany("insert into facts values (?,?,?)", [
+        (1,1,f32([0,1])), (9,1,f32([1e-9,1])), (3,2,f32([1,0])),
+        (2**63-1,1,f32([0,1])), (-2**63,1,f32([0,1])), (0,1,f32([0,0]))])
+    sql = "select vec_cosine_topk(id,x,?,?) from facts where tenant=?"
+    def read(k, tenant=1):
+        return json.loads(db.execute(sql, (f32([1,0]), k, tenant)).fetchone()[0])
+    assert read(1)[0][0] == 9
+    assert [i for i,s in read(2)] == [9,-2**63]
+    assert read(4096) == [[9,pytest.approx(1e-9,abs=1e-16)],[-2**63,0],
+                          [1,0],[2**63-1,0],[0,None]]
+    assert read(1,3) == []
+    db.execute("savepoint edits")
+    db.execute("update facts set x=? where id=1", (f32([1,0]),))
+    assert read(1) == [[1,1]]
+    db.execute("rollback to edits")
+    assert read(1)[0][0] == 9
+    db.execute("release edits")
+
+
+def test_canonical_groups(db):
+    db.execute("create table candidates(id integer primary key, g, x blob, q blob)")
+    rng = random.Random(1798)
+    for group, dims in enumerate((1, 384, 8192)):
+        axis = [1.0] + [0.0] * (dims - 1)
+        query = f32(axis)
+        for j in range(9):
+            row = [rng.uniform(-1, 1) for _ in range(dims)]
+            if j == 8:
+                row = axis
+            db.execute("insert into candidates values (?,?,?,?)",
+                       (10*group+j, group, f32(row), query))
+    groups = db.execute("select g,vec_cosine_topk(id,x,q,g+1) "
+                        "from candidates group by g order by g").fetchall()
+    assert len(groups) == 3
+    for group, encoded in groups:
+        scores = {}
+        for i, x in db.execute("select id,x from candidates where g=?", (group,)):
+            values = struct.unpack(f"{len(x)//4}f", x)
+            scores[i] = values[0] / math.hypot(*values)
+        hits = json.loads(encoded)
+        expected = sorted(scores, key=lambda i: (-scores[i], i))[:group+1]
+        assert [i for i,_ in hits] == expected
+        for i, score in hits:
+            assert score == pytest.approx(scores[i], rel=0, abs=1e-13)
+
+
+def test_canonical_contract(db):
+    call = "select vec_cosine_topk(?,?,?,?)"
+    x = f32([1,0])
+    for args in [(None,x,x,1), ("1",x,x,1), (1,None,x,1), (1,x,b"",1),
+                 (1,x,x,0), (1,x,x,4097), (1,x,x,1.0), (1,x,f32([1]),1),
+                 (1,b"bad",b"bad",1), (1,bytes(32772),bytes(32772),1)]:
+        with pytest.raises(sqlite3.DatabaseError, match="vec_cosine_topk"):
+            db.execute(call, args).fetchone()
+    for query,k in [(x,2),(f32([0,1]),1)]:
+        with pytest.raises(sqlite3.DatabaseError, match="vec_cosine_topk"):
+            db.execute("with e(i,q,k) as (values(1,?,1),(2,?,?)) "
+                       "select vec_cosine_topk(i,?,q,k) from e", (x,query,k,x)).fetchone()
+    with pytest.raises(sqlite3.DatabaseError, match="vec_cosine_topk"):
+        db.execute("select vec_cosine_topk(1,vec_int8(zeroblob(4)),zeroblob(4),1)")
+    db.execute("create view indirect as select vec_cosine_topk(1,zeroblob(4),zeroblob(4),1)")
+    with pytest.raises(sqlite3.DatabaseError, match="unsafe use"):
+        db.execute("select * from indirect")
 
 
 def test_precision_before_cutoff(db):

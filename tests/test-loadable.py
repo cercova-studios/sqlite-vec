@@ -136,6 +136,18 @@ if EXPECT_REDUCE:
 EXPECT_STRICT = os.environ.get("SQLITE_VEC_TEST_STRICT") == "1"
 if EXPECT_STRICT:
     FUNCTIONS = sorted([*FUNCTIONS, "vec_strict_knn"])
+EXPECT_WIDE_COSINE = os.environ.get("SQLITE_VEC_TEST_WIDE_COSINE") == "1"
+if EXPECT_WIDE_COSINE:
+    FUNCTIONS = sorted([*FUNCTIONS, "vec_cosine_topk"])
+
+
+def test_vec_cosine_topk():
+    sql = "select vec_cosine_topk(7,vec_f32('[3]'),vec_f32('[1]'),1)"
+    if EXPECT_WIDE_COSINE:
+        assert json.loads(_one(sql)) == [[7, 1.0]]
+    else:
+        with pytest.raises(sqlite3.OperationalError, match="no such function"):
+            _one(sql)
 
 
 def test_vec_strict_knn():

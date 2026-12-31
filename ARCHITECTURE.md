@@ -861,6 +861,37 @@ requests, external storage, approximate indexes, scalar functions or
 `vec_knn_batch`. Run `python -m pytest tests/wide_cosine.py` against the
 enabled extension in `dist`.
 
+### Cosine top-k over ordinary tables
+
+The same wide cosine build exposes the direct-only aggregate
+`vec_cosine_topk(id, embedding, query, k)`. It reads canonical BLOBs
+without a vector index. For example, rank the 512 most recent facts
+for one entity and return up to 50 matches.
+
+```sql
+SELECT vec_cosine_topk(id, embedding, :query, 50)
+FROM facts
+WHERE id IN (
+  SELECT id FROM facts WHERE entity_id = :entity
+  ORDER BY updated_at DESC, id DESC LIMIT 512
+);
+```
+
+Use a globally unique signed integer primary key and supply each eligible
+row once. The caller controls eligibility and duplicates. Supply equal-width
+float32 BLOBs with 1–8192 components and an integer k from 1 to 4096.
+Incompatible visible subtypes raise an error. Stored bytes lose their tags,
+so validate the encoding before storage. Keep query bytes and k constant
+within a group. SQLite skips argument checks for empty groups.
+
+The result is JSON text containing `[id, similarity]` pairs in descending
+float64 similarity order with ascending ID for ties. Zero norms and
+nonfinite scores sort last with a JSON null score. Empty input gives
+`[]`. Use a decoder that preserves signed 64-bit IDs. Each group keeps
+one query and at most k hits, plus output and SQLite execution overhead.
+Set `SQLITE_VEC_TEST_WIDE_COSINE=1` for the loadable function inventory
+when testing an enabled build.
+
 ### Adaptive exact flat retrieval
 
 Build on macOS arm64 with SQLite 3.38 or later using

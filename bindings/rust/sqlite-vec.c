@@ -21848,6 +21848,80 @@ static int batch_register(sqlite3 *db, char **pzErrMsg) {
 // End inlined: sqlite-vec-batch.c
 //////////////////////////////////////////////////////////////////////////////
 
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+// SQLite owns one allocation per group. Query bytes follow the bounded heap.
+typedef struct {
+  i64 used;
+  int k, bytes;
+  Vec0CosineHit hits[];
+} CosineTopK;
+
+static int cosine_blob_width(sqlite3_value *v) {
+  unsigned tag = sqlite3_value_subtype(v);
+  if (sqlite3_value_type(v) != SQLITE_BLOB ||
+      (tag && tag != SQLITE_VEC_ELEMENT_TYPE_FLOAT32)) return 0;
+  int n = sqlite3_value_bytes(v);
+  return n > 0 && n % sizeof(f32) == 0 &&
+         n <= SQLITE_VEC_VEC0_MAX_DIMENSIONS * (int)sizeof(f32) ? n : 0;
+}
+
+static void cosine_topk_step(sqlite3_context *ctx, int argc, sqlite3_value **v) {
+  (void)argc;
+  int bytes = cosine_blob_width(v[1]);
+  i64 k = sqlite3_value_int64(v[3]);
+  if (sqlite3_value_type(v[0]) != SQLITE_INTEGER ||
+      sqlite3_value_type(v[3]) != SQLITE_INTEGER || k < 1 ||
+      k > SQLITE_VEC_VEC0_K_MAX || !bytes || cosine_blob_width(v[2]) != bytes) {
+    sqlite3_result_error(ctx, "Invalid vec_cosine_topk inputs", -1);
+    return;
+  }
+  const u8 *row = sqlite3_value_blob(v[1]), *query = sqlite3_value_blob(v[2]);
+  CosineTopK *s = sqlite3_aggregate_context(ctx,
+      (int)(sizeof(*s) + k * sizeof(Vec0CosineHit) + bytes));
+  if (!row || !query || !s) {
+    sqlite3_result_error_nomem(ctx);
+    return;
+  }
+  if (!s->k) {
+    s->k = (int)k;
+    s->bytes = bytes;
+    memcpy(s->hits + s->k, query, bytes);
+  } else if (s->k != k || s->bytes != bytes ||
+             memcmp(s->hits + s->k, query, bytes) != 0) {
+    sqlite3_result_error(ctx, "vec_cosine_topk requires a constant query and k", -1);
+    return;
+  }
+  double score = vec0_wide_cosine(row, query, bytes / sizeof(f32));
+  Vec0CosineHit hit = {isfinite(score) ? score : -INFINITY, sqlite3_value_int64(v[0])};
+  vec0_cosine_offer(s->hits, &s->used, k, hit);
+}
+
+static void cosine_topk_final(sqlite3_context *ctx) {
+  CosineTopK *s = sqlite3_aggregate_context(ctx, 0);
+  if (!s || !s->used) {
+    sqlite3_result_text(ctx, "[]", 2, SQLITE_STATIC);
+    return;
+  }
+  qsort(s->hits, s->used, sizeof(*s->hits), vec0_cosine_order);
+  sqlite3_str *out = sqlite3_str_new(sqlite3_context_db_handle(ctx));
+  for (i64 i = 0; i < s->used; i++) {
+    Vec0CosineHit h = s->hits[i];
+    sqlite3_str_appendf(out, "%c[%lld,", i ? ',' : '[', h.id);
+    if (isfinite(h.score)) sqlite3_str_appendf(out, "%!.17g]", h.score);
+    else sqlite3_str_appendall(out, "null]");
+  }
+  sqlite3_str_appendchar(out, 1, ']');
+  int rc = sqlite3_str_errcode(out);
+  char *json = sqlite3_str_finish(out);
+  if (rc != SQLITE_OK || !json) {
+    sqlite3_free(json);
+    sqlite3_result_error_code(ctx, rc == SQLITE_OK ? SQLITE_NOMEM : rc);
+    return;
+  }
+  sqlite3_result_text(ctx, json, -1, sqlite3_free);
+}
+#endif
+
 #if defined(SQLITE_VEC_ENABLE_STRICT) && SQLITE_VEC_ENABLE_STRICT
 
 //////////////////////////////////////////////////////////////////////////////
@@ -22099,6 +22173,13 @@ SQLITE_VEC_API int sqlite3_vec_init(sqlite3 *db, char **pzErrMsg,
   int rc = SQLITE_OK;
 
 #define DEFAULT_FLAGS (SQLITE_UTF8 | SQLITE_INNOCUOUS | SQLITE_DETERMINISTIC)
+
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  rc = sqlite3_create_function_v2(db, "vec_cosine_topk", 4,
+      SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_SUBTYPE, NULL, NULL,
+      cosine_topk_step, cosine_topk_final, NULL);
+  if (rc != SQLITE_OK) return rc;
+#endif
 
 #if defined(SQLITE_VEC_ENABLE_STRICT) && SQLITE_VEC_ENABLE_STRICT
   rc = sqlite3_create_function_v2(db, "vec_strict_knn", 4,
