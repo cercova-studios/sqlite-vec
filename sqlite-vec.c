@@ -10363,6 +10363,10 @@ static int vec0Column_fullscan(vec0_vtab *pVtab, vec0_cursor *pCur,
     sqlite3_result_null(context);
   }
   else if(vec0_column_idx_is_partition(pVtab, i)) {
+    // Leave untouched keys unset so xUpdate can distinguish them from SET.
+    if (sqlite3_vtab_nochange(context)) {
+      return SQLITE_OK;
+    }
     int partition_idx = vec0_column_idx_to_partition_idx(pVtab, i);
     sqlite3_value * v;
     int rc = vec0_get_partition_value_for_rowid(pVtab, rowid, partition_idx, &v);
