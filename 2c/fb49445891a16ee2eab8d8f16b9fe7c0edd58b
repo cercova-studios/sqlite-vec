@@ -1,0 +1,19 @@
+tests/test-unit.c
+  s_2fe177488bbc24::t_7e2474e4a0d082 2256,2260,2265,2268,2273-2287
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2cfb49445891a16ee2eab8d8f16b9fe7c0edd58b",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
