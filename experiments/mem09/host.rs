@@ -26,12 +26,22 @@ pub fn search_five(
         None
     };
     let (_, hits) = select::top50(db, entity, embedding, cap)?;
-    let facts = memori::candidates(db, entity, &hits)?;
-    let mut winners = memori::rank(facts, 5, text);
-    memori::hydrate(db, entity, &mut winners)?;
+    let winners = rank_five(db, entity, &hits, text)?;
     if let Some(tx) = snapshot {
         tx.commit()?;
     }
+    Ok(winners)
+}
+
+fn rank_five(
+    db: &Connection,
+    entity: i64,
+    hits: &select::Hits,
+    text: &str,
+) -> Result<Vec<FactSearchResult>, Box<dyn std::error::Error>> {
+    let facts = memori::candidates(db, entity, hits)?;
+    let mut winners = memori::rank(facts, 5, text);
+    memori::hydrate(db, entity, &mut winners)?;
     Ok(winners)
 }
 
@@ -48,8 +58,8 @@ impl reader::Adaptive {
         cap: Option<usize>,
         text: &str,
     ) -> Result<Vec<FactSearchResult>, Box<dyn std::error::Error>> {
-        self.run(entity, cap, |db| {
-            search_five(db, entity, embedding, cap, text)
+        self.with_top50(entity, embedding, cap, |db, _, hits| {
+            rank_five(db, entity, &hits, text)
         })
     }
 }

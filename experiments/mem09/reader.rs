@@ -22,7 +22,7 @@ const MAX_KIB: i32 = 4096;
 enum Phase {
     #[default]
     Cold,
-    Warm,
+    Warm(u32),
     Filling(u32),
     Checking(u32),
     Steady {
@@ -40,6 +40,8 @@ pub struct Adaptive {
     scope: Option<(i64, usize)>,
     phase: Phase,
     kib: i32,
+    compact: bool,
+    pub(super) cached_version: Option<(i64, usize, i64)>,
 }
 
 impl Adaptive {
@@ -52,7 +54,18 @@ impl Adaptive {
             scope: None,
             phase: Phase::Cold,
             kib: SMALL,
+            compact: false,
+            cached_version: None,
         })
+    }
+
+    /// Reserve temp.mem09_vectors on this dedicated connection. Use only
+    /// with canonical main tables and do not modify the private temp schema.
+    pub fn open_compact(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let mut reader = Self::open(path)?;
+        reader.db.execute_batch("PRAGMA temp_store=MEMORY")?;
+        reader.compact = true;
+        Ok(reader)
     }
 
     pub fn connection(&self) -> &Connection {
@@ -133,9 +146,9 @@ impl Adaptive {
 
     fn observe(&mut self, misses: u32) -> rusqlite::Result<()> {
         self.phase = match self.phase {
-            Phase::Cold => Phase::Warm,
-            Phase::Warm if misses < 32 => Phase::Warm,
-            Phase::Warm => {
+            Phase::Cold => Phase::Warm(misses),
+            Phase::Warm(_) if misses < 32 => Phase::Warm(misses),
+            Phase::Warm(_) => {
                 self.resize(self.trial_kib(misses))?;
                 Phase::Filling(misses)
             }
@@ -147,7 +160,7 @@ impl Adaptive {
                 self.resize(SMALL)?;
                 Phase::Cooldown(64)
             }
-            Phase::Cooldown(0) => Phase::Warm,
+            Phase::Cooldown(0) => Phase::Warm(0),
             Phase::Cooldown(n) => Phase::Cooldown(n - 1),
             Phase::Steady {
                 misses: expected,
@@ -168,5 +181,32 @@ impl Adaptive {
             }
         };
         Ok(())
+    }
+    fn under_pressure(&self) -> bool {
+        matches!(self.phase, Phase::Warm(m)
+            if u64::from(m) * u64::from(self.page_bytes) >= SMALL as u64 * 1024)
+    }
+
+    pub(super) fn compact_limit(
+        &mut self,
+        entity: i64,
+        query: &[u8],
+        cap: Option<usize>,
+    ) -> rusqlite::Result<Option<usize>> {
+        if self.compact && self.db.is_autocommit() {
+            // Bound the copy to 128 KiB of vector payload. Only promote
+            // on a repeat after at least one small cache worth of misses.
+            if let Some(limit) = cap.filter(|&n| n <= 512 && query.len() <= 256)
+                && Some((entity, limit)) == self.scope
+                && (self.cached_version.is_some() || self.under_pressure())
+            {
+                return Ok(Some(limit));
+            }
+            if self.cached_version.is_some() {
+                self.db.execute_batch("DROP TABLE temp.mem09_vectors")?;
+                self.cached_version = None;
+            }
+        }
+        Ok(None)
     }
 }
