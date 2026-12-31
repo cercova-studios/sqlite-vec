@@ -1,0 +1,29 @@
+tests/wide_cosine.py
+  s_2fe177488bbc24::t_07e9f3b6fdd2d0 96-115
+  s_2fe177488bbc24::t_29d534b297e521 63-95
+sqlite-vec-rescore.c
+  s_2fe177488bbc24::t_6237e9a9016b7f 377
+ARCHITECTURE.md
+  s_2fe177488bbc24::t_d32f435f337fdf 845-850
+sqlite-vec.c
+  s_2fe177488bbc24::t_6237e9a9016b7f 8005-8019,8034-8036,8105,10106-10110
+  s_2fe177488bbc24::t_d32f435f337fdf 8029-8030
+bindings/rust/sqlite-vec.c
+  s_2fe177488bbc24::t_00a9d34c802ca2 15058-15072,15082-15083,15087-15089,15158,16884,18051-18055
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "6dc6bf69dcc498611e57033764d3530a6e2fff8a",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
