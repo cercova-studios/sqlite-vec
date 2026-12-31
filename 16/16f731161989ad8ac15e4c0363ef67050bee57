@@ -1,0 +1,49 @@
+ARCHITECTURE.md
+  s_36d853a6fd939a::t_065fb103378ba8 609-625
+engine/crates/vecsearch-core/src/graph/application.rs
+  s_36d853a6fd939a::t_0c6ddad439c2cd 4,71,83-95,102,178-181,244-256,259-261,267,271,273-274,300-303,310,318,320-332
+engine/crates/vecsearch-core/src/graph/application/index.rs
+  s_1837a4965a30bc::t_ad0b04b083db82 1-201
+engine/crates/vecsearch-core/src/graph/application/indexes.sql
+  s_1837a4965a30bc::t_1077d34870074f 1-46
+engine/crates/vecsearch-core/src/graph/application/parse.rs
+  s_ed9479984d4e50::t_02e3f8f7d81267 10-12,23-36,264-296,307-308,311-312,321-339
+engine/crates/vecsearch-core/src/graph/application/store.rs
+  s_1837a4965a30bc::t_d4cc0f3f7aa7ae 28,113,215
+engine/crates/vecsearch-core/tests/graph_procedures.rs
+  s_36d853a6fd939a::t_c7e58308075749 1-305
+engine/crates/vecsearch-core/tests/graph_scoped_oracle.rs
+  s_36d853a6fd939a::t_cca39655a3943a 1-265
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1616f731161989ad8ac15e4c0363ef67050bee57",
+  "prompts": {},
+  "sessions": {
+    "s_1837a4965a30bc": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_36d853a6fd939a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    },
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
