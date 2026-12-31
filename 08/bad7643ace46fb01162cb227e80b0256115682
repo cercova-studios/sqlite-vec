@@ -1,0 +1,39 @@
+ARCHITECTURE.md
+  s_2fe177488bbc24::t_0540626dae8d66 214-223,825-833
+README.md
+  s_2fe177488bbc24::t_a90042e2b0afd2 27-89
+bindings/rust/sqlite-vec.c
+  s_2fe177488bbc24::t_5168dd670d626c 18326-18328,18330-18336
+docs/local-bundle.md
+  s_2fe177488bbc24::t_7ab922433e47ed 112-143
+engine/crates/vecsearch-core/src/engine.rs
+  s_2fe177488bbc24::t_447826e42b1cf0 292-301
+engine/crates/vecsearch-core/src/router.rs
+  s_2fe177488bbc24::t_65b2f0cc86a225 745-751
+engine/crates/vecsearch-core/src/shard.rs
+  s_2fe177488bbc24::t_7f286d458ce1de 85,91-106,2010,2032-2033,2039,2105-2118,2207,2236,2710,2719,3230-3233,3239,3255-3258,3292
+engine/crates/vecsearch-server/src/main.rs
+  s_2fe177488bbc24::t_eb97ab472c60e2 17,39-40,54-85,313,318-323,326,330,334-337,339,355,369-373,746-749
+engine/crates/vecsearch-server/tests/mcp.rs
+  s_2fe177488bbc24::t_6fb45a71394fee 7-8,81-175,231
+sqlite-vec.c
+  s_2fe177488bbc24::t_ac732923cc04ba 10381-10383,10385-10391
+tests/test-rowid-range.py
+  s_2fe177488bbc24::t_aa3a93c5c62702 64-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "08bad7643ace46fb01162cb227e80b0256115682",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
