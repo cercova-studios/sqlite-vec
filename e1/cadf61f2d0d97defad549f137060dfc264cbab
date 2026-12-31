@@ -1,0 +1,32 @@
+experiments/mem09/reader.rs
+  s_2fe177488bbc24::t_bb164b5382686f 44,49-53,74,78-79,81,83-86,89,207-210,224-227,229-230,236
+  s_2fe177488bbc24::t_6d936c1220e5ba 80
+  s_2fe177488bbc24::t_7f217ca0333959 43,48,54,65-66,75-77,82,223,228,231-232,245
+  s_2fe177488bbc24::t_87779946ade196 211
+experiments/mem09/select.rs
+  s_2fe177488bbc24::t_87779946ade196 8-10,89-93
+  s_2fe177488bbc24::t_08af82b6ee58a3 95-99,103,106
+experiments/mem09/tests/compact.rs
+  s_2fe177488bbc24::t_efc60c1e467de4 96,101-141
+  s_2fe177488bbc24::t_2b3dece823dd04 142-166
+experiments/mem09/refresh.rs
+  s_2fe177488bbc24::t_6d936c1220e5ba 1-103
+experiments/mem09/changes.sql
+  s_2fe177488bbc24::t_82fc6c44d71422 1-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e1cadf61f2d0d97defad549f137060dfc264cbab",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
