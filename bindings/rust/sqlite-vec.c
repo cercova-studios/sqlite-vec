@@ -14726,6 +14726,34 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
   return SQLITE_OK;
 }
 
+// Push at most one bound per side. SQLite rechecks the original predicates,
+// including strict inequalities and any additional bounds.
+static void vec0_plan_rowid_range(sqlite3_index_info *info, sqlite3_str *plan) {
+  int lo = -1, hi = -1;
+  for (int i = 0; i < info->nConstraint; i++) {
+    const struct sqlite3_index_constraint *c = &info->aConstraint[i];
+    if (!c->usable || c->iColumn != VEC0_COLUMN_ID) continue;
+    if (c->op == SQLITE_INDEX_CONSTRAINT_GT || c->op == SQLITE_INDEX_CONSTRAINT_GE)
+      lo = i;
+    if (c->op == SQLITE_INDEX_CONSTRAINT_LT || c->op == SQLITE_INDEX_CONSTRAINT_LE)
+      hi = i;
+  }
+  if (lo < 0 && hi < 0) return;
+  int count = 0;
+  if (lo >= 0) {
+    info->aConstraintUsage[lo].argvIndex = ++count;
+    sqlite3_str_appendall(plan, ">___");
+  }
+  if (hi >= 0) {
+    info->aConstraintUsage[hi].argvIndex = ++count;
+    sqlite3_str_appendall(plan, "<___");
+  }
+  // Estimate a quarter of the remaining rows per usable bound.
+  int divisor = count == 2 ? 16 : 4;
+  info->estimatedCost /= divisor;
+  info->estimatedRows /= divisor;
+}
+
 static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
   vec0_vtab *p = (vec0_vtab *)pVTab;
 #ifdef SQLITE_VEC_DEBUG
@@ -14762,6 +14790,7 @@ static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
     sqlite3_str_appendchar(idxStr, 1, VEC0_QUERY_PLAN_FULLSCAN);
     pIdxInfo->estimatedCost = 3000000.0;
     pIdxInfo->estimatedRows = 100000;
+    if (!p->pkIsText) vec0_plan_rowid_range(pIdxInfo, idxStr);
   }
 
   pIdxInfo->idxStr = sqlite3_str_finish(idxStr);
@@ -15943,6 +15972,86 @@ static int exact_finish(ExactHit *heap, i64 used, i64 *ids, f32 *distances) {
 
 #endif
 
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+static int vec0_wide_cosine_plan(const struct VectorColumnDefinition *column,
+                                 const char *idxStr, int argc) {
+  if (column->element_type != SQLITE_VEC_ELEMENT_TYPE_FLOAT32 ||
+      column->distance_metric != VEC0_DISTANCE_METRIC_COSINE) return 0;
+  // MMR diversity selection depends on the original candidate tie order.
+  for (int i = 0; i < argc; i++) {
+    if (idxStr[1 + 4 * i] == VEC0_IDXSTR_KIND_KNN_MMR_LAMBDA) return 0;
+  }
+  return 1;
+}
+
+typedef struct {
+  double score;
+  i64 id;
+} Vec0CosineHit;
+
+static int vec0_cosine_order(const void *left, const void *right) {
+  const Vec0CosineHit *a = left, *b = right;
+  if (a->score != b->score) return a->score > b->score ? -1 : 1;
+  return (a->id > b->id) - (a->id < b->id);
+}
+
+// Keep the worst retained hit at the root. Do not round the key to a
+// distance until after the last chunk: even 1 - score can lose low bits.
+static void vec0_cosine_offer(Vec0CosineHit *heap, i64 *used, i64 k,
+                              Vec0CosineHit hit) {
+  if (*used < k) {
+    i64 i = (*used)++;
+    while (i && vec0_cosine_order(&hit, &heap[(i - 1) / 2]) > 0) {
+      heap[i] = heap[(i - 1) / 2];
+      i = (i - 1) / 2;
+    }
+    heap[i] = hit;
+    return;
+  }
+  if (vec0_cosine_order(&hit, heap) >= 0) return;
+  i64 i = 0;
+  while (2 * i + 1 < k) {
+    i64 child = 2 * i + 1;
+    if (child + 1 < k && vec0_cosine_order(heap + child, heap + child + 1) < 0)
+      child++;
+    if (vec0_cosine_order(&hit, heap + child) >= 0) break;
+    heap[i] = heap[child];
+    i = child;
+  }
+  heap[i] = hit;
+}
+
+static double vec0_wide_cosine(const u8 *a, const u8 *b, size_t dims) {
+  double dot = 0, aa = 0, bb = 0;
+  for (size_t i = 0; i < dims; i++) {
+    float x, y;
+    memcpy(&x, a + i * sizeof(x), sizeof(x));
+    memcpy(&y, b + i * sizeof(y), sizeof(y));
+    dot += (double)x * y;
+    aa += (double)x * x;
+    bb += (double)y * y;
+  }
+  if (aa == 0 || bb == 0) return NAN;
+  return dot / (sqrt(aa) * sqrt(bb));
+}
+
+static void vec0_cosine_scan(Vec0CosineHit *heap, i64 *used, i64 k,
+                             int slots, u8 *valid, const void *ids,
+                             const u8 *vectors, const u8 *query, size_t dims,
+                             const char *plan, int argc, sqlite3_value **argv) {
+  for (int i = 0; i < slots; i++) {
+    if (!bitmap_get(valid, i)) continue;
+    double score = vec0_wide_cosine(vectors + i * dims * sizeof(f32), query, dims);
+    if (plan && !vec0_distance_constraints_satisfied((f32)(1.0 - score), plan,
+                                                     argc, argv)) continue;
+    Vec0CosineHit hit;
+    memcpy(&hit.id, (const u8 *)ids + i * sizeof(hit.id), sizeof(hit.id));
+    hit.score = isfinite(score) ? score : -INFINITY;
+    vec0_cosine_offer(heap, used, k, hit);
+  }
+}
+#endif
+
 int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
                                struct VectorColumnDefinition *vector_column,
                                int vectorColumnIdx, struct Array *arrayRowidsIn,
@@ -15959,6 +16068,14 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
 
   int rc = SQLITE_OK;
   sqlite3_blob *blobVectors = NULL;
+  sqlite3_blob *metadataBlobs[VEC0_MAX_METADATA_COLUMNS] = {0};
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  Vec0CosineHit *cosine = NULL;
+  if (k > 0 && vec0_wide_cosine_plan(vector_column, idxStr, argc)) {
+    cosine = sqlite3_malloc64(k * sizeof(*cosine));
+    if (!cosine) return SQLITE_NOMEM;
+  }
+#endif
 
   void *baseVectors = NULL; // memory: chunk_size * dimensions * element_size
 
@@ -15992,7 +16109,11 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
   }
   memset(topk_distances, 0, k * sizeof(f32));
 
-  if (!vec0_exact_plan(idxStr)) {
+  int use_chunk_sort = !vec0_exact_plan(idxStr);
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  if (cosine) use_chunk_sort = 0;
+#endif
+  if (use_chunk_sort) {
     tmp_topk_rowids = sqlite3_malloc(k * sizeof(i64));
     if (!tmp_topk_rowids) {
       rc = SQLITE_NOMEM;
@@ -16039,9 +16160,6 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     rc = SQLITE_NOMEM;
     goto cleanup;
   }
-
-  sqlite3_blob * metadataBlobs[VEC0_MAX_METADATA_COLUMNS];
-  memset(metadataBlobs, 0, sizeof(sqlite3_blob*) * VEC0_MAX_METADATA_COLUMNS);
 
   bmMetadata = bitmap_new(p->chunk_size);
   if(!bmMetadata) {
@@ -16220,6 +16338,16 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       continue;
     }
 #endif
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+    if (cosine) {
+      vec0_cosine_scan(cosine, &k_used, k, p->chunk_size, b, chunkRowids,
+                       baseVectors, queryVector, vector_column->dimensions,
+                       hasDistanceConstraints ? idxStr : NULL, argc, argv);
+      sqlite3_blob_close(blobVectors);
+      blobVectors = NULL;
+      continue;
+    }
+#endif
     int use_l2_cutoff =
         (vector_column->element_type == SQLITE_VEC_ELEMENT_TYPE_FLOAT32 &&
          vector_column->distance_metric == VEC0_DISTANCE_METRIC_L2 &&
@@ -16310,12 +16438,25 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     }
   }
 #endif
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  if (cosine) {
+    qsort(cosine, k_used, sizeof(*cosine), vec0_cosine_order);
+    for (i64 i = 0; i < k_used; i++) {
+      topk_rowids[i] = cosine[i].id;
+      topk_distances[i] = isfinite(cosine[i].score)
+                            ? (f32)(1.0 - cosine[i].score) : NAN;
+    }
+  }
+#endif
   *out_topk_rowids = topk_rowids;
   *out_topk_distances = topk_distances;
   *out_used = k_used;
   rc = SQLITE_OK;
 
 cleanup:
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  sqlite3_free(cosine);
+#endif
 #if VEC_EXACT_FLAT
   sqlite3_free(strict_heap);
 #endif
@@ -17957,7 +18098,8 @@ cleanup:
   return rc;
 }
 
-int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
+static int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur,
+                              const char *idxStr, int argc, sqlite3_value **argv) {
   int rc;
   char *zSql;
   struct vec0_query_fullscan_data *fullscan_data;
@@ -17968,10 +18110,20 @@ int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
   }
   memset(fullscan_data, 0, sizeof(*fullscan_data));
 
+  // Only integer bounds have the same comparison semantics on the visible
+  // ID and the shadow INTEGER PRIMARY KEY. Never coerce a residual predicate.
+  i64 lo = INT64_MIN, hi = INT64_MAX;
+  for (int i = 0; i < argc; i++) {
+    if (sqlite3_value_type(argv[i]) != SQLITE_INTEGER) continue;
+    if (idxStr[1 + i * 4] == '>') lo = sqlite3_value_int64(argv[i]);
+    if (idxStr[1 + i * 4] == '<') hi = sqlite3_value_int64(argv[i]);
+  }
+  int bounded = lo != INT64_MIN || hi != INT64_MAX;
   zSql = sqlite3_mprintf(" SELECT rowid "
                          " FROM " VEC0_SHADOW_ROWIDS_NAME
-                         " ORDER by chunk_id, chunk_offset ",
-                         p->schemaName, p->tableName);
+                         "%s ORDER by chunk_id, chunk_offset ",
+                         p->schemaName, p->tableName,
+                         bounded ? " WHERE rowid BETWEEN ? AND ?" : "");
   if (!zSql) {
     rc = SQLITE_NOMEM;
     goto error;
@@ -17985,6 +18137,12 @@ int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
     goto error;
   }
 
+  if (bounded) {
+    rc = sqlite3_bind_int64(fullscan_data->rowids_stmt, 1, lo);
+    if (rc != SQLITE_OK) goto error;
+    rc = sqlite3_bind_int64(fullscan_data->rowids_stmt, 2, hi);
+    if (rc != SQLITE_OK) goto error;
+  }
   rc = sqlite3_step(fullscan_data->rowids_stmt);
 
   // DONE when there's no rowids, ROW when there are, both "success"
@@ -18085,7 +18243,7 @@ static int vec0Filter(sqlite3_vtab_cursor *pVtabCursor, int idxNum,
   char query_plan = idxStr[0];
   switch(query_plan) {
     case VEC0_QUERY_PLAN_FULLSCAN:
-      return vec0Filter_fullscan(p, pCur);
+      return vec0Filter_fullscan(p, pCur, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_KNN:
       return vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_POINT:
@@ -18308,6 +18466,10 @@ static int vec0Column_fullscan(vec0_vtab *pVtab, vec0_cursor *pCur,
     sqlite3_result_null(context);
   }
   else if(vec0_column_idx_is_partition(pVtab, i)) {
+    // Leave untouched keys unset so xUpdate can distinguish them from SET.
+    if (sqlite3_vtab_nochange(context)) {
+      return SQLITE_OK;
+    }
     int partition_idx = vec0_column_idx_to_partition_idx(pVtab, i);
     sqlite3_value * v;
     int rc = vec0_get_partition_value_for_rowid(pVtab, rowid, partition_idx, &v);
