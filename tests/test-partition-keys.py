@@ -56,6 +56,42 @@ def test_types(db, snapshot):
     )
 
 
+@pytest.mark.parametrize("predicate", ["rowid = 1", "rowid <= 1", "rowid <= 2", "1"])
+def test_vector_update_preserves_partitions(db, predicate):
+    db.execute(
+        "create virtual table v using vec0(tenant integer partition key, "
+        "region text partition key, embedding float[1])"
+    )
+    db.executemany(
+        "insert into v(rowid, tenant, region, embedding) values (?, ?, ?, ?)",
+        [(1, 10, "west", "[1]"), (2, 20, None, "[2]"), (3, 10, "east", "[3]")],
+    )
+
+    def rows():
+        return [tuple(row) for row in db.execute(
+            "select rowid, tenant, region, vec_distance_l2(embedding, '[0]') "
+            "from v order by rowid"
+        )]
+
+    original = rows()
+    db.execute("savepoint edit")
+    db.execute(f"update v set embedding = '[4]' where {predicate}")
+    changed = {row[0] for row in db.execute(f"select rowid from v where {predicate}")}
+    assert rows() == [
+        (i, tenant, region, 4 if i in changed else distance)
+        for i, tenant, region, distance in original
+    ]
+    assert db.execute(
+        "select distance from v where embedding match '[4]' and tenant = 10 and k = 1"
+    ).fetchone()[0] == 0
+    db.execute("rollback to edit")
+    db.execute("release edit")
+    assert rows() == original
+    with pytest.raises(sqlite3.OperationalError, match="UPDATE on partition key"):
+        db.execute(f"update v set tenant = 30 where {predicate}")
+    assert rows() == original
+
+
 def test_updates(db, snapshot):
     db.execute(
         "create virtual table v using vec0(p text partition key, a float[1], chunk_size=8)"

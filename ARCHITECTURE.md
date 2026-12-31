@@ -812,6 +812,19 @@ is retained. No new cache, rowid mapping or persisted state is introduced.
 savepoints and rollback continue through the existing SQLite transaction path.
 BLOB length checks and read failures retain the whole-chunk error path.
 
+### Rowid range scans
+
+For an integer ID, a non-KNN scan can seek into the rowid shadow table
+using one lower and one upper bound. The scan binds only integer values.
+It includes the endpoints and leaves SQLite to check the original predicates,
+including strict comparisons. It still visits qualifying rows in chunk and
+slot order. Text keys use the existing scan. Point lookup and KNN selection
+take precedence over the range plan.
+
+During a scan-based UPDATE, the partition column reader honors SQLite's
+no-change request. Updating a vector preserves its partition. Assigning
+a partition key explicitly still fails.
+
 ### Dense vector distances
 
 For finite float32 vectors, `vec_distance_l2` subtracts, squares, and sums
@@ -906,9 +919,12 @@ The "header" charcter denotes the type of query plan, as determined by the
 
 | Name                       | Value | Description                                                            |
 | -------------------------- | ----- | ---------------------------------------------------------------------- |
-| `VEC0_QUERY_PLAN_FULLSCAN` | `'1'` | Perform a full-scan on all rows                                        |
+| `VEC0_QUERY_PLAN_FULLSCAN` | `'1'` | Scan rows in storage order with optional rowid bounds |
 | `VEC0_QUERY_PLAN_POINT`    | `'2'` | Perform a single-lookup point query for the provided rowid             |
 | `VEC0_QUERY_PLAN_KNN`      | `'3'` | Perform a KNN-style query on the provided query vector and parameters. |
+
+For plan `1`, `>___` carries the lower rowid bound and `<___` carries the
+upper bound. If both occur, the lower bound comes first.
 
 Each 4-character "block" is associated with a corresponding value in `argv[]`.
 For example, the 1st block at byte offset `1-4` (inclusive) is the 1st block and
