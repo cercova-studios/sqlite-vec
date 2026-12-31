@@ -38,3 +38,18 @@ pub fn search_five(
 #[cfg(test)]
 #[path = "host_tests.rs"]
 mod tests;
+
+impl reader::Adaptive {
+    /// Search with feedback from this reader's own SQLite pager.
+    pub fn search_five(
+        &mut self,
+        entity: i64,
+        embedding: &[u8],
+        cap: Option<usize>,
+        text: &str,
+    ) -> Result<Vec<FactSearchResult>, Box<dyn std::error::Error>> {
+        self.run(entity, cap, |db| {
+            search_five(db, entity, embedding, cap, text)
+        })
+    }
+}
