@@ -14726,6 +14726,34 @@ static int vec0_best_index_build_knn(sqlite3_vtab *pVTab, vec0_vtab *p,
   return SQLITE_OK;
 }
 
+// Push at most one bound per side. SQLite rechecks the original predicates,
+// including strict inequalities and any additional bounds.
+static void vec0_plan_rowid_range(sqlite3_index_info *info, sqlite3_str *plan) {
+  int lo = -1, hi = -1;
+  for (int i = 0; i < info->nConstraint; i++) {
+    const struct sqlite3_index_constraint *c = &info->aConstraint[i];
+    if (!c->usable || c->iColumn != VEC0_COLUMN_ID) continue;
+    if (c->op == SQLITE_INDEX_CONSTRAINT_GT || c->op == SQLITE_INDEX_CONSTRAINT_GE)
+      lo = i;
+    if (c->op == SQLITE_INDEX_CONSTRAINT_LT || c->op == SQLITE_INDEX_CONSTRAINT_LE)
+      hi = i;
+  }
+  if (lo < 0 && hi < 0) return;
+  int count = 0;
+  if (lo >= 0) {
+    info->aConstraintUsage[lo].argvIndex = ++count;
+    sqlite3_str_appendall(plan, ">___");
+  }
+  if (hi >= 0) {
+    info->aConstraintUsage[hi].argvIndex = ++count;
+    sqlite3_str_appendall(plan, "<___");
+  }
+  // Estimate a quarter of the remaining rows per usable bound.
+  int divisor = count == 2 ? 16 : 4;
+  info->estimatedCost /= divisor;
+  info->estimatedRows /= divisor;
+}
+
 static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
   vec0_vtab *p = (vec0_vtab *)pVTab;
 #ifdef SQLITE_VEC_DEBUG
@@ -14762,6 +14790,7 @@ static int vec0BestIndex(sqlite3_vtab *pVTab, sqlite3_index_info *pIdxInfo) {
     sqlite3_str_appendchar(idxStr, 1, VEC0_QUERY_PLAN_FULLSCAN);
     pIdxInfo->estimatedCost = 3000000.0;
     pIdxInfo->estimatedRows = 100000;
+    if (!p->pkIsText) vec0_plan_rowid_range(pIdxInfo, idxStr);
   }
 
   pIdxInfo->idxStr = sqlite3_str_finish(idxStr);
@@ -17957,7 +17986,8 @@ cleanup:
   return rc;
 }
 
-int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
+static int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur,
+                              const char *idxStr, int argc, sqlite3_value **argv) {
   int rc;
   char *zSql;
   struct vec0_query_fullscan_data *fullscan_data;
@@ -17968,10 +17998,20 @@ int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
   }
   memset(fullscan_data, 0, sizeof(*fullscan_data));
 
+  // Only integer bounds have the same comparison semantics on the visible
+  // ID and the shadow INTEGER PRIMARY KEY. Never coerce a residual predicate.
+  i64 lo = INT64_MIN, hi = INT64_MAX;
+  for (int i = 0; i < argc; i++) {
+    if (sqlite3_value_type(argv[i]) != SQLITE_INTEGER) continue;
+    if (idxStr[1 + i * 4] == '>') lo = sqlite3_value_int64(argv[i]);
+    if (idxStr[1 + i * 4] == '<') hi = sqlite3_value_int64(argv[i]);
+  }
+  int bounded = lo != INT64_MIN || hi != INT64_MAX;
   zSql = sqlite3_mprintf(" SELECT rowid "
                          " FROM " VEC0_SHADOW_ROWIDS_NAME
-                         " ORDER by chunk_id, chunk_offset ",
-                         p->schemaName, p->tableName);
+                         "%s ORDER by chunk_id, chunk_offset ",
+                         p->schemaName, p->tableName,
+                         bounded ? " WHERE rowid BETWEEN ? AND ?" : "");
   if (!zSql) {
     rc = SQLITE_NOMEM;
     goto error;
@@ -17985,6 +18025,12 @@ int vec0Filter_fullscan(vec0_vtab *p, vec0_cursor *pCur) {
     goto error;
   }
 
+  if (bounded) {
+    rc = sqlite3_bind_int64(fullscan_data->rowids_stmt, 1, lo);
+    if (rc != SQLITE_OK) goto error;
+    rc = sqlite3_bind_int64(fullscan_data->rowids_stmt, 2, hi);
+    if (rc != SQLITE_OK) goto error;
+  }
   rc = sqlite3_step(fullscan_data->rowids_stmt);
 
   // DONE when there's no rowids, ROW when there are, both "success"
@@ -18026,7 +18072,17 @@ int vec0Filter_point(vec0_cursor *pCur, vec0_vtab *p, int argc,
       goto error;
     }
   } else {
+    // The plan sets omit=1, so SQLite will not recheck. Reject values that no
+    // integer ID can equal: sqlite3_value_int64() would turn NULL into 0.
+    int type = sqlite3_value_numeric_type(argv[0]);
     rowid = sqlite3_value_int64(argv[0]);
+    if (type != SQLITE_INTEGER) {
+      double real = sqlite3_value_double(argv[0]);
+      if (type != SQLITE_FLOAT || real != (double)rowid ||
+          real >= 9223372036854775808.0) {
+        goto eof;
+      }
+    }
   }
 
   for (int i = 0; i < p->numVectorColumns; i++) {
@@ -18085,7 +18141,7 @@ static int vec0Filter(sqlite3_vtab_cursor *pVtabCursor, int idxNum,
   char query_plan = idxStr[0];
   switch(query_plan) {
     case VEC0_QUERY_PLAN_FULLSCAN:
-      return vec0Filter_fullscan(p, pCur);
+      return vec0Filter_fullscan(p, pCur, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_KNN:
       return vec0Filter_knn(pCur, p, idxNum, idxStr, argc, argv);
     case VEC0_QUERY_PLAN_POINT:
