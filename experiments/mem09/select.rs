@@ -3,6 +3,9 @@
 //! a vec0 table synchronized with the canonical facts in the same transaction.
 use rusqlite::{Connection, params};
 
+#[path = "reader.rs"]
+pub mod reader;
+
 // Keep the limited ID stream on the outside of the join. A matching
 // recency index can feed it directly. Otherwise SQLite sorts only keys
 // and IDs before we fetch the selected embeddings by primary key.

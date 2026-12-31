@@ -796,8 +796,9 @@ requires `BINARY` collation and uses the connection's SQL parameter limit.
 The reader keeps whole-chunk reads when more than one-eighth of slots survive,
 or when surviving bytes plus 64 KiB per read run reach the full chunk size.
 This private cost heuristic avoids many small BLOB calls; it is not a SQLite
-page-size assumption or a runtime option. The existing full-chunk scratch buffer
-is retained. No new cache, rowid mapping or persisted state is introduced.
+page-size assumption or a runtime option. The wide cosine scan applies this
+decision per window. Other plans retain the full-chunk scratch buffer.
+No new cache, rowid mapping or persisted state is introduced.
 `xFilter` flushes pending flat writes before either read strategy, so own writes,
 savepoints and rollback continue through the existing SQLite transaction path.
 BLOB length checks and read failures retain the whole-chunk error path.
@@ -841,6 +842,13 @@ hits in a heap across chunks. Equal scores use ascending internal rowid.
 Zero-norm scores follow numeric scores. Public distances and distance
 predicates still use float32. Returned distances can tie even when the
 scores used for selection differ. Floating-point scores are approximate.
+
+Wide cosine reads at most 256 KiB of float32 vectors into its scan buffer
+at once. Each window starts on a bitmap byte boundary and holds a multiple
+of eight vectors. The scan skips empty windows and offers selected rows to
+the same heap across windows and chunks. It still validates the complete
+stored BLOB length. The buffer limit excludes the heap, filter bitmaps,
+rowids and SQLite page cache.
 
 For a nonempty rowid IN list of up to 4096 entries, the scan uses the
 rowid shadow table to select chunks if the inclusive ID span is at most

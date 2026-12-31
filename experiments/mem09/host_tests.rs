@@ -98,3 +98,33 @@ fn hydrate_after_lexical_promotion_and_respect_savepoints() {
     assert!(search_five(&db, 1, &1f32.to_ne_bytes(), Some(50), "target").is_err());
     assert!(db.is_autocommit());
 }
+
+#[test]
+fn private_reader_leaves_other_connections_unchanged() {
+    let path = std::env::temp_dir().join(format!("mem09-reader-{}.sqlite", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    drop(file);
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA cache_size=-1536; CREATE TABLE facts(x); INSERT INTO facts VALUES(1)",
+        )
+        .unwrap();
+    let db = reader::open(&path).unwrap();
+    let cache = |c: &Connection| {
+        c.query_row("PRAGMA main.cache_size", [], |r| r.get::<_, i32>(0))
+            .unwrap()
+    };
+    assert_eq!(cache(&db), -512);
+    assert_eq!(cache(&writer), -1536);
+    assert!(db.execute("INSERT INTO facts VALUES(2)", []).is_err());
+    writer.execute_batch("INSERT INTO facts VALUES(3)").unwrap();
+    assert_eq!(
+        db.query_row("SELECT sum(x) FROM facts", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+    drop(db);
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+}

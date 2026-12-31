@@ -5,6 +5,7 @@
 mod memori;
 #[path = "select.rs"]
 mod select;
+pub use select::reader;
 
 use engine_orchestrator::search::FactSearchResult;
 use rusqlite::Connection;

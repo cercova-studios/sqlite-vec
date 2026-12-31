@@ -245,3 +245,29 @@ def test_scattered_text_ids(db):
     assert [r[0] for r in db.execute(sql)] == ['17', '39', '1']
     db.rollback()
     assert [r[0] for r in db.execute(sql)] == ['1', '17', '39']
+
+
+def test_windowed_sparse_reads_and_rollback(db):
+    # 384 dimensions fit 168 slots per bitmap-aligned 256 KiB window.
+    db.execute("create virtual table v using vec0(x float[384] distance_metric=cosine, "
+               "tag integer, chunk_size=1024)")
+    special = [1, 168, 169, 335, 505, 1008, 1009, 1024, 1025, 1100]
+    q = f32([1] + [0] * 383)
+    wrong = f32([-1] + [0] * 383)
+    db.executemany("insert into v(rowid,x,tag) values (?,?,?)",
+                   [(i, q if i in special else wrong, int(i in special))
+                    for i in range(1, 1101)])
+    sql = "select rowid from v where x match ? and k=32 and distance<0.1"
+    def read(extra=""):
+        return [r[0] for r in db.execute(sql + extra, (q,))]
+    assert read() == special
+    assert read(" and tag=1") == special
+    assert read(" and rowid in (168,169,505,1009,1024,1025,1100)") == [
+        168, 169, 505, 1009, 1024, 1025, 1100]
+    db.execute("savepoint change")
+    db.execute("update v set x=? where rowid=1009", (wrong,))
+    db.execute("delete from v where rowid=169")
+    assert read(" and tag=1") == [i for i in special if i not in (169, 1009)]
+    db.execute("rollback to change")
+    db.execute("release change")
+    assert read() == special

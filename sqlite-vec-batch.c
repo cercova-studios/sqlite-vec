@@ -494,7 +494,7 @@ static int batchFilter(sqlite3_vtab_cursor *cur, int idxNum, const char *idxStr,
       p->base.zErrMsg = sqlite3_mprintf("vec_knn_batch: cannot open vectors blob for chunk %lld", chunkId);
       goto cleanup_shadow;
     }
-    rc = vec0_read_vector_chunk(blobVectors, baseVectors, bm, chunkSize, (int)stride);
+    rc = vec0_read_vector_chunk(blobVectors, baseVectors, bm, chunkSize, (int)stride, 0);
     sqlite3_blob_close(blobVectors);
     blobVectors = NULL;
     if (rc != SQLITE_OK) goto cleanup_shadow;
