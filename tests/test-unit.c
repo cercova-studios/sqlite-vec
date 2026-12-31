@@ -2253,24 +2253,38 @@ static void test_flat_selective_blob_reads(void) {
   bitmap_set(selected, 4, 1);
   bitmap_set(selected, 1023, 1);
   memset(data, 0xa5, bytes);
-  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride, 0) == SQLITE_OK);
   for (int i = 0; i < bytes; i++)
     assert(data[i] == (bitmap_get(selected, i / stride) ? 0 : 0xa5));
   bitmap_fill(selected, count);
-  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride, 0) == SQLITE_OK);
   for (int i = 0; i < bytes; i++) assert(data[i] == 0);
   // An expired SQLite BLOB must fail the read, then allow a fresh-handle retry.
   assert(sqlite3_exec(db, "UPDATE blobs SET data=zeroblob(524288)",
                       NULL, NULL, NULL) == SQLITE_OK);
-  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_ABORT);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride, 0) == SQLITE_ABORT);
   bitmap_clear(selected, count);
   bitmap_set(selected, 3, 1);
-  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_ABORT);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride, 0) == SQLITE_ABORT);
   sqlite3_blob_close(blob);
   assert(sqlite3_blob_open(db, "main", "blobs", "data", 1, 0, &blob) == SQLITE_OK);
   bitmap_clear(selected, count);
   bitmap_set(selected, 1023, 1);
-  assert(vec0_read_vector_chunk(blob, data, selected, count, stride) == SQLITE_OK);
+  assert(vec0_read_vector_chunk(blob, data, selected, count, stride, 0) == SQLITE_OK);
+  // The BLOB offset applies to the source, never to the window buffer.
+  sqlite3_blob_close(blob);
+  assert(sqlite3_blob_open(db, "main", "blobs", "data", 1, 1, &blob) == SQLITE_OK);
+  const u8 marker = 0x42;
+  assert(sqlite3_blob_write(blob, &marker, 1, bytes - stride) == SQLITE_OK);
+  const int half = count / 2;
+  memset(data, 0xa5, bytes);
+  u8 *last = selected + half / CHAR_BIT;
+  assert(vec0_read_vector_chunk(blob, data, last, half, stride, bytes / 2) == SQLITE_OK);
+  assert(data[bytes / 2 - stride] == marker && data[bytes - stride] == 0xa5);
+  bitmap_fill(last, half);
+  memset(data, 0xa5, bytes);
+  assert(vec0_read_vector_chunk(blob, data, last, half, stride, bytes / 2) == SQLITE_OK);
+  assert(data[bytes / 2 - stride] == marker && data[bytes - stride] == 0xa5);
   sqlite3_blob_close(blob);
   sqlite3_free(data);
   assert(sqlite3_close(db) == SQLITE_OK);
