@@ -5,6 +5,9 @@ use rusqlite::{Connection, params};
 
 #[path = "reader.rs"]
 pub mod reader;
+#[path = "refresh.rs"]
+mod refresh;
+pub use refresh::CHANGE_LOG;
 
 // Keep the limited ID stream on the outside of the join. A matching
 // recency index can feed it directly. Otherwise SQLite sorts only keys
@@ -83,32 +86,24 @@ impl reader::Adaptive {
             .prepare_cached("PRAGMA main.data_version")?
             .query_row([], |r| r.get(0))?;
         let key = (entity, limit, version);
-        let rebuild = self.cached_version != Some(key);
-        if rebuild {
-            if self.cached_version.is_none() {
-                tx.execute_batch("CREATE TEMP TABLE mem09_vectors(id INTEGER, embedding BLOB CHECK(length(embedding)<=256))")?;
+        let (route, journal) = if self.cached_version == Some(key) {
+            ("compact", self.journal)
+        } else {
+            let journal = if self.repeated() {
+                refresh::cursor(&tx)?
             } else {
-                tx.execute("DELETE FROM temp.mem09_vectors", [])?;
-            }
-            tx.execute(
-                "INSERT INTO temp.mem09_vectors
-                SELECT f.id,f.content_embedding
-                FROM (SELECT id FROM main.memori_entity_fact WHERE entity_id=?1
-                      ORDER BY date_last_time DESC,num_times DESC,id DESC LIMIT ?2) AS recent
-                CROSS JOIN main.memori_entity_fact AS f ON f.id=recent.id",
-                rusqlite::params![entity, limit],
-            )?;
-        }
+                None
+            };
+            let route = refresh::sync(&tx, key, self.cached_version, self.journal, journal)?;
+            (route, journal)
+        };
         let encoded: String = tx
             .prepare_cached("SELECT vec_cosine_topk(id,embedding,?1,50) FROM temp.mem09_vectors")?
             .query_row([query], |r| r.get(0))?;
-        let out = finish(
-            &tx,
-            if rebuild { "fill" } else { "compact" },
-            serde_json::from_str(&encoded)?,
-        )?;
+        let out = finish(&tx, route, serde_json::from_str(&encoded)?)?;
         tx.commit()?;
         self.cached_version = Some(key);
+        self.journal = journal;
         Ok(out)
     }
 }

@@ -40,8 +40,16 @@ pub struct Adaptive {
     scope: Option<(i64, usize)>,
     phase: Phase,
     kib: i32,
-    compact: bool,
+    copy: CopyPolicy,
+    pub(super) journal: Option<(i64, i64)>,
     pub(super) cached_version: Option<(i64, usize, i64)>,
+}
+
+#[derive(PartialEq)]
+enum CopyPolicy {
+    Disabled,
+    Pressure,
+    Repeated,
 }
 
 impl Adaptive {
@@ -54,7 +62,8 @@ impl Adaptive {
             scope: None,
             phase: Phase::Cold,
             kib: SMALL,
-            compact: false,
+            copy: CopyPolicy::Disabled,
+            journal: None,
             cached_version: None,
         })
     }
@@ -62,9 +71,22 @@ impl Adaptive {
     /// Reserve temp.mem09_vectors on this dedicated connection. Use only
     /// with canonical main tables and do not modify the private temp schema.
     pub fn open_compact(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::with_copy(path, CopyPolicy::Pressure)
+    }
+
+    /// Use when the caller expects to reuse a capped small-vector search.
+    /// Build on the initial search for caps 128..=512 and queries up to 64
+    /// floats. Same private schema rules as open_compact. With CHANGE_LOG,
+    /// writers must use trigger-enabled SQL and leave log contents alone.
+    /// Without that schema, external commits cause a full refresh.
+    pub fn open_repeated(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        Self::with_copy(path, CopyPolicy::Repeated)
+    }
+
+    fn with_copy(path: impl AsRef<Path>, copy: CopyPolicy) -> rusqlite::Result<Self> {
         let mut reader = Self::open(path)?;
         reader.db.execute_batch("PRAGMA temp_store=MEMORY")?;
-        reader.compact = true;
+        reader.copy = copy;
         Ok(reader)
     }
 
@@ -182,6 +204,11 @@ impl Adaptive {
         };
         Ok(())
     }
+
+    pub(super) fn repeated(&self) -> bool {
+        self.copy == CopyPolicy::Repeated
+    }
+
     fn under_pressure(&self) -> bool {
         matches!(self.phase, Phase::Warm(m)
             if u64::from(m) * u64::from(self.page_bytes) >= SMALL as u64 * 1024)
@@ -193,10 +220,20 @@ impl Adaptive {
         query: &[u8],
         cap: Option<usize>,
     ) -> rusqlite::Result<Option<usize>> {
-        if self.compact && self.db.is_autocommit() {
+        if self.copy != CopyPolicy::Disabled && self.db.is_autocommit() {
+            if self.copy == CopyPolicy::Repeated
+                && query.len() <= 256
+                && let Some(limit) = cap.filter(|n| (128..=512).contains(n))
+            {
+                self.resize(SMALL)?;
+                self.phase = Phase::Cold;
+                self.scope = Some((entity, limit));
+                return Ok(Some(limit));
+            }
             // Bound the copy to 128 KiB of vector payload. Only promote
             // on a repeat after at least one small cache worth of misses.
             if let Some(limit) = cap.filter(|&n| n <= 512 && query.len() <= 256)
+                && self.copy == CopyPolicy::Pressure
                 && Some((entity, limit)) == self.scope
                 && (self.cached_version.is_some() || self.under_pressure())
             {
@@ -205,6 +242,7 @@ impl Adaptive {
             if self.cached_version.is_some() {
                 self.db.execute_batch("DROP TABLE temp.mem09_vectors")?;
                 self.cached_version = None;
+                self.journal = None;
             }
         }
         Ok(None)
