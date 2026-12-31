@@ -1,0 +1,23 @@
+bindings/rust/sqlite-vec.c
+  s_ed9479984d4e50::t_62b1faeae268c4 18311-18314
+sqlite-vec.c
+  s_ed9479984d4e50::t_6e588a5205b5ed 10366-10369
+tests/test-partition-keys.py
+  s_ed9479984d4e50::t_e1d12d176ffce5 59-94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "51e0aac9b24d86b22f3460cc5f5ff416fb9e10da",
+  "prompts": {},
+  "sessions": {
+    "s_ed9479984d4e50": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01a2a9b2-66fd-72f0-ab5d-e73a90fe98ab",
+        "model": "unknown"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
