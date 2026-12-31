@@ -60,3 +60,56 @@ def test_filtered_cosine(db, dims):
         assert [r[0] for r in rows] == order[:k]
         for i,d in rows:
             assert d == pytest.approx(1-scores[i], abs=1e-6)
+
+
+def test_compact_rowid_gather(db):
+    db.execute("create virtual table v using vec0(tenant integer partition key, "
+               "x float[2] distance_metric=cosine, chunk_size=8)")
+    low, high = -(2**63), 2**63 - 1
+    ids = [low, high, low+1, low+2, low+3, low+4, high-1]
+    db.executemany("insert into v(rowid,tenant,x) values (?,?,'[1,0]')",
+                   [(i, 2 if i == low+2 else 1) for i in ids])
+    sql = ("select rowid from v where x match '[1,0]' and k=8 "
+           "and tenant=1 and rowid in (?,?,?,?)")
+
+    def check(values, expected, compact=True):
+        trace = []
+        db.set_trace_callback(trace.append)
+        try:
+            assert [r[0] for r in db.execute(sql, values)] == expected
+        finally:
+            db.set_trace_callback(None)
+        assert any("chunk_id IN (SELECT chunk_id" in t for t in trace) == compact
+
+    # Exclude an unlisted row inside the span and a listed foreign row.
+    args = (low+3, low, low+2, low+5)
+    check(args, [low, low+3])
+    check((high, high-1, high, high), [high-1, high])
+    check((low, high, low, high), [low, high], False)
+    db.execute("savepoint edit")
+    db.execute("delete from v where rowid=?", (low,))
+    db.execute("insert into v(rowid,tenant,x) values (?,1,'[1,0]')", (low+5,))
+    check(args, [low+3, low+5])
+    db.execute("rollback to edit")
+    check(args, [low, low+3])
+    db.execute("release edit")
+
+
+@pytest.mark.parametrize("size,step,gather", [
+    (0, 1, False), (4096, 1, True), (4097, 1, False),
+    (512, 2, True), (512, 3, False),
+])
+def test_gather_limits(db, size, step, gather):
+    db.execute("create virtual table v using vec0(x float[2] distance_metric=cosine)")
+    db.execute("create table allowed(id integer primary key)")
+    db.executemany("insert into allowed values (?)", [(i * step,) for i in range(size)])
+    db.executemany("insert into v(rowid,x) values (?, '[1,0]')", [(i,) for i in range(8)])
+    trace = []
+    db.set_trace_callback(trace.append)
+    try:
+        rows = db.execute("select rowid from v where x match '[1,0]' and k=8 "
+                          "and rowid in (select id from allowed)").fetchall()
+    finally:
+        db.set_trace_callback(None)
+    assert [r[0] for r in rows] == list(range(0, min(8, size * step), step))
+    assert any("chunk_id IN (SELECT chunk_id" in t for t in trace) == gather

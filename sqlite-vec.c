@@ -8002,6 +8002,21 @@ static int vec0_chunks_bind_partition_in(sqlite3_stmt *stmt, int *parameter,
 }
 #endif
 
+// A compact sorted allowlist can locate candidate chunks with one range seek.
+// Holes and extra rows in those chunks still go through the membership bitmap.
+static void vec0_chunks_restrict_ids(sqlite3_str *sql, vec0_vtab *p,
+                                    const struct Array *ids, int hasWhere) {
+  if (!vec0_rowids_rank_exact(ids) || !ids->length) return;
+  const i64 *rows = (const i64 *)ids->z;
+  i64 lo = rows[0], hi = rows[ids->length - 1];
+  // Unsigned subtraction covers the entire signed rowid domain.
+  if ((uint64_t)hi - (uint64_t)lo >= 2 * ids->length) return;
+  sqlite3_str_appendf(sql, "%s chunk_id IN (SELECT chunk_id FROM "
+                     VEC0_SHADOW_ROWIDS_NAME " WHERE rowid BETWEEN %lld AND %lld)",
+                     hasWhere ? " AND" : " WHERE", p->schemaName, p->tableName,
+                     (sqlite3_int64)lo, (sqlite3_int64)hi);
+}
+
 /**
  * @brief Create an iterator (sqlite3_stmt) over chunks with the given constraints
  *
@@ -8011,12 +8026,14 @@ static int vec0_chunks_bind_partition_in(sqlite3_stmt *stmt, int *parameter,
  *
  * @param p - vec0_vtab
  * @param idxStr - the xBestIndex/xFilter idxstr containing VEC0_IDXSTR values
- * @param argc - number of argv values from xFilter
- * @param argv - array of sqlite3_value from xFilter
+ * @param argc, argv - constraint values from xFilter
+ * @param gather - optional sorted internal rowids for wide cosine scans
  * @param outStmt - output sqlite3_stmt of chunks with all filters applied
  * @return int SQLITE_OK on success, error code otherwise
  */
-int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value ** argv, sqlite3_stmt** outStmt) {
+static int vec0_chunks_iter(vec0_vtab *p, const char *idxStr, int argc,
+                            sqlite3_value **argv, const struct Array *gather,
+                            sqlite3_stmt **outStmt) {
   // always null terminated, enforced by SQLite
   int idxStrLength = strlen(idxStr);
   // "1" refers to the initial vec0_query_plan char, 4 is the number of chars per "element"
@@ -8085,6 +8102,7 @@ int vec0_chunks_iter(vec0_vtab * p, const char * idxStr, int argc, sqlite3_value
 
   }
 
+  if (gather) vec0_chunks_restrict_ids(s, p, gather, appendedWhere);
   rc = sqlite3_str_errcode(s);
   char *zSql = sqlite3_str_finish(s);
   if (rc != SQLITE_OK) return rc;
@@ -10085,7 +10103,11 @@ int vec0Filter_knn(vec0_cursor *pCur, vec0_vtab *p, int idxNum,
   }
 #endif
 
-  rc = vec0_chunks_iter(p, idxStr, argc, argv, &stmtChunks);
+  const struct Array *gather = NULL;
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  if (vec0_wide_cosine_plan(vector_column, idxStr, argc)) gather = arrayRowidsIn;
+#endif
+  rc = vec0_chunks_iter(p, idxStr, argc, argv, gather, &stmtChunks);
   if (rc != SQLITE_OK) {
     // IMP: V06942_23781
     vtab_set_error(&p->base, "Error preparing stmtChunk: %s",

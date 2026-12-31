@@ -374,7 +374,7 @@ static int rescore_knn(vec0_vtab *p, vec0_cursor *pCur,
 
   // Phase 1: Scan quantized chunks for k*oversample candidates
   sqlite3_stmt *stmtChunks = NULL;
-  rc = vec0_chunks_iter(p, idxStr, argc, argv, &stmtChunks);
+  rc = vec0_chunks_iter(p, idxStr, argc, argv, NULL, &stmtChunks);
   if (rc != SQLITE_OK) {
     sqlite3_free(quantizedQuery);
     return rc;

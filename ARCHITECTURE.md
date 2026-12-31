@@ -842,6 +842,12 @@ Zero-norm scores follow numeric scores. Public distances and distance
 predicates still use float32. Returned distances can tie even when the
 scores used for selection differ. Floating-point scores are approximate.
 
+For a nonempty rowid IN list of up to 4096 entries, the scan uses the
+rowid shadow table to select chunks if the inclusive ID span is at most
+twice the list length. Other lists use the ordinary chunk scan. The
+range can contain unrequested IDs, so the scan still checks membership,
+partition constraints, validity and metadata before ranking.
+
 This build option changes no stored data. It does not apply to MMR
 requests, external storage, approximate indexes, scalar functions or
 `vec_knn_batch`. Run `python -m pytest tests/wide_cosine.py` against the
