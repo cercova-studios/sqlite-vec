@@ -1,0 +1,42 @@
+sqlite-vec-batch.c
+  s_2fe177488bbc24::t_2b1eb7565247ad 497
+experiments/mem09/select.rs
+  s_2fe177488bbc24::t_39c2714ea3649c 6-8
+ARCHITECTURE.md
+  s_2fe177488bbc24::t_137a338d8b0a58 799-801,846-851
+  s_2fe177488bbc24::t_078aac0e1a5cbb 852
+sqlite-vec.c
+  s_2fe177488bbc24::t_032ec5b3a3dcf7 8941,8954,8956
+  s_2fe177488bbc24::t_3c0ec7570d6ee4 8892
+  s_2fe177488bbc24::t_0a964cbce5aad4 8893-8897,9008
+  s_2fe177488bbc24::t_602d8a054c8470 8717,8730,8742,9005-9007,9009-9010,9202-9217
+  s_2fe177488bbc24::t_b6ad0009233b10 9218
+experiments/mem09/host.rs
+  s_2fe177488bbc24::t_39c2714ea3649c 8
+bindings/rust/sqlite-vec.c
+  s_2fe177488bbc24::t_20f093c6c06356 15770,15783,15795,16131-16136,16180,16193,16195,16244-16249,16441-16457,21762
+experiments/mem09/host_tests.rs
+  s_2fe177488bbc24::t_02498f55d94e0d 101-130
+experiments/mem09/reader.rs
+  s_2fe177488bbc24::t_e3d5035c13fc8d 1-16
+experiments/mem09/tests/window.rs
+  s_2fe177488bbc24::t_cc9853f8707188 1-49
+tests/wide_cosine.py
+  s_2fe177488bbc24::t_eef495ca206fd7 248-273
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "31548bc36eec8457aec566a609106f676470143f",
+  "prompts": {},
+  "sessions": {
+    "s_2fe177488bbc24": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c9d3-2129-7880-9fa2-7a009d270ff3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
