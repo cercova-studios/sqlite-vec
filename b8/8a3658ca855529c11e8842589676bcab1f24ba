@@ -1,0 +1,19 @@
+ARCHITECTURE.md
+  s_f3452ed6bd5617::t_fcc5647e98cdcd 828-832
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b88a3658ca855529c11e8842589676bcab1f24ba",
+  "prompts": {},
+  "sessions": {
+    "s_f3452ed6bd5617": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e3048112-4660-4b4b-af0b-3d611c7a907d",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "Rohit Nair <6954311+rnair98@users.noreply.github.com>"
+    }
+  }
+}
