@@ -825,6 +825,11 @@ An integer-ID point lookup returns no row for a value that cannot equal an
 integer, such as `NULL`, `5.5` or `'abc'`. SQLite does not recheck that match,
 and it can combine a point lookup with a range scan to answer an `OR`.
 
+SQLite evaluates a volatile bound, such as `rowid < abs(random() % 100)`, once
+for the scan and again for each row it rechecks. A row must pass both, so the
+query can match fewer rows than a full scan. Use a subquery to evaluate the
+bound once: `rowid < (SELECT abs(random() % 100))`.
+
 During a scan-based UPDATE, the partition column reader honors SQLite's
 no-change request. Updating a vector preserves its partition. Assigning
 a partition key explicitly still fails.
