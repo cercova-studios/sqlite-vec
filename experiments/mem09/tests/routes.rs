@@ -52,11 +52,11 @@ fn fixture(dim: usize, stride: i64) -> (Connection, Vec<u8>) {
 
 #[test]
 fn cutoff_ties_and_foreign_rows() {
-    for (dim, stride, expected) in [(383, 2, "blob"), (384, 2, "vec0"), (384, 3, "blob")] {
+    for (dim, stride) in [(383, 2), (384, 2), (384, 3)] {
         let (db, q) = fixture(dim, stride);
-        for (limit, route) in [(2047, "blob"), (2048, expected)] {
+        for limit in [2047, 2048] {
             let (actual, hits) = top50(&db, 1, &q, Some(limit)).unwrap();
-            assert_eq!(actual, route);
+            assert_eq!(actual, "blob");
             let first = 1025 - limit as i64;
             let gold: Vec<_> = (first..first + 50).map(|i| (stride * i, 0.0)).collect();
             assert_eq!(hits, gold);
@@ -88,15 +88,37 @@ fn own_writes_rollback_and_lazy_branches() {
     // Deliberately invalidate one source at a time to detect eager scoring.
     db.execute_batch("SAVEPOINT fault; UPDATE memori_entity_fact SET content_embedding=x'00'")
         .unwrap();
-    assert_eq!(run(), before);
+    assert_eq!(top50(&db, 1, &q, None).unwrap().1[0].0, -2048);
+    assert!(top50(&db, 1, &q, Some(2048)).is_err());
     assert!(top50(&db, 1, &q, Some(2047)).is_err());
     db.execute_batch("ROLLBACK TO fault; RELEASE fault; SAVEPOINT missing; DELETE FROM v")
         .unwrap();
-    assert!(run().1.is_empty());
+    assert!(top50(&db, 1, &q, None).unwrap().1.is_empty());
+    assert_eq!(run(), before);
     assert_eq!(top50(&db, 1, &q, Some(2047)).unwrap().1.len(), 50);
     db.execute_batch("ROLLBACK TO missing; RELEASE missing")
         .unwrap();
     assert_eq!(run(), before);
+}
+
+#[test]
+fn capped_search_needs_no_vector_table_or_id_sort_with_recency_index() {
+    let (db, q) = fixture(384, 2);
+    db.execute_batch("DROP TABLE v;
+        CREATE INDEX recent ON memori_entity_fact(entity_id,date_last_time DESC,num_times DESC,id DESC)").unwrap();
+    let hits = top50(&db, 1, &q, Some(2048)).unwrap().1;
+    assert_eq!(hits.len(), 50);
+    let mut stmt = db
+        .prepare(&format!("EXPLAIN {}", mem09_selector::BOUNDED))
+        .unwrap();
+    let mut rows = stmt.query(params![1, q, 2048]).unwrap();
+    while let Some(row) = rows.next().unwrap() {
+        let opcode: String = row.get(1).unwrap();
+        assert!(
+            !matches!(opcode.as_str(), "OpenEphemeral" | "SorterOpen"),
+            "{opcode}"
+        );
+    }
 }
 
 #[test]
