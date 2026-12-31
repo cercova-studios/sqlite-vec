@@ -18072,7 +18072,17 @@ int vec0Filter_point(vec0_cursor *pCur, vec0_vtab *p, int argc,
       goto error;
     }
   } else {
+    // The plan sets omit=1, so SQLite will not recheck. Reject values that no
+    // integer ID can equal: sqlite3_value_int64() would turn NULL into 0.
+    int type = sqlite3_value_numeric_type(argv[0]);
     rowid = sqlite3_value_int64(argv[0]);
+    if (type != SQLITE_INTEGER) {
+      double real = sqlite3_value_double(argv[0]);
+      if (type != SQLITE_FLOAT || real != (double)rowid ||
+          real >= 9223372036854775808.0) {
+        goto eof;
+      }
+    }
   }
 
   for (int i = 0; i < p->numVectorColumns; i++) {

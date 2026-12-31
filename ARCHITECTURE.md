@@ -821,6 +821,10 @@ including strict comparisons. It still visits qualifying rows in chunk and
 slot order. Text keys use the existing scan. Point lookup and KNN selection
 take precedence over the range plan.
 
+An integer-ID point lookup returns no row for a value that cannot equal an
+integer, such as `NULL`, `5.5` or `'abc'`. SQLite does not recheck that match,
+and it can combine a point lookup with a range scan to answer an `OR`.
+
 During a scan-based UPDATE, the partition column reader honors SQLite's
 no-change request. Updating a vector preserves its partition. Assigning
 a partition key explicitly still fails.
