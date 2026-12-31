@@ -68,11 +68,13 @@ def test_range_scan_join_and_fallbacks(db):
     (None, []), (5.5, []), (-0.5, []), ("abc", []), (b"5", []),
     (1e30, []), (-1e30, []), (float(2**63), []),
     (5, [5]), (5.0, [5]), ("5", [5]), (float(-(2**63)), [-(2**63)]),
+    # Numeric text matches by value, as in an ordinary INTEGER PRIMARY KEY.
+    ("5e1", [50]), ("5abc", []),
 ])
 def test_point_lookup_rejects_values_no_id_can_equal(db, key, value, match):
     pk = "" if key == "rowid" else "id integer primary key,"
     db.execute(f"create virtual table v using vec0({pk} x float[1])")
-    ids = [-(2**63), 0, 5, 30, 2**63 - 1]
+    ids = [-(2**63), 0, 5, 30, 50, 2**63 - 1]
     db.executemany(f"insert into v({key},x) values (?,'[1]')", [(i,) for i in ids])
 
     def select(where, args):
