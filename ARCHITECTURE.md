@@ -844,9 +844,17 @@ scores used for selection differ. Floating-point scores are approximate.
 
 For a nonempty rowid IN list of up to 4096 entries, the scan uses the
 rowid shadow table to select chunks if the inclusive ID span is at most
-twice the list length. Other lists use the ordinary chunk scan. The
-range can contain unrequested IDs, so the scan still checks membership,
-partition constraints, validity and metadata before ranking.
+twice the list length. The range can contain unrequested IDs, so the
+scan still checks membership before ranking.
+
+For wider spans with up to 4096 entries, the query looks up each
+internal rowid in the shadow table. It skips missing IDs, groups the
+remaining positions by chunk and seeks each distinct chunk once.
+The query checks the slot bounds, validity bit and stored rowid before
+scoring. A mismatched slot reports corruption. The temporary positions
+last for one scan. Larger lists and queries with no spare SQLite bind
+parameter for a chunk seek use the ordinary scan. Every path applies
+partition and metadata filters before ranking.
 
 This build option changes no stored data. It does not apply to MMR
 requests, external storage, approximate indexes, scalar functions or

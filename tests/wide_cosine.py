@@ -1,6 +1,7 @@
 """Run explicitly against a SQLITE_VEC_ENABLE_WIDE_COSINE=1 build."""
 import math
 import random
+import sqlite3
 import struct
 
 import pytest
@@ -113,3 +114,66 @@ def test_gather_limits(db, size, step, gather):
         db.set_trace_callback(None)
     assert [r[0] for r in rows] == list(range(0, min(8, size * step), step))
     assert any("chunk_id IN (SELECT chunk_id" in t for t in trace) == gather
+    assert any("chunk_id = :gather_chunk" in t for t in trace) == (
+        0 < size <= 4096 and not gather
+    )
+
+
+def test_scattered_slot_gather(db):
+    db.execute("create virtual table v using vec0(tenant integer partition key, "
+               "tag integer, x float[2] distance_metric=cosine, chunk_size=8)")
+    ids = [i * 100 for i in range(-24, 25)]
+    random.Random(55).shuffle(ids)
+    db.executemany("insert into v(rowid,tenant,tag,x) values (?,?,?,'[1,0]')",
+                   [(i, i//100 % 3, i//100 % 2) for i in ids])
+    db.execute("create table allowed(id integer)")
+    allowed = [-2100, 1200, 1400, 1800, 2100, 2200, -2100, -1800, 8100]
+    db.executemany("insert into allowed values (?)", [(i,) for i in allowed])
+    sql = ("select rowid from v where x match '[1,0]' and k=50 "
+           "and tenant in (0,1) and tag=0 and distance < 0.5 "
+           "and rowid in (select id from allowed)")
+    def read():
+        return [r[0] for r in db.execute(sql)]
+    assert read() == [-1800, 1200, 1800, 2200]
+    db.execute("savepoint edit")
+    db.execute("delete from v where rowid=1200")
+    db.execute("update v set x='[0,1]' where rowid=1800")
+    db.execute("insert into v(rowid,tenant,tag,x) values (8100,0,0,'[1,0]')")
+    assert read() == [-1800, 2200, 8100]
+    db.execute("rollback to edit")
+    assert read() == [-1800, 1200, 1800, 2200]
+    db.execute("release edit")
+    # Partition parameters can consume the entire SQLite variable budget.
+    previous = db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 2)
+    try:
+        assert read() == [-1800, 1200, 1800, 2200]
+    finally:
+        db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+
+
+@pytest.mark.parametrize("offset", [8, 1, 2])
+def test_invalid_gathered_slot(db, offset):
+    # Out of bounds, a different row's slot, or an unused slot.
+    db.execute("create virtual table v using vec0(x float[2] "
+               "distance_metric=cosine, chunk_size=8)")
+    db.executemany("insert into v(rowid,x) values (?,'[1,0]')", [(10,), (20,)])
+    db.execute("update v_rowids set chunk_offset=? where rowid=10", (offset,))
+    with pytest.raises(sqlite3.DatabaseError, match="invalid gathered slot"):
+        db.execute("select rowid from v where x match '[1,0]' and k=2 "
+                   "and rowid in (10,20)").fetchall()
+
+
+def test_scattered_text_ids(db):
+    db.execute("create virtual table v using vec0(id text primary key, "
+               "x float[2] distance_metric=cosine, chunk_size=8)")
+    db.executemany("insert into v(id,x) values (?, '[1,0]')",
+                   [(str(i),) for i in range(40)])
+    sql = ("select id from v where x match '[1,0]' and k=3 "
+           "and id in ('39','1','missing','17','1')")
+    assert [r[0] for r in db.execute(sql)] == ['1', '17', '39']
+    db.commit()
+    db.execute("begin")
+    db.execute("update v set x='[-1,0]' where id='1'")
+    assert [r[0] for r in db.execute(sql)] == ['17', '39', '1']
+    db.rollback()
+    assert [r[0] for r in db.execute(sql)] == ['1', '17', '39']

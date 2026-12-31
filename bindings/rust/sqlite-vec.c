@@ -15027,7 +15027,7 @@ int vec0_get_metadata_text_long_value(
 
 #if COMPILER_SUPPORTS_VTAB_IN
 static int vec0_chunks_append_partition_in(sqlite3_str *sql, int partition_idx,
-                                           sqlite3_value *list) {
+                                           sqlite3_value *list, int *parameters) {
   sqlite3_str_appendf(sql, " partition%02d IN (", partition_idx);
   const char *parameter = "?";
   sqlite3_value *entry;
@@ -15035,6 +15035,7 @@ static int vec0_chunks_append_partition_in(sqlite3_str *sql, int partition_idx,
   for (rc = sqlite3_vtab_in_first(list, &entry); rc == SQLITE_OK && entry;
        rc = sqlite3_vtab_in_next(list, &entry)) {
     sqlite3_str_appendall(sql, parameter);
+    (*parameters)++;
     parameter = ",?";
   }
   sqlite3_str_appendall(sql, ")");
@@ -15058,12 +15059,19 @@ static int vec0_chunks_bind_partition_in(sqlite3_stmt *stmt, int *parameter,
 // A compact sorted allowlist can locate candidate chunks with one range seek.
 // Holes and extra rows in those chunks still go through the membership bitmap.
 static void vec0_chunks_restrict_ids(sqlite3_str *sql, vec0_vtab *p,
-                                    const struct Array *ids, int hasWhere) {
+                                    const struct Array *ids, int hasWhere,
+                                    int parameters) {
   if (!vec0_rowids_rank_exact(ids) || !ids->length) return;
   const i64 *rows = (const i64 *)ids->z;
   i64 lo = rows[0], hi = rows[ids->length - 1];
   // Unsigned subtraction covers the entire signed rowid domain.
-  if ((uint64_t)hi - (uint64_t)lo >= 2 * ids->length) return;
+  if ((uint64_t)hi - (uint64_t)lo >= 2 * ids->length) {
+    if (parameters >= sqlite3_limit(p->db, SQLITE_LIMIT_VARIABLE_NUMBER, -1))
+      return;
+    sqlite3_str_appendall(sql, hasWhere ? " AND" : " WHERE");
+    sqlite3_str_appendall(sql, " chunk_id = :gather_chunk");
+    return;
+  }
   sqlite3_str_appendf(sql, "%s chunk_id IN (SELECT chunk_id FROM "
                      VEC0_SHADOW_ROWIDS_NAME " WHERE rowid BETWEEN %lld AND %lld)",
                      hasWhere ? " AND" : " WHERE", p->schemaName, p->tableName,
@@ -15099,7 +15107,7 @@ static int vec0_chunks_iter(vec0_vtab *p, const char *idxStr, int argc,
                          " from " VEC0_SHADOW_CHUNKS_NAME,
                          p->schemaName, p->tableName);
 
-  int appendedWhere = 0;
+  int appendedWhere = 0, parameters = 0;
   for(int i = 0; i < numValueEntries; i++) {
     int idx = 1 + (i * 4);
     char kind = idxStr[idx + 0];
@@ -15117,6 +15125,7 @@ static int vec0_chunks_iter(vec0_vtab *p, const char *idxStr, int argc,
     }else {
       sqlite3_str_appendall(s, " AND ");
     }
+    if (operator != VEC0_PARTITION_OPERATOR_IN) parameters++;
     switch(operator) {
      case VEC0_PARTITION_OPERATOR_EQ:
       sqlite3_str_appendf(s, " partition%02d = ? ", partition_idx);
@@ -15138,7 +15147,7 @@ static int vec0_chunks_iter(vec0_vtab *p, const char *idxStr, int argc,
       break;
 #if COMPILER_SUPPORTS_VTAB_IN
      case VEC0_PARTITION_OPERATOR_IN:
-      rc = vec0_chunks_append_partition_in(s, partition_idx, argv[i]);
+      rc = vec0_chunks_append_partition_in(s, partition_idx, argv[i], &parameters);
       if (rc != SQLITE_OK) {
         sqlite3_free(sqlite3_str_finish(s));
         return rc;
@@ -15155,7 +15164,7 @@ static int vec0_chunks_iter(vec0_vtab *p, const char *idxStr, int argc,
 
   }
 
-  if (gather) vec0_chunks_restrict_ids(s, p, gather, appendedWhere);
+  if (gather) vec0_chunks_restrict_ids(s, p, gather, appendedWhere, parameters);
   rc = sqlite3_str_errcode(s);
   char *zSql = sqlite3_str_finish(s);
   if (rc != SQLITE_OK) return rc;
@@ -15991,6 +16000,72 @@ static int exact_finish(ExactHit *heap, i64 used, i64 *ids, f32 *distances) {
 #endif
 
 #if SQLITE_VEC_ENABLE_WIDE_COSINE
+typedef struct {
+  i64 chunk, slot, rowid;
+} Vec0Position;
+
+typedef struct {
+  Vec0Position *positions;
+  size_t count, first, end;
+  int parameter;
+} Vec0Gather;
+
+static int vec0_position_order(const void *a, const void *b) {
+  const Vec0Position *x = a, *y = b;
+  return (x->chunk > y->chunk) - (x->chunk < y->chunk);
+}
+
+static int vec0_gather_positions(vec0_vtab *p, const struct Array *ids,
+                                 Vec0Gather *g) {
+  g->positions = sqlite3_malloc64(ids->length * sizeof(Vec0Position));
+  if (!g->positions) return SQLITE_NOMEM;
+  for (size_t i = 0; i < ids->length; i++) {
+    Vec0Position *pos = &g->positions[g->count];
+    pos->rowid = ((const i64 *)ids->z)[i];
+    int rc = vec0_get_chunk_position(p, pos->rowid, NULL, &pos->chunk, &pos->slot);
+    if (rc == SQLITE_EMPTY) continue;
+    if (rc != SQLITE_OK) return rc;
+    if (pos->slot < 0 || pos->slot >= p->chunk_size) {
+      vtab_set_error(&p->base, "invalid gathered slot for rowid %lld", pos->rowid);
+      return SQLITE_CORRUPT;
+    }
+    g->count++;
+  }
+  qsort(g->positions, g->count, sizeof(Vec0Position), vec0_position_order);
+  return SQLITE_OK;
+}
+
+// Rebind only the chunk. SQLite keeps the original partition predicates.
+static int vec0_gather_next(Vec0Gather *g, sqlite3_stmt *stmt) {
+  while (g->end < g->count) {
+    g->first = g->end;
+    i64 chunk = g->positions[g->first].chunk;
+    do { g->end++; } while (g->end < g->count && g->positions[g->end].chunk == chunk);
+    int rc = sqlite3_reset(stmt);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_bind_int64(stmt, g->parameter, chunk);
+    if (rc != SQLITE_OK) return rc;
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_DONE) return rc;
+  }
+  return SQLITE_DONE;
+}
+
+static int vec0_gather_mask(vec0_vtab *p, const Vec0Gather *g, const void *rowids,
+                            u8 *valid, u8 *mask) {
+  for (size_t i = g->first; i < g->end; i++) {
+    const Vec0Position *pos = &g->positions[i];
+    i64 actual;
+    memcpy(&actual, (const u8 *)rowids + pos->slot * sizeof(i64), sizeof(i64));
+    if (actual != pos->rowid || !bitmap_get(valid, pos->slot)) {
+      vtab_set_error(&p->base, "invalid gathered slot for rowid %lld", pos->rowid);
+      return SQLITE_CORRUPT;
+    }
+    bitmap_set(mask, pos->slot, 1);
+  }
+  return SQLITE_OK;
+}
+
 static int vec0_wide_cosine_plan(const struct VectorColumnDefinition *column,
                                  const char *idxStr, int argc) {
   if (column->element_type != SQLITE_VEC_ELEMENT_TYPE_FLOAT32 ||
@@ -16089,6 +16164,7 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
   sqlite3_blob *metadataBlobs[VEC0_MAX_METADATA_COLUMNS] = {0};
 #if SQLITE_VEC_ENABLE_WIDE_COSINE
   Vec0CosineHit *cosine = NULL;
+  Vec0Gather gather = {0};
   if (k > 0 && vec0_wide_cosine_plan(vector_column, idxStr, argc)) {
     cosine = sqlite3_malloc64(k * sizeof(*cosine));
     if (!cosine) return SQLITE_NOMEM;
@@ -16173,6 +16249,14 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
     goto cleanup;
   }
 
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+  gather.parameter = sqlite3_bind_parameter_index(stmtChunks, ":gather_chunk");
+  if (gather.parameter) {
+    rc = vec0_gather_positions(p, arrayRowidsIn, &gather);
+    if (rc != SQLITE_OK) goto cleanup;
+    arrayRowidsIn = NULL; // The checked slot mask replaces per-row searches.
+  }
+#endif
   bmRowids = arrayRowidsIn ? bitmap_new(p->chunk_size) : NULL;
   if (arrayRowidsIn && !bmRowids) {
     rc = SQLITE_NOMEM;
@@ -16211,7 +16295,11 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
   }
 #endif
   while (true) {
-    rc = sqlite3_step(stmtChunks);
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+    if (gather.parameter) rc = vec0_gather_next(&gather, stmtChunks);
+    else
+#endif
+      rc = sqlite3_step(stmtChunks);
     if (rc == SQLITE_DONE) {
       break;
     }
@@ -16253,7 +16341,13 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
       goto cleanup;
     }
 
-    bitmap_copy(b, chunkValidity, p->chunk_size);
+#if SQLITE_VEC_ENABLE_WIDE_COSINE
+    if (gather.parameter) {
+      rc = vec0_gather_mask(p, &gather, chunkRowids, chunkValidity, b);
+      if (rc != SQLITE_OK) goto cleanup;
+    } else
+#endif
+      bitmap_copy(b, chunkValidity, p->chunk_size);
     if (arrayRowidsIn) {
       bitmap_clear(bmRowids, p->chunk_size);
 
@@ -16474,6 +16568,7 @@ int vec0Filter_knn_chunks_iter(vec0_vtab *p, sqlite3_stmt *stmtChunks,
 cleanup:
 #if SQLITE_VEC_ENABLE_WIDE_COSINE
   sqlite3_free(cosine);
+  sqlite3_free(gather.positions);
 #endif
 #if VEC_EXACT_FLAT
   sqlite3_free(strict_heap);
