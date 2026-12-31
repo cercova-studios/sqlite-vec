@@ -211,6 +211,16 @@ The DSL checks decoded JSON keys before building request maps. The stdio
 transport checks raw MCP frames before SDK dispatch. Duplicate keys fail
 even when the second spelling uses a Unicode escape.
 
+### One-shot CLI search
+
+`vecsearch search <index> --oneshot` uses `Engine::search_one_shot`, which
+opens an engine for a single request. For a top-level dense KNN query on a
+single local, non-tiered HNSW index, the shard checks the metadata filter
+before setting up HNSW traversal. With 4,097 through 8,192 matching rows,
+it scores the stored vectors directly using the existing exact scorer
+and reports `exact_one_shot_reader`. The default CLI and reusable engine
+entry points retain the existing search strategy.
+
 ### Bulk auto-embedding
 
 An index can opt into `settings.auto_embed_batch_size` from 1 through 16.
@@ -811,6 +821,15 @@ It includes the endpoints and leaves SQLite to check the original predicates,
 including strict comparisons. It still visits qualifying rows in chunk and
 slot order. Text keys use the existing scan. Point lookup and KNN selection
 take precedence over the range plan.
+
+An integer-ID point lookup returns no row for a value that cannot equal an
+integer, such as `NULL`, `5.5` or `'abc'`. SQLite does not recheck that match,
+and it can combine a point lookup with a range scan to answer an `OR`.
+
+SQLite evaluates a volatile bound, such as `rowid < abs(random() % 100)`, once
+for the scan and again for each row it rechecks. A row must pass both, so the
+query can match fewer rows than a full scan. Use a subquery to evaluate the
+bound once: `rowid < (SELECT abs(random() % 100))`.
 
 During a scan-based UPDATE, the partition column reader honors SQLite's
 no-change request. Updating a vector preserves its partition. Assigning

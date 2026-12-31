@@ -24,6 +24,69 @@ and token usage.
 | **Hybrid Lance storage** | `lance/` | Optional `dist/vec0_lance` build adding `lance0` virtual tables for vectors and large blobs backed by [Lance](https://lancedb.github.io/lance/) inside SQLite transactions. |
 | **Bindings & bundles** | `bindings/{rust,python}/`, `scripts/` | Self-contained Cargo package (with vendored amalgamation), Python package, and relocatable project-local bundles (`scripts/local_bundle.py`). |
 
+## Architecture
+
+Dependencies flow downward into the SQLite-only C core: Rust, Lance, and browser components build on top of it, never the reverse. See [ARCHITECTURE.md](ARCHITECTURE.md) for shadow-table schemas, transaction semantics, and build contracts.
+
+```mermaid
+flowchart TB
+  subgraph Workspace["Rust Workspace (engine/)"]
+    direction TB
+    Server["vecsearch-server (CLI, HTTP REST, MCP)"]
+    Core["vecsearch-core (Shards, FTS5 + Vector, Tiering, Undo, Graph)"]
+    Query["vecsearch-query (Query Planner, BM25, Snapshots)"]
+    DSL["vecsearch-dsl (Query & Schema DSL)"]
+    Wasm["vecsearch-wasm (Zero-Bundler Browser Worker)"]
+    TraceMCP["trace-mcp (Trace MCP)"]
+    TraceStore["trace-store (Session Analytics)"]
+    Ledger["evidence-ledger"]
+
+    Server --> Core
+    Server --> DSL
+    Core --> Query
+    Core --> DSL
+    Query --> DSL
+    Wasm --> Query
+    Wasm --> DSL
+    TraceMCP --> TraceStore
+    TraceStore --> Ledger
+  end
+
+  subgraph Integration["Bindings & Hybrid Extension"]
+    direction LR
+    RustBind["bindings/rust (sqlite-vec crate)"]
+    PyBind["bindings/python (loadable wheel)"]
+    Lance["lance/ (dist/vec0_lance: lance0 + Provider)"]
+  end
+
+  subgraph Native["Native C Core (SQLite-only dependency)"]
+    direction LR
+    CCore["sqlite-vec.c / sqlite-vec-*.c (vec0: Flat, HNSW, DiskANN, IVF, Sparse, Graph BFS, vec_rrf)"]
+    StorageABI["Storage Provider ABI (sqlite3_vec_storage_methods)"]
+    CCore --> StorageABI
+  end
+
+  subgraph Storage["Persistence & Snapshots"]
+    direction LR
+    SQLite[("SQLite DB (Shadow Tables, FTS5, Sessions)")]
+    Segments[("Cold .vseg & Browser .vsnap / .vvec")]
+    LanceDS[("Lance Datasets")]
+  end
+
+  Core --> RustBind
+  Core --> Segments
+  Server -. "export-snapshot" .-> Segments
+  Wasm -. "loads" .-> Segments
+  TraceStore --> SQLite
+
+  RustBind --> CCore
+  PyBind --> CCore
+  Lance --> CCore
+  Lance --> StorageABI
+  Lance --> LanceDS
+  CCore --> SQLite
+```
+
 ## Quick Start
 
 ### 1. Native C Core

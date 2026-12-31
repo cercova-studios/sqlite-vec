@@ -61,3 +61,31 @@ def test_range_scan_join_and_fallbacks(db):
     q = "select id from t where id > 'b'"
     assert "1>___" not in plan(db, q)
     assert db.execute(q).fetchone()[0] == "z"
+
+
+@pytest.mark.parametrize("key", ["rowid", "id"])
+@pytest.mark.parametrize("value,match", [
+    (None, []), (5.5, []), (-0.5, []), ("abc", []), (b"5", []),
+    (1e30, []), (-1e30, []), (float(2**63), []),
+    (5, [5]), (5.0, [5]), ("5", [5]), (float(-(2**63)), [-(2**63)]),
+    # Numeric text matches by value, as in an ordinary INTEGER PRIMARY KEY.
+    ("5e1", [50]), ("5abc", []),
+])
+def test_point_lookup_rejects_values_no_id_can_equal(db, key, value, match):
+    pk = "" if key == "rowid" else "id integer primary key,"
+    db.execute(f"create virtual table v using vec0({pk} x float[1])")
+    ids = [-(2**63), 0, 5, 30, 50, 2**63 - 1]
+    db.executemany(f"insert into v({key},x) values (?,'[1]')", [(i,) for i in ids])
+
+    def select(where, args):
+        q = f"select {key} from v where {where} order by 1"
+        return [r[0] for r in db.execute(q, args)]
+
+    assert select(f"{key} = ?", [value]) == match
+    # Range costs let SQLite split OR into a range scan and a point lookup.
+    where = f"{key} between 20 and 40 or {key} = ?"
+    assert "MULTI-INDEX OR" in plan(db, f"select {key} from v where {where}", [value])
+    expected = sorted([30, *match])
+    assert select(where, [value]) == expected
+    db.execute(f"delete from v where {where}", [value])
+    assert select("1", []) == [i for i in ids if i not in expected]
