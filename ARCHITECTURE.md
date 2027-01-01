@@ -854,8 +854,11 @@ recall limits.
 
 ### Wide cosine ranking
 
-Build with `CFLAGS=-DSQLITE_VEC_ENABLE_WIDE_COSINE=1 just loadable` to
-rank flat float32 cosine MATCH queries by float64 similarity. The native
+Build in a fresh directory with
+`CFLAGS=-DSQLITE_VEC_ENABLE_WIDE_COSINE=1 just prefix=wide loadable` to
+rank flat float32 cosine MATCH queries by float64 similarity. The build
+compares file timestamps, not compiler flags, so it can reuse a library
+built with different flags in the same directory. The native
 chunk scan applies the existing eligibility bitmap and keeps at most k
 hits in a heap across chunks. Equal scores use ascending internal rowid.
 Zero-norm scores follow numeric scores. Public distances and distance
@@ -885,8 +888,18 @@ partition and metadata filters before ranking.
 
 This build option changes no stored data. It does not apply to MMR
 requests, external storage, approximate indexes, scalar functions or
-`vec_knn_batch`. Run `python -m pytest tests/wide_cosine.py` against the
-enabled extension in `dist`.
+`vec_knn_batch`.
+
+The tests load `dist/vec0`. Remove any existing library before building
+the enabled extension there:
+
+```sh
+rm -f dist/vec0.*
+CFLAGS=-DSQLITE_VEC_ENABLE_WIDE_COSINE=1 just loadable
+uv run --managed-python --project tests python -m pytest tests/wide_cosine.py
+```
+
+Remove the library again before returning to a default build.
 
 ### Cosine top-k over ordinary tables
 
