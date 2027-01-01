@@ -806,8 +806,9 @@ requires `BINARY` collation and uses the connection's SQL parameter limit.
 The reader keeps whole-chunk reads when more than one-eighth of slots survive,
 or when surviving bytes plus 64 KiB per read run reach the full chunk size.
 This private cost heuristic avoids many small BLOB calls; it is not a SQLite
-page-size assumption or a runtime option. The existing full-chunk scratch buffer
-is retained. No new cache, rowid mapping or persisted state is introduced.
+page-size assumption or a runtime option. The wide cosine scan applies this
+decision per window. Other plans retain the full-chunk scratch buffer.
+No new cache, rowid mapping or persisted state is introduced.
 `xFilter` flushes pending flat writes before either read strategy, so own writes,
 savepoints and rollback continue through the existing SQLite transaction path.
 BLOB length checks and read failures retain the whole-chunk error path.
@@ -837,7 +838,7 @@ a partition key explicitly still fails.
 ### Dense vector distances
 
 For finite float32 vectors, `vec_distance_l2` subtracts, squares, and sums
-in float64 and returns a SQLite REAL. Full-precision `vec0` and
+in float64 and returns a SQLite REAL. By default, full-precision `vec0` and
 `vec_knn_batch` ranking use float32 distances. The SIMD kernels keep their
 ordinary float32 path and recompute in float64 when the squared sum is too
 small or too large for reliable float32 arithmetic. A distance greater than
@@ -850,6 +851,86 @@ a numeric distance bound. For nonzero finite float32 vectors, cosine and
 normalization use float64 accumulation when the float32 norm would underflow
 or overflow. Approximate index candidate selection has its own precision and
 recall limits.
+
+### Wide cosine ranking
+
+Build in a fresh directory with
+`CFLAGS=-DSQLITE_VEC_ENABLE_WIDE_COSINE=1 just prefix=wide loadable` to
+rank flat float32 cosine MATCH queries by float64 similarity. The build
+compares file timestamps, not compiler flags, so it can reuse a library
+built with different flags in the same directory. The native
+chunk scan applies the existing eligibility bitmap and keeps at most k
+hits in a heap across chunks. Equal scores use ascending internal rowid.
+Zero-norm scores follow numeric scores. Public distances and distance
+predicates still use float32. Returned distances can tie even when the
+scores used for selection differ. Floating-point scores are approximate.
+
+Wide cosine reads at most 256 KiB of float32 vectors into its scan buffer
+at once. Each window starts on a bitmap byte boundary and holds a multiple
+of eight vectors. The scan skips empty windows and offers selected rows to
+the same heap across windows and chunks. It still validates the complete
+stored BLOB length. The buffer limit excludes the heap, filter bitmaps,
+rowids and SQLite page cache.
+
+For a nonempty rowid IN list of up to 4096 entries, the scan uses the
+rowid shadow table to select chunks if the inclusive ID span is at most
+twice the list length. The range can contain unrequested IDs, so the
+scan still checks membership before ranking.
+
+For wider spans with up to 4096 entries, the query looks up each
+internal rowid in the shadow table. It skips missing IDs, groups the
+remaining positions by chunk and seeks each distinct chunk once.
+The query checks the slot bounds, validity bit and stored rowid before
+scoring. A mismatched slot reports corruption. The temporary positions
+last for one scan. Larger lists and queries with no spare SQLite bind
+parameter for a chunk seek use the ordinary scan. Every path applies
+partition and metadata filters before ranking.
+
+This build option changes no stored data. It does not apply to MMR
+requests, external storage, approximate indexes, scalar functions or
+`vec_knn_batch`.
+
+The tests load `dist/vec0`. Remove any existing library before building
+the enabled extension there:
+
+```sh
+rm -f dist/vec0.*
+CFLAGS=-DSQLITE_VEC_ENABLE_WIDE_COSINE=1 just loadable
+uv run --managed-python --project tests python -m pytest tests/wide_cosine.py
+```
+
+Remove the library again before returning to a default build.
+
+### Cosine top-k over ordinary tables
+
+The same wide cosine build exposes the direct-only aggregate
+`vec_cosine_topk(id, embedding, query, k)`. It reads canonical BLOBs
+without a vector index. For example, rank the 512 most recent facts
+for one entity and return up to 50 matches.
+
+```sql
+SELECT vec_cosine_topk(id, embedding, :query, 50)
+FROM facts
+WHERE id IN (
+  SELECT id FROM facts WHERE entity_id = :entity
+  ORDER BY updated_at DESC, id DESC LIMIT 512
+);
+```
+
+Use a globally unique signed integer primary key and supply each eligible
+row once. The caller controls eligibility and duplicates. Supply equal-width
+float32 BLOBs with 1–8192 components and an integer k from 1 to 4096.
+Incompatible visible subtypes raise an error. Stored bytes lose their tags,
+so validate the encoding before storage. Keep query bytes and k constant
+within a group. SQLite skips argument checks for empty groups.
+
+The result is JSON text containing `[id, similarity]` pairs in descending
+float64 similarity order with ascending ID for ties. Zero norms and
+nonfinite scores sort last with a JSON null score. Empty input gives
+`[]`. Use a decoder that preserves signed 64-bit IDs. Each group keeps
+one query and at most k hits, plus output and SQLite execution overhead.
+Set `SQLITE_VEC_TEST_WIDE_COSINE=1` for the loadable function inventory
+when testing an enabled build.
 
 ### Adaptive exact flat retrieval
 
